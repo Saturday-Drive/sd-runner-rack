@@ -1,0 +1,125 @@
+/**
+ * POST /jit: fail closed on every gate, one open runner per slot, broker-
+ * chosen name/group/labels, ceilings and rate limits.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { World, FACTS } from "./helpers/world.ts";
+
+const jit = async (w: World, m: { id: string; key: never } | any, slot = 0) => await w.signed(m, "POST", "/jit", { slot });
+
+test("no JIT before the first watchdog verdict, after drift, when stale, or with an unconfigured group", async () => {
+  const w = await World.create();
+  const m = await w.approved();
+  let r = await jit(w, m);
+  assert.equal(r.status, 503);
+  assert.equal(((await r.json()) as { error: string }).error, "rack_paused");
+
+  await w.tick();
+  assert.equal((await jit(w, m)).status, 201);
+
+  w.gh.group.allows_public_repositories = true; // someone opened the group to public repos
+  await w.tick();
+  assert.equal((await jit(w, m, 1 - 1)).status, 503, "drift");
+
+  w.gh.group.allows_public_repositories = false;
+  await w.tick();
+  w.advance(16 * 60_000); // cron stopped: verdict goes stale
+  w.gh.runners.clear();
+  assert.equal((await jit(w, m)).status, 503, "stale");
+
+  const unconf = await World.create({ config: { ...w.config, group_id: null } });
+  const m2 = await unconf.approved();
+  await unconf.tick();
+  assert.equal((await jit(unconf, m2)).status, 503, "unconfigured");
+  assert.deepEqual(w.gh.violations, []);
+});
+
+test("only approved machines: pending, unhealthy and revoked are refused", async () => {
+  const w = await World.create();
+  await w.tick();
+  const pending = await w.enroll();
+  assert.equal((await jit(w, pending)).status, 403);
+  const m = await w.approved();
+  await w.signed(m, "POST", "/heartbeat", { healthy: false, isolation: "failed", detail: "tcp:router", runner_version: "2.338.2", flavors: ["base"] });
+  assert.equal((await w.store.getMachine(m.id))?.status, "unhealthy");
+  assert.equal((await jit(w, m)).status, 403, "unhealthy");
+  assert.ok(w.alerts.sent.some((s) => s.includes(m.id) && s.includes("unhealthy")));
+  await w.signed(m, "POST", "/heartbeat", { healthy: true, isolation: "ok", detail: "", runner_version: "2.338.2", flavors: ["base"] });
+  assert.equal((await jit(w, m)).status, 201, "healthy again");
+});
+
+test("one open runner per slot: busy while online or busy; replaced when offline; freed when gone", async () => {
+  const w = await World.create();
+  await w.tick();
+  const m = await w.approved();
+  const first = (await (await jit(w, m)).json()) as { runner_name: string };
+  const runner = [...w.gh.runners.values()].find((r) => r.name === first.runner_name)!;
+
+  runner.status = "online";
+  assert.equal((await jit(w, m)).status, 409, "warm runner still waiting");
+  runner.busy = true;
+  assert.equal((await jit(w, m)).status, 409, "running a job");
+
+  runner.status = "offline"; runner.busy = false; // died silently
+  const second = await jit(w, m);
+  assert.equal(second.status, 201);
+  assert.ok(!w.gh.runners.has(runner.id), "the dead runner was deleted");
+  assert.equal(((await second.json()) as { runner_name: string }).runner_name, `sdrr-${m.id}-0-2`);
+
+  for (const r of w.gh.runners.values()) w.gh.runners.delete(r.id); // ephemeral runner finished its job
+  assert.equal((await jit(w, m)).status, 201, "gone: slot free");
+  assert.equal(await w.store.countOpenJit(), 1);
+  assert.deepEqual(w.gh.violations, []);
+});
+
+test("slots: 1 below 16 GB, 2 from 16 GB; a slot beyond the machine's is refused", async () => {
+  const w = await World.create();
+  await w.tick();
+  const small = await w.approved();
+  assert.equal((await jit(w, small, 1)).status, 400);
+  const big = await w.approved("tok-bob", { ...FACTS, ram_gib: 31.2 });
+  assert.equal((await jit(w, big, 0)).status, 201);
+  assert.equal((await jit(w, big, 1)).status, 201);
+  assert.equal((await jit(w, big, 2)).status, 400);
+  assert.equal((await w.signed(big, "POST", "/jit", { slot: -1 })).status, 400);
+  assert.equal((await w.signed(big, "POST", "/jit", { slot: 0, name: "my-name", labels: ["gpu"] })).status, 400, "a machine can't pick name or labels");
+});
+
+test("the broker picks group, name and labels; the global ceiling and the per-machine rate apply", async () => {
+  const w = await World.create();
+  w.deps.settings.maxRackRunners = 1;
+  await w.tick();
+  const a = await w.approved();
+  const b = await w.approved("tok-bob");
+  assert.equal((await jit(w, a)).status, 201);
+  assert.equal((await jit(w, b)).status, 503, "rack ceiling");
+  const created = [...w.gh.runners.values()][0]!;
+  assert.equal(created.runner_group_id, 7);
+  assert.match(created.name, /^sdrr-[a-z2-7]{10}-0-1$/);
+
+  w.deps.settings.maxRackRunners = 1000;
+  const c = await World.create();
+  await c.tick();
+  const m = await c.approved();
+  const codes: number[] = [];
+  for (let i = 0; i < 62; i++) {
+    for (const r of c.gh.runners.values()) c.gh.runners.delete(r.id);
+    codes.push((await jit(c, m)).status);
+  }
+  assert.equal(codes.filter((x) => x === 201).length, 60);
+  assert.equal(codes.at(-1), 429);
+});
+
+test("a GitHub failure releases the slot reservation", async () => {
+  const w = await World.create();
+  await w.tick();
+  const m = await w.approved();
+  // Make GitHub refuse the JIT config: a runner with the name the broker will pick already exists (409).
+  w.gh.addRunner({ name: `sdrr-${m.id}-0-1`, status: "offline", busy: false, labels: [] });
+  const r = await jit(w, m);
+  assert.equal(r.status, 502);
+  assert.equal(await w.store.openJitFor(m.id, 0), null, "reservation dropped");
+  assert.equal((await jit(w, m)).status, 201, "next number works");
+});

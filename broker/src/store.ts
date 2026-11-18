@@ -1,0 +1,290 @@
+/**
+ * All of the broker's state, in D1 (migrations/0001_init.sql). The only file
+ * with SQL in it.
+ *
+ * Atomicity rules, since several requests can race:
+ *   - a slot is reserved by an INSERT that the unique partial index
+ *     `jit_one_open_per_slot` refuses when the slot already has an open
+ *     runner (ON CONFLICT DO NOTHING, then check `changes`);
+ *   - an enrollment is consumed by an UPDATE guarded on `finished = 0`;
+ *   - status changes are UPDATEs guarded on the allowed previous statuses;
+ *   - nonces and rate limits are single upserts.
+ * Booleans are never bound (D1 and SQLite disagree on them): 0/1 integers.
+ */
+
+import type { HardwareFacts, MachineStatus, NonceStore } from "@sdrr/shared";
+import type { D1Database } from "./env.ts";
+
+export interface MachineRow {
+  id: string;
+  public_key: string;
+  owner: string;
+  facts: HardwareFacts;
+  labels: string[];
+  runtime: string;
+  status: MachineStatus;
+  enrolled_at: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  revoked_at: string | null;
+  last_seen: string | null;
+  health_detail: string;
+  runner_version: string | null;
+}
+
+interface RawMachine {
+  id: string; public_key: string; owner: string; facts_json: string; labels_json: string; runtime: string;
+  status: MachineStatus; enrolled_at: string; approved_by: string | null; approved_at: string | null;
+  revoked_at: string | null; last_seen: string | null; health_detail: string; runner_version: string | null;
+}
+
+function toMachine(r: RawMachine): MachineRow {
+  return {
+    id: r.id, public_key: r.public_key, owner: r.owner, facts: JSON.parse(r.facts_json) as HardwareFacts,
+    labels: JSON.parse(r.labels_json) as string[], runtime: r.runtime, status: r.status,
+    enrolled_at: r.enrolled_at, approved_by: r.approved_by, approved_at: r.approved_at, revoked_at: r.revoked_at,
+    last_seen: r.last_seen, health_detail: r.health_detail, runner_version: r.runner_version,
+  };
+}
+
+export interface EnrollmentRow {
+  id: string; machine_id: string; public_key: string; facts: HardwareFacts; runtime: string;
+  created_at: string; expires_at: string; finished: boolean;
+}
+
+export interface JitRow {
+  runner_name: string; machine_id: string; slot: number; runner_id: number | null; created_at: string;
+}
+
+export interface LogRow { runner_name: string; machine_id: string; r2_key: string; bytes: number; stored_at: string; expires_at: string }
+
+export interface AuditRow { id: number; at: string; event: string; actor: string; machine_id: string | null; detail: unknown }
+
+export class Store implements NonceStore {
+  private readonly db: D1Database;
+  constructor(db: D1Database) { this.db = db; }
+
+  // ---------------------------------------------------------------- nonces (NonceStore)
+
+  /** True if the nonce was already used by this machine (a replay); records it otherwise. */
+  async checkAndStore(machineId: string, nonce: string, expiresAtMs: number): Promise<boolean> {
+    const r = await this.db
+      .prepare("INSERT INTO nonces (machine_id, nonce, expires_at_ms) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+      .bind(machineId, nonce, expiresAtMs).run();
+    return r.meta.changes === 0;
+  }
+
+  async deleteExpiredNonces(nowMs: number): Promise<number> {
+    return (await this.db.prepare("DELETE FROM nonces WHERE expires_at_ms < ?").bind(nowMs).run()).meta.changes;
+  }
+
+  // ---------------------------------------------------------------- rate limits
+
+  /**
+   * Count one hit against `key` in a fixed window. Returns false once the
+   * window holds more than `limit` hits (the caller refuses the request).
+   */
+  async rateHit(key: string, limit: number, windowMs: number, nowMs: number): Promise<boolean> {
+    const start = nowMs - (nowMs % windowMs);
+    const row = await this.db.prepare(
+      `INSERT INTO rate_limits (key, window_start_ms, count) VALUES (?1, ?2, 1)
+       ON CONFLICT (key) DO UPDATE SET
+         count = CASE WHEN rate_limits.window_start_ms = ?2 THEN rate_limits.count + 1 ELSE 1 END,
+         window_start_ms = ?2
+       RETURNING count`,
+    ).bind(key, start).first<{ count: number }>();
+    return (row?.count ?? Number.POSITIVE_INFINITY) <= limit;
+  }
+
+  // ---------------------------------------------------------------- state
+
+  async getState(key: string): Promise<string | null> {
+    return (await this.db.prepare("SELECT value FROM state WHERE key = ?").bind(key).first<{ value: string }>())?.value ?? null;
+  }
+
+  async setState(key: string, value: string): Promise<void> {
+    await this.db.prepare("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+      .bind(key, value).run();
+  }
+
+  // ---------------------------------------------------------------- audit
+
+  async audit(at: string, event: string, actor: string, machineId: string | null, detail: Record<string, unknown> = {}): Promise<void> {
+    await this.db.prepare("INSERT INTO audit (at, event, actor, machine_id, detail_json) VALUES (?, ?, ?, ?, ?)")
+      .bind(at, event, actor, machineId, JSON.stringify(detail)).run();
+  }
+
+  async auditLog(limit = 1000): Promise<AuditRow[]> {
+    const r = await this.db.prepare("SELECT id, at, event, actor, machine_id, detail_json FROM audit ORDER BY id LIMIT ?")
+      .bind(limit).all<{ id: number; at: string; event: string; actor: string; machine_id: string | null; detail_json: string }>();
+    return r.results.map((x) => ({ id: x.id, at: x.at, event: x.event, actor: x.actor, machine_id: x.machine_id, detail: JSON.parse(x.detail_json) }));
+  }
+
+  // ---------------------------------------------------------------- enrollments
+
+  async createEnrollment(e: Omit<EnrollmentRow, "finished">): Promise<void> {
+    await this.db.prepare(
+      "INSERT INTO enrollments (id, machine_id, public_key, facts_json, runtime, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).bind(e.id, e.machine_id, e.public_key, JSON.stringify(e.facts), e.runtime, e.created_at, e.expires_at).run();
+  }
+
+  async getEnrollment(id: string): Promise<EnrollmentRow | null> {
+    const r = await this.db.prepare("SELECT * FROM enrollments WHERE id = ?").bind(id).first<{
+      id: string; machine_id: string; public_key: string; facts_json: string; runtime: string;
+      created_at: string; expires_at: string; finished: number;
+    }>();
+    if (!r) return null;
+    return { ...r, facts: JSON.parse(r.facts_json) as HardwareFacts, finished: r.finished === 1 };
+  }
+
+  /** Marks the enrollment used. False if it was already used (or doesn't exist). */
+  async consumeEnrollment(id: string): Promise<boolean> {
+    return (await this.db.prepare("UPDATE enrollments SET finished = 1 WHERE id = ? AND finished = 0").bind(id).run()).meta.changes === 1;
+  }
+
+  async countOpenEnrollments(nowIso: string): Promise<number> {
+    return (await this.db.prepare("SELECT count(*) AS n FROM enrollments WHERE finished = 0 AND expires_at > ?")
+      .bind(nowIso).first<{ n: number }>())?.n ?? 0;
+  }
+
+  async deleteExpiredEnrollments(nowIso: string): Promise<number> {
+    return (await this.db.prepare("DELETE FROM enrollments WHERE expires_at < ?").bind(nowIso).run()).meta.changes;
+  }
+
+  // ---------------------------------------------------------------- machines
+
+  async insertMachine(m: { id: string; public_key: string; owner: string; facts: HardwareFacts; labels: string[]; runtime: string; enrolled_at: string }): Promise<void> {
+    await this.db.prepare(
+      "INSERT INTO machines (id, public_key, owner, facts_json, labels_json, runtime, status, enrolled_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+    ).bind(m.id, m.public_key, m.owner, JSON.stringify(m.facts), JSON.stringify(m.labels), m.runtime, m.enrolled_at).run();
+  }
+
+  async getMachine(id: string): Promise<MachineRow | null> {
+    const r = await this.db.prepare("SELECT * FROM machines WHERE id = ?").bind(id).first<RawMachine>();
+    return r ? toMachine(r) : null;
+  }
+
+  async publicKeyInUse(publicKey: string): Promise<boolean> {
+    const m = await this.db.prepare("SELECT 1 AS x FROM machines WHERE public_key = ?").bind(publicKey).first();
+    const e = await this.db.prepare("SELECT 1 AS x FROM enrollments WHERE public_key = ? AND finished = 0").bind(publicKey).first();
+    return m !== null || e !== null;
+  }
+
+  /** The key that may sign for this machine: none once revoked (every signed call then fails). */
+  async publicKeyFor(id: string): Promise<string | null> {
+    const r = await this.db.prepare("SELECT public_key FROM machines WHERE id = ? AND status != 'revoked'")
+      .bind(id).first<{ public_key: string }>();
+    return r?.public_key ?? null;
+  }
+
+  async listMachines(): Promise<MachineRow[]> {
+    return (await this.db.prepare("SELECT * FROM machines ORDER BY enrolled_at, id").all<RawMachine>()).results.map(toMachine);
+  }
+
+  async countByStatus(status: MachineStatus): Promise<number> {
+    return (await this.db.prepare("SELECT count(*) AS n FROM machines WHERE status = ?").bind(status).first<{ n: number }>())?.n ?? 0;
+  }
+
+  /** Status change guarded on the allowed previous statuses. False if the machine wasn't in one of them. */
+  async transition(id: string, from: MachineStatus[], to: MachineStatus, at: string, by: string | null = null): Promise<boolean> {
+    const marks = from.map(() => "?").join(", ");
+    const extra = to === "approved" && from.includes("pending") ? ", approved_by = COALESCE(approved_by, ?), approved_at = COALESCE(approved_at, ?)"
+      : to === "revoked" ? ", revoked_at = ?" : "";
+    const params: Array<string | null> = [to];
+    if (extra.includes("approved_by")) params.push(by, at);
+    if (extra.includes("revoked_at")) params.push(at);
+    const sql = `UPDATE machines SET status = ?${extra} WHERE id = ? AND status IN (${marks})`;
+    return (await this.db.prepare(sql).bind(...params, id, ...from).run()).meta.changes === 1;
+  }
+
+  async recordHeartbeat(id: string, at: string, detail: string, runnerVersion: string, facts: HardwareFacts, labels: string[]): Promise<void> {
+    await this.db.prepare(
+      "UPDATE machines SET last_seen = ?, health_detail = ?, runner_version = ?, facts_json = ?, labels_json = ? WHERE id = ?",
+    ).bind(at, detail, runnerVersion, JSON.stringify(facts), JSON.stringify(labels), id).run();
+  }
+
+  async touch(id: string, at: string): Promise<void> {
+    await this.db.prepare("UPDATE machines SET last_seen = ? WHERE id = ?").bind(at, id).run();
+  }
+
+  /** Next runner number for a machine (atomic increment). */
+  async nextRunnerN(id: string): Promise<number> {
+    const r = await this.db.prepare("UPDATE machines SET next_runner_n = next_runner_n + 1 WHERE id = ? RETURNING next_runner_n - 1 AS n")
+      .bind(id).first<{ n: number }>();
+    if (!r) throw new Error("machine vanished");
+    return r.n;
+  }
+
+  async runnerVersionsInUse(): Promise<string[]> {
+    const r = await this.db.prepare(
+      "SELECT DISTINCT runner_version AS v FROM machines WHERE runner_version IS NOT NULL AND status IN ('approved', 'unhealthy') ORDER BY v",
+    ).all<{ v: string }>();
+    return r.results.map((x) => x.v);
+  }
+
+  // ---------------------------------------------------------------- JIT runners
+
+  /** Reserve a slot. False if that machine slot already has an open runner. */
+  async reserveSlot(runnerName: string, machineId: string, slot: number, at: string): Promise<boolean> {
+    const r = await this.db.prepare(
+      "INSERT INTO jit (runner_name, machine_id, slot, created_at, state) VALUES (?, ?, ?, ?, 'open') ON CONFLICT DO NOTHING",
+    ).bind(runnerName, machineId, slot, at).run();
+    return r.meta.changes === 1;
+  }
+
+  async setRunnerId(runnerName: string, runnerId: number): Promise<void> {
+    await this.db.prepare("UPDATE jit SET runner_id = ? WHERE runner_name = ?").bind(runnerId, runnerName).run();
+  }
+
+  /** Drop a reservation whose GitHub call failed (nothing was created). */
+  async dropReservation(runnerName: string): Promise<void> {
+    await this.db.prepare("DELETE FROM jit WHERE runner_name = ? AND runner_id IS NULL").bind(runnerName).run();
+  }
+
+  async closeJit(runnerName: string, reason: string, at: string): Promise<void> {
+    await this.db.prepare("UPDATE jit SET state = 'closed', closed_at = ?, close_reason = ? WHERE runner_name = ? AND state = 'open'")
+      .bind(at, reason, runnerName).run();
+  }
+
+  async openJitFor(machineId: string, slot: number): Promise<JitRow | null> {
+    return await this.db.prepare("SELECT runner_name, machine_id, slot, runner_id, created_at FROM jit WHERE machine_id = ? AND slot = ? AND state = 'open'")
+      .bind(machineId, slot).first<JitRow>();
+  }
+
+  async listOpenJit(machineId?: string): Promise<JitRow[]> {
+    const sql = "SELECT runner_name, machine_id, slot, runner_id, created_at FROM jit WHERE state = 'open'" + (machineId ? " AND machine_id = ?" : "") + " ORDER BY created_at";
+    const st = this.db.prepare(sql);
+    return (await (machineId ? st.bind(machineId) : st).all<JitRow>()).results;
+  }
+
+  async countOpenJit(): Promise<number> {
+    return (await this.db.prepare("SELECT count(*) AS n FROM jit WHERE state = 'open'").first<{ n: number }>())?.n ?? 0;
+  }
+
+  async jitsInWindow(machineId: string, sinceIso: string): Promise<number> {
+    return (await this.db.prepare("SELECT count(*) AS n FROM jit WHERE machine_id = ? AND created_at >= ?")
+      .bind(machineId, sinceIso).first<{ n: number }>())?.n ?? 0;
+  }
+
+  // ---------------------------------------------------------------- logs
+
+  async insertLog(l: LogRow): Promise<boolean> {
+    const r = await this.db.prepare(
+      "INSERT INTO logs (runner_name, machine_id, r2_key, bytes, stored_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    ).bind(l.runner_name, l.machine_id, l.r2_key, l.bytes, l.stored_at, l.expires_at).run();
+    return r.meta.changes === 1;
+  }
+
+  async getLog(runnerName: string): Promise<LogRow | null> {
+    return await this.db.prepare("SELECT * FROM logs WHERE runner_name = ?").bind(runnerName).first<LogRow>();
+  }
+
+  async expiredLogs(nowIso: string, limit = 500): Promise<LogRow[]> {
+    return (await this.db.prepare("SELECT * FROM logs WHERE expires_at < ? LIMIT ?").bind(nowIso, limit).all<LogRow>()).results;
+  }
+
+  async deleteLogRows(names: string[]): Promise<void> {
+    if (!names.length) return;
+    await this.db.batch(names.map((n) => this.db.prepare("DELETE FROM logs WHERE runner_name = ?").bind(n)));
+  }
+}

@@ -1,0 +1,150 @@
+/**
+ * A fake GitHub at the HTTP level (it's the `fetch` the real GitHubClient
+ * uses), so the client's allowlist, JWT and token handling are under test too.
+ *
+ * It is also a tripwire for the broker-hardening rules. Any of these is a
+ * VIOLATION: recorded in `violations` and answered with an error so the
+ * calling code fails as well:
+ *   - any non-GET request to a runner-group endpoint;
+ *   - a DELETE of a runner whose name isn't a rack runner name;
+ *   - a request to any route this fake doesn't know (the broker has no
+ *     business calling it);
+ *   - an installation call without the current installation token, or an
+ *     App JWT that doesn't verify against the App's public key.
+ * Tests assert `violations` is empty at the end.
+ */
+
+import { fromBase64Url, isRackRunnerName, utf8 } from "@sdrr/shared";
+
+export interface FakeRunner { id: number; name: string; status: "online" | "offline"; busy: boolean; labels: string[]; runner_group_id: number }
+export interface FakeUser { login: string; member: boolean; admin: boolean }
+
+export const INSTALLATION_TOKEN = "fake-installation-token-1";
+
+export class FakeGitHub {
+  readonly violations: string[] = [];
+  readonly calls: string[] = [];
+  runners = new Map<number, FakeRunner>();
+  group = { id: 7, name: "sd-runner-rack", visibility: "selected", allows_public_repositories: false };
+  groupRepos: Array<{ full_name: string; private: boolean }> = [
+    { full_name: "Saturday-Drive/nf-four", private: true },
+    { full_name: "Saturday-Drive/ninja-forms", private: true },
+  ];
+  users = new Map<string, FakeUser>();
+  deprecations = new Map<string, { registration_deprecates_at: string | null; runtime_deprecates_at: string | null }>();
+  jwks: unknown[] = [];
+  /** Set to make every installation-token call fail (GitHub down). */
+  down = false;
+  /** Permissions requested for the last installation token. */
+  lastTokenPermissions: unknown = null;
+  private nextId = 1000;
+  private readonly appPublicKey: CryptoKey;
+  private readonly appId: string;
+
+  constructor(appPublicKey: CryptoKey, appId: string) {
+    this.appPublicKey = appPublicKey;
+    this.appId = appId;
+  }
+
+  addRunner(r: Omit<FakeRunner, "id" | "runner_group_id"> & { id?: number }): FakeRunner {
+    const runner: FakeRunner = { id: r.id ?? this.nextId++, runner_group_id: this.group.id, ...r };
+    this.runners.set(runner.id, runner);
+    return runner;
+  }
+
+  private violation(msg: string): Response {
+    this.violations.push(msg);
+    return new Response(JSON.stringify({ message: "violation" }), { status: 418 });
+  }
+
+  private async appJwtValid(auth: string | null): Promise<boolean> {
+    const m = /^Bearer ([^.]+)\.([^.]+)\.([^.]+)$/.exec(auth ?? "");
+    if (!m) return false;
+    const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", this.appPublicKey, fromBase64Url(m[3]!), utf8(`${m[1]}.${m[2]}`));
+    const claims = JSON.parse(new TextDecoder().decode(fromBase64Url(m[2]!))) as { iss?: string; iat?: number; exp?: number };
+    return ok && claims.iss === this.appId && typeof claims.exp === "number" && typeof claims.iat === "number" && claims.exp - claims.iat <= 600;
+  }
+
+  private user(auth: string | null): FakeUser | null {
+    const t = /^Bearer (.+)$/.exec(auth ?? "")?.[1];
+    return t ? this.users.get(t) ?? null : null;
+  }
+
+  readonly fetch = async (input: string, init: RequestInit = {}): Promise<Response> => {
+    const url = new URL(input);
+    const method = (init.method ?? "GET").toUpperCase();
+    const auth = new Headers(init.headers).get("authorization");
+    const path = url.pathname;
+    this.calls.push(`${method} ${path}${url.search}`);
+    const j = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+    if (url.host === "token.actions.githubusercontent.com" && path === "/.well-known/jwks") return j(200, { keys: this.jwks });
+    if (url.host !== "api.github.com") return this.violation(`unexpected host ${url.host}`);
+
+    // Broker hardening tripwires first.
+    if (/\/actions\/runner-groups(\/|$)/.test(path) && method !== "GET") return this.violation(`runner-group write: ${method} ${path}`);
+
+    let m: RegExpExecArray | null;
+    if ((m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(path)) && method === "POST") {
+      if (!(await this.appJwtValid(auth))) return this.violation("installation token requested without a valid App JWT");
+      if (this.down) return j(503, { message: "down" });
+      this.lastTokenPermissions = JSON.parse(String(init.body ?? "{}")).permissions ?? null;
+      return j(201, { token: INSTALLATION_TOKEN, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+    }
+
+    // User-token routes.
+    if (path === "/user" && method === "GET") {
+      const u = this.user(auth);
+      return u ? j(200, { login: u.login }) : j(401, { message: "Bad credentials" });
+    }
+    if (path === "/user/memberships/orgs/Saturday-Drive" && method === "GET") {
+      const u = this.user(auth);
+      if (!u) return j(401, { message: "Bad credentials" });
+      return u.member ? j(200, { state: "active", role: "member" }) : j(404, { message: "Not Found" });
+    }
+    if ((m = /^\/orgs\/Saturday-Drive\/teams\/runner-rack-admins\/memberships\/([^/]+)$/.exec(path)) && method === "GET") {
+      const u = this.user(auth);
+      if (!u) return j(401, { message: "Bad credentials" });
+      const target = [...this.users.values()].find((x) => x.login === m![1]);
+      return target?.admin ? j(200, { state: "active", role: "member" }) : j(404, { message: "Not Found" });
+    }
+
+    // Installation-token routes.
+    if (auth !== `Bearer ${INSTALLATION_TOKEN}`) return this.violation(`installation route without the installation token: ${method} ${path}`);
+    const wire = (r: FakeRunner) => ({ ...r, os: "Linux", ephemeral: true, labels: r.labels.map((name) => ({ name })) });
+
+    if (path === "/orgs/Saturday-Drive/actions/runners/generate-jitconfig" && method === "POST") {
+      const b = JSON.parse(String(init.body)) as { name: string; runner_group_id: number; labels: string[] };
+      if (b.runner_group_id !== this.group.id) return this.violation(`JIT into group ${b.runner_group_id}`);
+      if ([...this.runners.values()].some((r) => r.name === b.name)) return j(409, { message: "Already exists" });
+      const r = this.addRunner({ name: b.name, status: "offline", busy: false, labels: b.labels });
+      return j(201, { runner: wire(r), encoded_jit_config: "ZmFrZS1qaXQtY29uZmln" });
+    }
+    if (path === "/orgs/Saturday-Drive/actions/runners" && method === "GET") {
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const all = [...this.runners.values()];
+      return j(200, { total_count: all.length, runners: all.slice((page - 1) * 100, page * 100).map(wire) });
+    }
+    if ((m = /^\/orgs\/Saturday-Drive\/actions\/runners\/(\d+)$/.exec(path))) {
+      const r = this.runners.get(Number(m[1]));
+      if (method === "GET") return r ? j(200, wire(r)) : j(404, { message: "Not Found" });
+      if (method === "DELETE") {
+        if (!r) return j(404, { message: "Not Found" });
+        if (!isRackRunnerName(r.name)) return this.violation(`deleted a non-rack runner: ${r.name}`);
+        this.runners.delete(r.id);
+        return new Response(null, { status: 204 });
+      }
+    }
+    if ((m = /^\/orgs\/Saturday-Drive\/actions\/runner-groups\/(\d+)$/.exec(path)) && method === "GET") {
+      return Number(m[1]) === this.group.id ? j(200, this.group) : j(404, { message: "Not Found" });
+    }
+    if ((m = /^\/orgs\/Saturday-Drive\/actions\/runner-groups\/(\d+)\/repositories$/.exec(path)) && method === "GET") {
+      return j(200, { total_count: this.groupRepos.length, repositories: this.groupRepos });
+    }
+    if ((m = /^\/orgs\/Saturday-Drive\/actions\/runners\/deprecations\/([\d.]+)$/.exec(path)) && method === "GET") {
+      const d = this.deprecations.get(m[1]!) ?? { registration_deprecates_at: null, runtime_deprecates_at: null };
+      return j(200, { runner_version: m[1], ...d });
+    }
+    return this.violation(`unknown GitHub route: ${method} ${path}`);
+  };
+}

@@ -1,0 +1,33 @@
+# The rack broker on Cloudflare Workers (docs/ARCHITECTURE.md, option A).
+# No secrets in this file. Secrets are set by a person with `wrangler secret put`
+# (docs/manual-checklist/m3.md): GITHUB_APP_PRIVATE_KEY, ALERT_WEBHOOK_URL.
+# Deploy only from `main` (ADMIN-SETUP §6).
+
+name = "sdrr-broker"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+# The watchdog, JIT reconcile, retention and end-of-life checks.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "sdrr-broker"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"   # from `wrangler d1 create sdrr-broker`
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "LOGS"
+bucket_name = "sdrr-broker-logs"
+
+[vars]
+GITHUB_APP_ID = "REPLACE_WITH_APP_ID"
+GITHUB_INSTALLATION_ID = "REPLACE_WITH_INSTALLATION_ID"
+GITHUB_CLIENT_ID = "REPLACE_WITH_APP_CLIENT_ID"
+CAPACITY_AUDIENCE = "https://github.com/Saturday-Drive"
+MAX_RACK_RUNNERS = "50"
+
+[observability]
+enabled = true

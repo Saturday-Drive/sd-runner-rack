@@ -1,13 +1,67 @@
 /**
- * @sdrr/broker: placeholder (milestone M3).
+ * @sdrr/broker: the Cloudflare Worker entry point (option A, ARCHITECTURE
+ * "Broker implementation"). A thin adapter: it builds the dependencies from
+ * the Worker's bindings and secrets and hands requests and cron ticks to the
+ * core in app.ts.
  *
- * The rack broker (option A) on Cloudflare Workers + D1 (+ R2 for logs): enrollment with admin approval, JIT configs, revoke, /capacity, /logs, and the 5-minute runner-group watchdog. The only holder of the GitHub App key.
- *
- * It imports the contract so the workspace wiring is exercised by CI from
- * day one; the real code replaces this file.
+ * config/runner-group.json is bundled at deploy time. The broker deploys
+ * only from `main` (ADMIN-SETUP §6), so the watchdog compares the live group
+ * with the reviewed file, never with anything a request could supply.
  */
 
-import { RUNNER_GROUP_NAME } from "@sdrr/shared";
+import { validateRunnerGroupConfig, type RunnerGroupConfig } from "@sdrr/shared";
+import runnerGroupJson from "../../config/runner-group.json" with { type: "json" };
+import { Broker, type Deps } from "./app.ts";
+import { WebhookAlerter } from "./alerts.ts";
+import type { Env, ExecutionContext, ScheduledController } from "./env.ts";
+import { GitHubClient, type Fetch } from "./github.ts";
+import { DEFAULT_AUDIENCE, JwksCache } from "./oidc.ts";
+import { Store } from "./store.ts";
 
-export const WORKSPACE = "@sdrr/broker";
-export const RUNNER_GROUP = RUNNER_GROUP_NAME;
+/** The bundled runner-group config. An invalid file throws at startup: the Worker refuses to run. */
+export function loadRunnerGroupConfig(raw: unknown = runnerGroupJson): RunnerGroupConfig {
+  const v = validateRunnerGroupConfig(raw);
+  if (!v.ok) throw new Error(`config/runner-group.json is invalid: ${v.error}`);
+  return v.value;
+}
+
+/** One isolate keeps its JWKS and installation-token caches between requests. */
+let cached: { env: Env; fetchFn: Fetch; deps: Deps } | null = null;
+
+const globalFetch: Fetch = (i, init) => fetch(i, init);
+
+export function makeDeps(env: Env, fetchFn: Fetch = globalFetch, now: () => Date = () => new Date()): Deps {
+  // Keyed on the fetch function too, so deps built for one transport are never reused with another.
+  if (cached && cached.env === env && cached.fetchFn === fetchFn) return cached.deps;
+  const maxRunners = Number(env.MAX_RACK_RUNNERS ?? "50");
+  const gh = new GitHubClient({
+    appId: env.GITHUB_APP_ID, installationId: env.GITHUB_INSTALLATION_ID, privateKeyPem: env.GITHUB_APP_PRIVATE_KEY,
+    fetch: fetchFn, nowS: () => Math.floor(now().getTime() / 1000),
+  });
+  const deps: Deps = {
+    store: new Store(env.DB),
+    github: gh,
+    users: gh,
+    logs: env.LOGS,
+    alerts: new WebhookAlerter(env.ALERT_WEBHOOK_URL, fetchFn),
+    config: loadRunnerGroupConfig(),
+    jwks: new JwksCache(fetchFn),
+    settings: {
+      clientId: env.GITHUB_CLIENT_ID,
+      audience: env.CAPACITY_AUDIENCE || DEFAULT_AUDIENCE,
+      maxRackRunners: Number.isInteger(maxRunners) && maxRunners > 0 && maxRunners <= 1000 ? maxRunners : 50,
+    },
+    now,
+  };
+  cached = { env, fetchFn, deps };
+  return deps;
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    return await new Broker(makeDeps(env)).fetch(req);
+  },
+  async scheduled(_c: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(new Broker(makeDeps(env)).scheduled());
+  },
+};
