@@ -16,7 +16,7 @@ You keep the sd-runner-rack docs telling one story. The project is design-phase:
    - Commands: the `sdrr` subcommands in README, INSTALL, ARCHITECTURE "Components", SECURITY.
    - Paths and names: `/run/sdrr/docker.sock`, `/var/lib/sdrr/...`, `sdrr0`, `sdrr-svc`, `inet sdrr`, `runner-rack-admins`, `config/runner-group.json`, labels.
    - Blocked ranges: NETWORK-ISOLATION vs `bench/isolation/*.nft` vs `bench/config.example.json` `dns`.
-   - TEST-PLAN-M2 vs the bench harness: subcommands (`bench.py profile`, not `profile.sh`), workloads W1–W6 vs `config.example.json` `workloads`, results path/format vs `bench/benchlib/core.py`, whether results are committed vs `bench/.gitignore`.
+   - TEST-PLAN-M2 vs the bench harness: subcommands (`node bench/bench.ts profile`, not `profile.sh`), workloads W1–W6 vs `config.example.json` `workloads`, results path/format vs `bench/lib/core.ts`, whether results are committed vs `bench/.gitignore`.
    - PERFORMANCE findings: every "measured" row cites raw data that exists.
 4. Markers: every ✅ should be a standard mechanism with a citation or something actually tested; every 🔶 names what will verify it. A marker that changed in one doc but not the others describing the same mechanism is drift.
 

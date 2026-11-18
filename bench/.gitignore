@@ -1,0 +1,11 @@
+# Local copy of config.example.json (holds this network's lan_hosts/lan_names).
+config.json
+__pycache__/
+
+# Raw results of real sessions ARE committed (TEST-PLAN-M2 "Results format":
+# they're the baseline later hardware is compared with). Development runs are not:
+#   - sessions named dev-* or wsl-dev (use --session dev-<name> for dev work)
+#   - anything from the WSL dev box, whatever the session (profile id 618c64e1e795)
+results/dev-*/
+results/wsl-dev/
+results/*/618c64e1e795/

@@ -1,0 +1,140 @@
+{
+  "_comment": "Copy to bench/config.json and adjust lan_hosts for your network. Workloads mirror the Saturday Drive CI jobs at the pinned commits.",
+
+  "workdir": "~/sdrr-bench",
+  "results_dir": "results",
+
+  "network": { "name": "sdrr-bench", "bridge": "sdrr-bench", "subnet": "10.213.13.0/24" },
+  "dns": ["9.9.9.9", "1.1.1.2"],
+  "blocked_resolver_for_test": "8.8.8.8",
+  "lan_hosts": [],
+  "lan_names": [],
+  "github_speedtest_url": "https://codeload.github.com/actions/runner/tar.gz/refs/tags/v2.338.2",
+
+  "job": { "memory": "auto", "reserve_gib": 1.5, "cpus": "auto", "pids_limit": 4096, "user": "61000:61000" },
+
+  "repeats": 3,
+  "max_spread": 0.10,
+  "extra_repeats": 2,
+
+  "runtimes": {
+    "runc":         { "docker_runtime": "runc", "reference_only": true },
+    "gvisor":       { "docker_runtime": "runsc" },
+    "gvisor-tuned": { "docker_runtime": "runsc-tuned", "flags": "see bench/setup/install-runtimes.sh" },
+    "kata-qemu":    { "docker_runtime": "kata-qemu" },
+    "kata-clh":     { "docker_runtime": "kata-clh" }
+  },
+
+  "images": {
+    "base":   { "build": "images/base.Dockerfile", "tag": "sdrr-bench/base:1" },
+    "runner": { "pull": "ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300" }
+  },
+
+  "repos": {
+    "nf-four":     { "url": "https://github.com/Saturday-Drive/nf-four.git",     "commit": "d54c0fd9444bc8d5086829fac3ed3dd1a24b6f0a" },
+    "ninja-forms": { "url": "https://github.com/Saturday-Drive/ninja-forms.git", "commit": "703aec1242bac827c96fd7c22a4a56861248a0fb" }
+  },
+
+  "workloads": {
+    "W1": {
+      "title": "nf-four: verify (linux) job from .github/workflows/ci.yml",
+      "image": "base",
+      "repo": "nf-four",
+      "timeout_min": 40,
+      "path_prepend": ["/opt/node22/bin"],
+      "env": { "CI": "true", "NEXT_TELEMETRY_DISABLED": "1", "TURBO_TELEMETRY_DISABLED": "1" },
+      "cache": {
+        "C1": ["/work/home/.local/share/pnpm/store"],
+        "C2": ["/work/home/.local/share/pnpm/store", "/work/src/.turbo", "/work/home/.cache"]
+      },
+      "artifacts_out": [ { "name": "node_modules.tar", "path": "/work/src/node_modules" } ],
+      "steps": [
+        { "name": "install",            "phase": "install",   "cmd": "pnpm install --frozen-lockfile" },
+        { "name": "format_check",       "phase": "lint",      "cmd": "pnpm format:check" },
+        { "name": "lint",               "phase": "lint",      "cmd": "pnpm lint" },
+        { "name": "typecheck",          "phase": "typecheck", "cmd": "pnpm typecheck" },
+        { "name": "build_dashboard",    "phase": "build",     "cmd": "pnpm --filter @nf4/dashboard build:worker" },
+        { "name": "check_triggers",     "phase": "checks",    "cmd": "pnpm check:triggers" },
+        { "name": "check_adr_index",    "phase": "checks",    "cmd": "pnpm check:adr-index" },
+        { "name": "check_migrations",   "phase": "checks",    "cmd": "pnpm check:migration-journal" },
+        { "name": "check_tiers",        "phase": "checks",    "cmd": "pnpm check:tiers" },
+        { "name": "check_tier_globs",   "phase": "checks",    "cmd": "pnpm check:tier-globs" },
+        { "name": "check_workflow_envs","phase": "checks",    "cmd": "pnpm check:workflow-envs" },
+        { "name": "check_gh_api_flags", "phase": "checks",    "cmd": "pnpm check:gh-api-flags" },
+        { "name": "check_bash_scripts", "phase": "checks",    "cmd": "pnpm check:bash-scripts" },
+        { "name": "check_ops_grants",   "phase": "checks",    "cmd": "pnpm check:ops-grants" },
+        { "name": "check_context",      "phase": "checks",    "cmd": "pnpm check:context" },
+        { "name": "check_email_copy",   "phase": "checks",    "cmd": "pnpm check:platform-email-copy" },
+        { "name": "check_spans",        "phase": "checks",    "cmd": "pnpm check:spans" },
+        { "name": "test_scripts",       "phase": "test",      "cmd": "pnpm test:scripts" },
+        { "name": "test_workers",       "phase": "test",      "cmd": "pnpm test:workers" },
+        { "name": "test_node",          "phase": "test",      "cmd": "pnpm test:node" }
+      ]
+    },
+
+    "W2": {
+      "title": "ninja-forms: JS build (yarn build:all) + Jest unit tests, as in action-nf-js-test",
+      "image": "base",
+      "repo": "ninja-forms",
+      "timeout_min": 60,
+      "path_prepend": ["/opt/node20/bin"],
+      "env": { "CI": "true" },
+      "cache": {
+        "C1": ["/work/home/.cache/yarn"],
+        "C2": ["/work/home/.cache/yarn", "/work/src/node_modules/.cache"]
+      },
+      "steps": [
+        { "name": "install",   "phase": "install", "cmd": "yarn install --frozen-lockfile --non-interactive" },
+        { "name": "build_all", "phase": "build",   "cmd": "yarn build:all" },
+        { "name": "test_unit", "phase": "test",    "cmd": "yarn test:unit -u" }
+      ]
+    },
+
+    "W3": {
+      "title": "Disk micro-benchmarks: large local clone, 1 GB node_modules extract, fio, delete",
+      "image": "base",
+      "timeout_min": 30,
+      "artifacts_in": [ { "from": "W1", "name": "node_modules.tar", "mount": "/seed/node_modules.tar" } ],
+      "steps": [
+        { "name": "clone_large",       "phase": "clone",  "cwd": "/work", "cmd": "git clone --quiet --no-hardlinks /repos/ninja-forms.git /work/w3/nf && git -C /work/w3/nf checkout --quiet 703aec1242bac827c96fd7c22a4a56861248a0fb" },
+        { "name": "untar_node_modules","phase": "untar",  "cwd": "/work", "cmd": "mkdir -p /work/w3/nm && tar -xf /seed/node_modules.tar -C /work/w3/nm" },
+        { "name": "fio_randrw_4k",     "phase": "fio",    "cwd": "/work", "cmd": "mkdir -p /work/fio && fio --name=randrw --directory=/work/fio --size=1G --rw=randrw --bs=4k --ioengine=psync --runtime=30 --time_based --end_fsync=1 --output-format=json --output=/work/out/metrics/fio-randrw-4k.json" },
+        { "name": "fio_seqwrite_1m",   "phase": "fio",    "cwd": "/work", "cmd": "fio --name=seqw --directory=/work/fio --size=1G --rw=write --bs=1m --ioengine=psync --runtime=30 --time_based --end_fsync=1 --output-format=json --output=/work/out/metrics/fio-seqwrite-1m.json" },
+        { "name": "fio_seqread_1m",    "phase": "fio",    "cwd": "/work", "cmd": "fio --name=seqr --directory=/work/fio --size=1G --rw=read --bs=1m --ioengine=psync --runtime=30 --time_based --output-format=json --output=/work/out/metrics/fio-seqread-1m.json" },
+        { "name": "delete_tree",       "phase": "delete", "cwd": "/work", "cmd": "rm -rf /work/w3 /work/fio" }
+      ]
+    },
+
+    "W4": {
+      "title": "ninja-forms: PHP lint + unit tests with coverage, as in action-nf-php-test (one PHP version)",
+      "image": "base",
+      "repo": "ninja-forms",
+      "timeout_min": 30,
+      "env": { "XDEBUG_MODE": "coverage", "COMPOSER_NO_INTERACTION": "1" },
+      "cache": {
+        "C1": ["/work/home/.cache/composer"],
+        "C2": ["/work/home/.cache/composer", "/work/src/vendor"]
+      },
+      "steps": [
+        { "name": "composer_install", "phase": "install", "cmd": "composer install --no-progress" },
+        { "name": "validate",         "phase": "lint",    "cmd": "composer validate" },
+        { "name": "lint",             "phase": "lint",    "cmd": "composer lint" },
+        { "name": "test_unit",        "phase": "test",    "cmd": "composer test:unit" }
+      ]
+    },
+
+    "W5": {
+      "title": "Start-up: container ready, runner process boot, teardown",
+      "kind": "startup",
+      "image": "runner",
+      "user": "61001:61001",
+      "runner_cmd": "/home/runner/bin/Runner.Listener"
+    },
+
+    "W6": {
+      "title": "Isolation: the discovery self-test",
+      "kind": "selftest",
+      "image": "base"
+    }
+  }
+}

@@ -1,0 +1,1187 @@
+{
+ "fastest": {
+  "rows": [
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W6",
+    "cache_state": "-",
+    "total_s": 1,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ],
+    "passed": false,
+    "selftest": {
+     "checks": []
+    }
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W6",
+    "cache_state": "-",
+    "total_s": 1,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ],
+    "passed": true,
+    "selftest": {
+     "checks": []
+    }
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W6",
+    "cache_state": "-",
+    "total_s": 1,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ],
+    "passed": true,
+    "selftest": {
+     "checks": []
+    }
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 100,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 140,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 120,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 100,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 140,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 120,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 100,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 140,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 120,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   }
+  ],
+  "text": "## Profile p1: ?, ? threads, 7.1 GiB, ?, ?\n\n| Runtime | W6 self-test | Isolation | Peak host memory (max over W1/W2 medians) | Eligible |\n|---|---|---|---|---|\n| gvisor | pass | nft | 2,000 MiB | yes |\n| kata | pass | nft | 2,000 MiB | yes |\n| runc (reference) | not run | nft | 2,000 MiB | no |\n\n| Workload | Cache | Runtime | Runs ok/total | Median total | Min\u2013max | vs runc | Median phases |\n|---|---|---|---|---|---|---|---|\n| W1 | C2 | gvisor | 3/3 | 140s | 140s\u2013140s | 1.40\u00d7 |  |\n| W1 | C2 | kata | 3/3 | 120s | 120s\u2013120s | 1.20\u00d7 |  |\n| W1 | C2 | runc | 3/3 | 100s | 100s\u2013100s | \u2014 |  |\n| W2 | C2 | gvisor | 3/3 | 50.0s | 50.0s\u201350.0s | 1.00\u00d7 |  |\n| W2 | C2 | kata | 3/3 | 50.0s | 50.0s\u201350.0s | 1.00\u00d7 |  |\n| W2 | C2 | runc | 3/3 | 50.0s | 50.0s\u201350.0s | \u2014 |  |\n\n**Decision rule (fully warm W1 + W2):**\n- kata: W1+W2 = 170s, W1 vs runc = 1.20\u00d7 (within the 1.5\u00d7 bar)\n- gvisor: W1+W2 = 190s, W1 vs runc = 1.40\u00d7 (within the 1.5\u00d7 bar)\n- **choice: kata**\n"
+ },
+ "speedbar": {
+  "rows": [
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W6",
+    "cache_state": "-",
+    "total_s": 1,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ],
+    "passed": false,
+    "selftest": {
+     "checks": []
+    }
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W6",
+    "cache_state": "-",
+    "total_s": 1,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ],
+    "passed": true,
+    "selftest": {
+     "checks": []
+    }
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W6",
+    "cache_state": "-",
+    "total_s": 1,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ],
+    "passed": true,
+    "selftest": {
+     "checks": []
+    }
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 100,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 200,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 180,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 100,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 200,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 180,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 100,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 200,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 180,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   }
+  ],
+  "text": "## Profile p1: ?, ? threads, 7.1 GiB, ?, ?\n\n| Runtime | W6 self-test | Isolation | Peak host memory (max over W1/W2 medians) | Eligible |\n|---|---|---|---|---|\n| gvisor | pass | nft | 2,000 MiB | yes |\n| kata | pass | nft | 2,000 MiB | yes |\n| runc (reference) | not run | nft | 2,000 MiB | no |\n\n| Workload | Cache | Runtime | Runs ok/total | Median total | Min\u2013max | vs runc | Median phases |\n|---|---|---|---|---|---|---|---|\n| W1 | C2 | gvisor | 3/3 | 200s | 200s\u2013200s | 2.00\u00d7 |  |\n| W1 | C2 | kata | 3/3 | 180s | 180s\u2013180s | 1.80\u00d7 |  |\n| W1 | C2 | runc | 3/3 | 100s | 100s\u2013100s | \u2014 |  |\n| W2 | C2 | gvisor | 3/3 | 50.0s | 50.0s\u201350.0s | 1.00\u00d7 |  |\n| W2 | C2 | kata | 3/3 | 50.0s | 50.0s\u201350.0s | 1.00\u00d7 |  |\n| W2 | C2 | runc | 3/3 | 50.0s | 50.0s\u201350.0s | \u2014 |  |\n\n**Decision rule (fully warm W1 + W2):**\n- kata: W1+W2 = 230s, W1 vs runc = 1.80\u00d7 (OVER the 1.5\u00d7 bar)\n- gvisor: W1+W2 = 250s, W1 vs runc = 2.00\u00d7 (OVER the 1.5\u00d7 bar)\n- **no runtime meets the speed bar: revisit before M4 (see the test plan)**\n"
+ },
+ "bigmem": {
+  "rows": [
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W6",
+    "cache_state": "-",
+    "total_s": 1,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ],
+    "passed": false,
+    "selftest": {
+     "checks": []
+    }
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W6",
+    "cache_state": "-",
+    "total_s": 1,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ],
+    "passed": true,
+    "selftest": {
+     "checks": []
+    }
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W6",
+    "cache_state": "-",
+    "total_s": 1,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ],
+    "passed": true,
+    "selftest": {
+     "checks": []
+    }
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 100,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 1400.5,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 1201,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 7000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 100,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 1400.5,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 1201,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 7000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 100,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 1400.5,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W1",
+    "cache_state": "C2",
+    "total_s": 1201,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 7000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "runc",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "gvisor",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   },
+   {
+    "profile_id": "p1",
+    "profile": {
+     "ram_gib": 7.1,
+     "cpu": {}
+    },
+    "runtime": "kata",
+    "workload": "W2",
+    "cache_state": "C2",
+    "total_s": 50,
+    "status": "ok",
+    "phases": {},
+    "isolation": "nft",
+    "host_mem_delta_peak_mib": 2000,
+    "reference_runtimes": [
+     "runc"
+    ]
+   }
+  ],
+  "text": "## Profile p1: ?, ? threads, 7.1 GiB, ?, ?\n\n| Runtime | W6 self-test | Isolation | Peak host memory (max over W1/W2 medians) | Eligible |\n|---|---|---|---|---|\n| gvisor | pass | nft | 2,000 MiB | yes |\n| kata | pass | nft | 7,000 MiB | no |\n| runc (reference) | not run | nft | 2,000 MiB | no |\n\n| Workload | Cache | Runtime | Runs ok/total | Median total | Min\u2013max | vs runc | Median phases |\n|---|---|---|---|---|---|---|---|\n| W1 | C2 | gvisor | 3/3 | 1,400s | 1,400s\u20131,400s | 14.01\u00d7 |  |\n| W1 | C2 | kata | 3/3 | 1,201s | 1,201s\u20131,201s | 12.01\u00d7 |  |\n| W1 | C2 | runc | 3/3 | 100s | 100s\u2013100s | \u2014 |  |\n| W2 | C2 | gvisor | 3/3 | 50.0s | 50.0s\u201350.0s | 1.00\u00d7 |  |\n| W2 | C2 | kata | 3/3 | 50.0s | 50.0s\u201350.0s | 1.00\u00d7 |  |\n| W2 | C2 | runc | 3/3 | 50.0s | 50.0s\u201350.0s | \u2014 |  |\n\n**Decision rule (fully warm W1 + W2):**\n- gvisor: W1+W2 = 1,450s, W1 vs runc = 14.01\u00d7 (OVER the 1.5\u00d7 bar)\n- **no runtime meets the speed bar: revisit before M4 (see the test plan)**\n"
+ }
+}

@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "In-container bench scripts. Run by the job container as /opt/node22/bin/node /bench/<name>.ts (Node 22.18+, no dependencies)."
+}

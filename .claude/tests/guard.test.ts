@@ -116,7 +116,7 @@ test("write guard: secret files", () => {
 });
 
 test("write guard: no Python (project rule)", () => {
-  assert.equal(w({ file_path: `${REPO}/tools/x.py`, content: "print(1)" }), "ask");
+  assert.equal(w({ file_path: `${REPO}/tools/x.py`, content: "print(1)" }), "deny");
   assert.equal(w({ file_path: `${REPO}/tools/x.ts`, content: "console.log(1)" }), null);
 });
 

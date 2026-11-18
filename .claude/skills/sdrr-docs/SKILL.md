@@ -23,7 +23,7 @@ The repo is design-phase: **the docs are the spec**. A contradiction between two
 |---|---|
 | A security rule or accepted risk | THREAT-MODEL (source of truth), README "six rules", SECURITY.md, CLAUDE.md, `.claude/skills/sdrr-rules` |
 | Blocked ranges / DNS / bridges | NETWORK-ISOLATION (source), SANDBOX self-test table, `bench/isolation/*.nft`, `bench/config.example.json` `dns` |
-| Container flags / runtime | SANDBOX (source), ARCHITECTURE components, TEST-PLAN-M2 matrix, `bench/benchlib/core.py` |
+| Container flags / runtime | SANDBOX (source), ARCHITECTURE components, TEST-PLAN-M2 matrix, `bench/lib/core.ts` |
 | A caching rule or mirror | CACHING (source), NETWORK-ISOLATION `sdrr-svc`, USING-THE-RACK, THREAT-MODEL risks |
 | A CLI command | ARCHITECTURE components (source), README quickstart, INSTALL, SECURITY |
 | Broker API / hardening | ARCHITECTURE (source), ADMIN-SETUP, USING-THE-RACK (capacity/fallback) |
