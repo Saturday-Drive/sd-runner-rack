@@ -77,7 +77,7 @@ test("output is identical to the Python harness (decision cases, incl. a .5 tie)
 });
 
 test("output on the committed WSL dev results is identical to the Python harness", () => {
-  const text = summary.summarize(summary.load(join(BENCH, "results"), "wsl-dev"));
+  const text = summary.summarize(summary.load(join(BENCH, "tests", "fixtures", "results"), "wsl-dev"));
   assert.equal(text + "\n", fixture("python-summary-wsl-dev.txt")); // print() added the final newline
 });
 

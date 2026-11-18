@@ -106,7 +106,7 @@ test("profile id ignores software and speed, changes with hardware", () => {
 
 test("profile id is byte-compatible with the Python harness", () => {
   // The real WSL dev profile: results before and after the port group under one id.
-  const real = JSON.parse(readFileSync(join(BENCH, "results", "wsl-dev", "618c64e1e795", "profile.json"), "utf8"));
+  const real = JSON.parse(readFileSync(join(BENCH, "tests", "fixtures", "results", "wsl-dev", "618c64e1e795", "profile.json"), "utf8"));
   assert.equal(host.profileId(real), "618c64e1e795");
   // Ids Python computed for edge inputs: non-ASCII model, quotes and
   // backslashes, ties in round(ram_gib) (14.5 -> 14, 15.5 -> 16), missing fields.
