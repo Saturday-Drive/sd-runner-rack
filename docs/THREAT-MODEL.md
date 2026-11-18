@@ -26,15 +26,16 @@ Out of scope: a compromised GitHub, an attacker with physical access, or a teamm
 | 1 | Ephemeral runners | Persistence between jobs, cross-repo tampering (threat 2) | JIT runner configs are valid for one job only. The sandbox is destroyed or wiped by the root/SYSTEM agent, which the job can't touch. |
 | 2 | Dedicated runner group, private repos only | Outsider code (threat 4) | Runner group `sd-runner-rack`: `visibility: selected`, `allows_public_repositories: false`. The broker always passes this group's id, and the machine can't choose another. |
 | 3 | No secrets on the rack | Secret theft by threat 1 | Policy in [USING-THE-RACK.md](USING-THE-RACK.md). The runner group can be limited to specific workflow files (`restricted_to_workflows`). Repos without secrets are preferred. |
-| 4 | Network isolation | Pivoting into home LANs (threat 1) | Host firewall scoped to the sandbox identity, checked before every job. See [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md). |
+| 4 | Network isolation and encapsulation | Pivoting into, or even discovering, home LANs and host details (threat 1) | Each job runs in a container or VM with its own network stack. The host filters the sandbox network in both directions. A discovery self-test runs before every job. See [SANDBOX.md](SANDBOX.md) and [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md). |
 | 5 | No admin tokens handed out | Credential sprawl (threat 3) | Only the broker holds the App key. Machines hold a per-machine Ed25519 key that can only ask for JIT configs and can be revoked. |
 | 6 | Opt-in only | Accidental or automatic takeover of devices | `scan` only reports. `enroll` runs locally, needs admin rights on the machine plus the owner's GitHub approval, and refuses to run inside CI. |
 
 ## Remaining risks we accept for v1
 
-- **Shared-kernel containers on Linux.** A container escape through a kernel bug would give root on the host. Mitigations: hardened container flags, unattended-upgrades, and spare machines only. v2: a VM per job.
-- **User-level sandboxes on macOS and Windows are weaker than VMs.** Jobs run as a standard user on the real OS. A local privilege-escalation bug would defeat it.
-- **On macOS, ICMP and Bonjour browsing reach the LAN**, as described in NETWORK-ISOLATION.md.
+- **Shared-kernel containers on Linux.** A container escape through a kernel bug would give root on the host. Mitigations: hardened container flags, gVisor (being evaluated in M2), unattended-upgrades, and spare machines only. v2: a VM per job.
+- **VM escapes on macOS and Windows.** These are rare and high-value bugs. Mitigation: keep host OSes updated.
+- **The job sees the teammate's public IP** through any server it contacts. See [SANDBOX.md](SANDBOX.md#what-the-job-can-still-see-accepted).
+- We rejected user-account sandboxes on macOS and Windows because they let a job discover host processes, interfaces, Wi-Fi and LAN neighbours. See [SANDBOX.md](SANDBOX.md#why-a-user-account-is-not-enough).
 - **Internet egress is open in `lan-deny` mode.** A job can send data from the checkout to any public host. This is the same exposure as hosted runners, and it's why rule 3 matters.
 - **`GITHUB_TOKEN`** is available to every job. Workflows should set `permissions: contents: read`.
 - **The broker is a single point of failure for new jobs.** If it's down, the rack goes idle and GitHub queues the jobs. That fails safe.

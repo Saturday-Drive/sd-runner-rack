@@ -17,7 +17,7 @@ The first layer gives each job its own small virtual network with only an intern
 
 ## The policy (`lan-deny`, the default)
 
-These rules apply to traffic from the **job sandbox identity**: the container on Linux, or the runner user on macOS and Windows. The host's own traffic and the owner's own processes are not affected.
+These rules apply to traffic from the **job sandbox**: the container on Linux, or the VM on macOS and Windows (see [SANDBOX.md](SANDBOX.md)). The host's own traffic and the owner's own processes are not affected.
 
 **Blocked destinations (IPv4):**
 
@@ -41,36 +41,28 @@ These rules apply to traffic from the **job sandbox identity**: the container on
 ## Fail closed
 
 - Before **every** job, the agent re-checks that the rules are in place and runs a quick self-test **as the sandbox identity**. If either fails, it doesn't ask for a job and it reports the machine as `unhealthy`.
-- The self-test must see:
-  - **These fail:** a TCP connection to the default gateway, a TCP connection to another LAN address it noted at enroll time, and `169.254.169.254:80`.
-  - **This succeeds:** `https://api.github.com`.
+- The self-test runs **inside a real sandbox** and checks both reachability and discovery: no LAN connections, no mDNS/SSDP replies, no private hops in `traceroute`, no host interfaces or processes visible, and GitHub reachable. The full list is in [SANDBOX.md](SANDBOX.md#the-discovery-self-test).
 - `sdrr isolate --test` runs the full test by hand. `sdrr enroll` runs it before registering the machine.
 
 ## Per-OS implementation
 
 Confidence markers: ✅ standard, well-documented mechanism · 🔶 believed to work, must be checked in a spike before v1 · ⚠️ known gap.
 
-### Linux (Ubuntu)
+Every job runs in a sandbox with **its own network stack**: a network-namespaced container on Linux, a VM on macOS and Windows. The job never shares the host's interfaces, ARP table, Wi-Fi or system discovery services, so it can't discover them. The full design is in [SANDBOX.md](SANDBOX.md). Filtering happens on the host side of the sandbox's virtual network:
 
-- **Sandbox:** a fresh container for each job, built from the rack's runner image and destroyed afterwards. It has no `--privileged`, all capabilities dropped (`--cap-drop ALL`), `no-new-privileges`, a non-root user, CPU and memory limits, and no host mounts. **The Docker socket is never passed in.** ✅
-- **Network:** the containers attach to a dedicated bridge, `sdrr0`. The rules are installed in the `DOCKER-USER` chain (Docker's documented hook for user filtering), match only the `sdrr0` interface, and drop the ranges above. A matching INPUT rule drops sandbox traffic addressed to the host itself. ✅
-- **DNS:** containers start with `--dns 1.1.1.1 --dns 9.9.9.9`. ✅
-- ⚠️ **Jobs that need Docker themselves** (service containers, `container:` jobs, `docker build`) are **not supported in v1**. Running them safely needs Docker-in-Docker with sysbox, or a VM per job, which is v2.
+| Host | Sandbox network | Where filtering happens | Confidence |
+|------|-----------------|-------------------------|------------|
+| Ubuntu | Bridge `sdrr0` | nftables / `DOCKER-USER` chain, plus INPUT rules for traffic to the host | ✅ |
+| macOS | vmnet NAT bridge, or a user-space network stack in the agent | pf rules on the bridge interface, or the agent's own NAT refusing LAN destinations | 🔶 |
+| Windows 11 Pro | Internal vSwitch `sdrr` + `New-NetNat` | Hyper-V port ACLs on the VM's adapter (`Add-VMNetworkAdapterExtendedAcl`) | 🔶 |
 
-### macOS
+On top of the blocked destinations above, the host also:
+- drops traffic from the sandbox to the host itself, and between sandboxes;
+- drops traffic **from** LAN addresses **to** the sandbox, so ICMP errors from the home router can't reveal it through `traceroute`;
+- turns IPv6 off inside the sandbox network.
 
-- **Sandbox:** a hidden standard (non-admin) user, `_sdrr`, created by `sdrr enroll`. Jobs run natively, because that's the point of a Mac runner. Between jobs, the agent (a root LaunchDaemon) kills every `_sdrr` process and resets that user's home and temp directories from a clean template. ✅
-- **Network:** a pf anchor, `com.saturdaydrive.sdrr`, is loaded at boot by a LaunchDaemon. Its rules use pf's `user` match, for example `block drop out quick proto { tcp udp } to <sdrr_lan> user _sdrr`. 🔶 The `user` match is a documented pf feature, but it must be tested on current macOS, including surviving OS updates. The agent re-checks before every job anyway.
-- ⚠️ pf's `user` match only applies to TCP and UDP. Unprivileged ICMP (`ping`) to LAN hosts is **not** blocked by it, so a job could ping-sweep the LAN to learn which hosts exist, though it still can't connect to them.
-- ⚠️ DNS and Bonjour lookups go through `mDNSResponder`, a system service, so a job can **see** the names Bonjour advertises on the LAN without sending packets itself. It still can't connect to them.
-- **v2:** a VM per job on Apple Silicon (for example Tart or Apple's Virtualization.framework) closes both gaps.
-
-### Windows
-
-- **Sandbox:** a dedicated local standard user, `sdrr-runner`. The runner service runs as that user. Between jobs, the agent (a SYSTEM service) kills the user's processes and deletes its work directories and temp folders. ✅
-- **Network:** outbound **block** rules in Windows Defender Firewall for the ranges above, scoped to that user's SID with `New-NetFirewallRule -Direction Outbound -Action Block -RemoteAddress <ranges> -LocalUser "D:(A;;CC;;;<SID>)"`. 🔶 Filtering by user is supported by the underlying Windows Filtering Platform, but it must be confirmed for outbound non-IPsec traffic in a spike. The fallback is a small WFP filter installed by the agent.
-- The agent also checks that the firewall is **enabled on every profile**, and that no Group Policy setting disables local rules.
-- **v2:** Hyper-V or Windows Sandbox per job, on Pro editions.
+- ⚠️ **Linux jobs that need Docker themselves** (service containers, `container:` jobs, `docker build`) are **not supported in v1**. They need a Linux VM per job, which is v2.
+- The agent also checks that the host firewall or ACLs are in place and that no Group Policy or OS update has removed them. Failing that check fails closed, like everything else here.
 
 ## What isolation does *not* cover
 

@@ -6,6 +6,7 @@ sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-l
 - `docs/THREAT-MODEL.md`: the six security rules. They are hard constraints, not preferences.
 - `docs/NETWORK-ISOLATION.md`: how jobs are kept off the host's LAN, per OS, with confidence markers.
 - `docs/ARCHITECTURE.md`: components, trust boundaries, broker API.
+- `docs/SANDBOX.md`: the job's sandbox (a container with its own namespaces on Linux, a VM on macOS and Windows) and the discovery self-test. A user account is never a sandbox.
 
 ## Hard rules
 - Jobs are ephemeral: one JIT runner per job, and the sandbox is destroyed or wiped afterwards.

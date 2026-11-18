@@ -6,13 +6,14 @@
 
 **Use a spare machine, never your daily laptop.** Jobs run code from many repos. Even with isolation in place, the machine should hold nothing you'd mind losing.
 
-| Need | Ubuntu 24.04 / 26.04 | macOS 14+ | Windows 11 |
+| Need | Ubuntu 24.04 / 26.04 | macOS 14+ | Windows 11 **Pro / Enterprise** |
 |------|---------------------|-----------|------------|
 | Admin rights | `sudo` | an admin account | an admin PowerShell |
 | Node.js 20+ and git | `apt` / nodesource | Homebrew | winget |
-| Container runtime | Docker Engine | — | — |
-| Disk free | 30 GB+ | 50 GB+ (Xcode) | 40 GB+ |
-| RAM | 8 GB+ | 8 GB+ | 8 GB+ |
+| Sandbox runtime | Docker Engine | Built in (Virtualization.framework) | Hyper-V (enabled by `enroll`; virtualization must be on in the BIOS) |
+| Job OS offered | Linux | macOS (Apple Silicon only) and Linux | Linux (Windows guests pending licensing) |
+| Disk free | 30 GB+ | 100 GB+ (macOS golden image + Xcode) | 60 GB+ |
+| RAM | 8 GB+ | 16 GB+ recommended (VMs) | 16 GB+ recommended (VMs) |
 | Power | Plugged in, sleep disabled (`doctor` checks this) | same | same |
 
 You also need a GitHub account in the `Saturday-Drive` org, and membership in the rack team (ask an admin).
@@ -60,8 +61,8 @@ npx sdrr enroll
 
 What happens, in order (it stops at the first failure):
 1. It runs `doctor` again.
-2. It creates the sandbox identity: the container setup on Linux, the hidden `_sdrr` user on macOS, or the `sdrr-runner` user on Windows.
-3. It installs the network-isolation rules and **tests them**: it confirms the sandbox can't reach your router or your LAN, and that it can reach GitHub.
+2. It sets up the sandbox: the container runtime on Linux, or the VM runtime and golden image on macOS and Windows (this download or build can take a while).
+3. It installs the network filtering and **tests it from inside a real sandbox**: it confirms the sandbox can't reach or discover your router, your LAN, this machine's processes or its Wi-Fi, and that it can reach GitHub.
 4. It shows a code. Open the link, sign in to GitHub and enter the code to approve the machine.
 5. It installs and starts the background agent.
 

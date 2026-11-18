@@ -41,13 +41,13 @@ The project exists only if these rules hold. Details are in [docs/THREAT-MODEL.m
 
 ## Platforms (v1)
 
-| OS | Job sandbox | Isolation enforced by |
-|----|-------------|-----------------------|
-| Ubuntu 24.04 / 26.04 LTS | Fresh container per job | nftables/iptables rules on a dedicated bridge |
-| macOS 14+ | Dedicated hidden user, wiped between jobs | pf anchor matching that user |
-| Windows 11 | Dedicated local user, wiped between jobs | Windows Defender Firewall rules scoped to that user |
+| Host OS | Job sandbox (fresh per job) | Network filtering, on the host |
+|---------|-----------------------------|--------------------------------|
+| Ubuntu 24.04 / 26.04 LTS | Hardened container with its own network namespace | nftables on bridge `sdrr0` |
+| macOS 14+ | Virtualization.framework VM (macOS guests on Apple Silicon only; Linux guests on any Mac) | pf on the vmnet bridge, or the agent's own NAT |
+| Windows 11 Pro / Enterprise | Hyper-V VM | Hyper-V port ACLs |
 
-Android, iOS and other devices are out of scope for v1.
+A job only ever sees its own sandbox: no host processes, files, Wi-Fi, ARP table or LAN neighbours. See [docs/SANDBOX.md](docs/SANDBOX.md). Windows Home (no Hyper-V), Android, iOS and other devices are out of scope for v1.
 
 ## Documentation
 
@@ -57,6 +57,7 @@ Android, iOS and other devices are out of scope for v1.
 | [docs/USING-THE-RACK.md](docs/USING-THE-RACK.md) | Repo maintainers | Opting in, `runs-on`, what must not run on the rack |
 | [docs/ADMIN-SETUP.md](docs/ADMIN-SETUP.md) | Org admin / app manager | GitHub App, runner group, broker, org settings |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Contributors | Components, trust boundaries, job lifecycle |
+| [docs/SANDBOX.md](docs/SANDBOX.md) | Everyone | The job's sandbox per OS, what it can and can't see, the discovery self-test |
 | [docs/NETWORK-ISOLATION.md](docs/NETWORK-ISOLATION.md) | Everyone | How the sandbox is kept off your LAN, per OS |
 | [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) | Everyone | Threats, the six rules, remaining risks |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Contributors | Milestones and open decisions |
