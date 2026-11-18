@@ -50,9 +50,21 @@ Language: TypeScript (Node 20+), so code can be reused from deviceRack's scanner
 2. The agent sends `POST /jit` to the broker, signed with the machine key.
 3. The broker calls `POST /orgs/Saturday-Drive/actions/runners/generate-jitconfig` with `runner_group_id = <sd-runner-rack>`, the name `sdrr-<machine>-<slot>-<n>`, and labels derived from the hardware facts recorded at enrollment.
 4. The agent starts a fresh job container on the rack Docker Engine (directly on Ubuntu; through the rack VM's control channel on v1.1 hosts). It passes the JIT config as an environment variable and runs `run.sh --jitconfig`. The runner registers and waits idle: this is the **warm runner**. When GitHub assigns a job, the runner runs it and exits. The machine key never leaves the host.
-5. The container is removed (`--rm`), and the agent goes straight back to step 1, so the next warm runner is ready within seconds. On v1.1 hosts, the rack VM itself is rebuilt from the clean image weekly, after updates, and whenever a health check fails.
+5. **Logs are saved before the container goes.** The agent copies the runner's `_diag` directory (`Runner_*` and `Worker_*` logs) out of the container, removes token-like strings, and sends it to the broker (`POST /logs`). GitHub states that ephemeral runners' logs "must be forwarded and preserved externally", since they're lost when the runner is removed.
+6. The container is removed, and the agent goes straight back to step 1, so the next warm runner is ready within seconds. On v1.1 hosts, the rack VM itself is rebuilt from the clean image weekly, after updates, and whenever a health check fails.
 
 The broker allows one open JIT config per machine slot, so a stolen machine key can't flood the org with runners.
+
+GitHub's queue timing (from the self-hosted runner reference) that the agent and repos must respect:
+- **60 seconds:** if the runner GitHub assigned a job to doesn't pick it up within 60 s, GitHub puts the job back in the queue. A warm runner that died silently therefore costs a job about a minute, not a failure. The agent's health check restarts any warm runner whose container has exited.
+- **24 hours:** a job that waits more than 24 hours in the queue **fails**. If the whole rack is paused (for example by the watchdog), repos without the hosted fallback will see failures after a day.
+
+## Runner version lifecycle
+
+GitHub stops sending jobs to a runner version **63 days** after a newer version is released, and sooner for critical security updates. Our runner images are pinned and read-only, so runners can't update themselves inside a job container. Instead:
+- The runner's self-update is **disabled** in the image 🔶 (the exact switch for JIT runners is confirmed in M4). Updates only arrive through image rebuilds, so every runner on the rack runs a known, reviewed version.
+- This repo's CI watches `actions/runner` releases and **opens a PR** to rebuild the image flavors as soon as one appears, alongside the weekly rebuild for OS patches.
+- The broker's scheduled check reads the runner end-of-life dates that GitHub's REST API publishes (`registration_deprecates_at`, `runtime_deprecates_at`). It alerts admins when the rack's version is within 14 days of either date.
 
 ## Labels
 
@@ -91,6 +103,23 @@ These guards are a courtesy to people using the CLI. The firewall is what actual
 | POST | `/machines/{id}/revoke` | Machine signature, owner, or admin | Remove a machine and delete its runners |
 | GET | `/machines` | Org member | List machines, owners and last-seen times |
 | GET | `/capacity?labels=…` | GitHub Actions OIDC token from a **hosted** job in an org repo | Number of idle rack runners matching the labels, for the hosted fallback pattern ([USING-THE-RACK.md](USING-THE-RACK.md#hosted-fallback)) |
+| POST | `/logs` | Machine signature | Upload one finished runner's `_diag` logs. Kept **14 days**, readable by rack admins only |
+
+## Broker implementation: two options
+
+Both keep the same security model: the App key stays in the broker, machines only make outbound connections, every machine is admin-approved, and every runner is a single-use JIT runner.
+
+| | **A. Our own JIT broker** (current draft) | **B. Built on GitHub's Runner Scale Set Client** |
+|---|---|---|
+| What it is | The broker mints a JIT config whenever an approved machine asks, so there's always one warm runner per slot | GitHub's open-source Go module for custom autoscalers (the same scale-set APIs ARC uses, without Kubernetes). The broker runs a **listener** that receives "job available" messages for a runner scale set, then hands a JIT config to an idle approved machine |
+| How jobs pick it | `runs-on` with our labels (`sd-rack`, `linux`, `x64`, `img-node`…) | The scale set name (for example `sd-rack-x64-node`). GitHub's reference mentions scale-set runners can carry several labels; to be confirmed against our label scheme 🔶 |
+| Demand awareness | None: runners wait idle; `/capacity` is our own estimate | Built in: the listener knows exactly how many jobs are waiting, which makes `/capacity`, the hosted fallback and future wake-up of sleeping machines more accurate |
+| GitHub support | Uses the documented JIT REST API, but the orchestration is ours | GitHub's supported reference path for autoscaling outside Kubernetes |
+| Hosting | Works on a Cloudflare Worker (short requests plus cron) | The listener holds a **long-running connection** to GitHub, so it needs a small always-on VM or container service rather than a Worker |
+| Start-up latency | Lowest: the runner is already registered when the job arrives | The JIT config is created when the job arrives. The container can be pre-started and wait for its config, so the extra delay should be seconds |
+| Code to maintain | A small TypeScript service | Go (the module), so a second language in the repo |
+
+**Proposal:** prototype B during M3. If its labels fit our routing and a small VM is acceptable, prefer it, since it's GitHub's supported path. Otherwise ship A.
 
 ## Broker hardening
 
@@ -100,10 +129,11 @@ The App's *Self-hosted runners: write* permission can't be narrowed. Besides cre
 - **Watchdog for group changes.** A scheduled check (every 5 min) compares the runner group with `config/runner-group.json` in this repo: `visibility: selected`, `allows_public_repositories: false`, the expected repo list, and every repo private. If anything has changed, the broker **stops minting JIT configs** (fail closed) and alerts the admins. It doesn't auto-fix; a person investigates.
 - **Secrets:** the App key lives only in the platform's secret store, is never logged, and is rotated on any suspicion.
 - **Audit log** of every enroll, approve, JIT, revoke and watchdog event, kept outside the broker's writable store where possible.
+- **GitHub's org audit log as a second signal.** GitHub records runner and runner-group changes in the organization audit log. The broker watchdog catches drift by polling, but the audit log shows **who** changed what. 🔶 On the Team plan the audit log appears to be available only in the UI (the audit-log API and streaming are Enterprise features), so rack admins review the runner and runner-group events there **monthly** and after any watchdog alert.
 - **Rate limits:** one open JIT config per machine slot, a per-machine request rate, and a global ceiling on rack runners.
 - **Deployment only from `main`** of this repo, which is protected and covered by CODEOWNERS.
 
 ## State
 
-- **Broker:** the machines table (id, public key, owner, facts, status `pending`/`approved`/`revoked`, last seen) and the audit log.
-- **Agent:** config, the machine key, the rules version and health. Nothing about jobs is kept after a job ends.
+- **Broker:** the machines table (id, public key, owner, facts, status `pending`/`approved`/`revoked`, last seen), the audit log, and runner logs (14 days).
+- **Agent:** config, the machine key, the rules version and health. Nothing about jobs is kept on the machine after a job ends; its runner logs have already been sent to the broker.

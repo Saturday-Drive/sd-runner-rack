@@ -2,7 +2,27 @@
 
 ## 1. Ask for access
 
-Open an issue in this repo with the repo name. An admin adds it to the `sd-runner-rack` runner group. **Only private repos are accepted.**
+Open an issue in this repo with the repo name and the checklist below filled in. A rack admin checks it, adds the repo to `config/runner-group.json` by PR, and adds it to the `sd-runner-rack` runner group. **Only private repos are accepted.**
+
+### Onboarding checklist (required before a repo joins)
+
+A repo's workflows decide what runs on teammates' machines, so the repo must follow GitHub's secure-use guidance:
+
+- [ ] The repo is **private**, and fork pull-request workflows are off (or need approval).
+- [ ] **CODEOWNERS covers `.github/workflows/`**, and branch protection on the default branch requires a CODEOWNERS review. Workflow changes then need a designated reviewer.
+- [ ] The default **`GITHUB_TOKEN` permission is read-only**; jobs raise permissions individually, and only when needed.
+- [ ] **"Allow GitHub Actions to create and approve pull requests" is off.**
+- [ ] **Every third-party action is pinned to a full commit SHA** taken from the action's own repository, not a fork.
+- [ ] **Dependabot keeps actions up to date** (the `github-actions` ecosystem in `dependabot.yml`), and dependency review runs on pull requests.
+- [ ] **No script injection:** untrusted values (`github.event.*`, branch names, PR titles) never appear inline in `run:` steps. Put them in `env:` first and use the quoted shell variable instead:
+  ```yaml
+  - env:
+      TITLE: ${{ github.event.pull_request.title }}
+    run: echo "$TITLE"
+  ```
+- [ ] **No `pull_request_target` or `workflow_run` workflow checks out PR code** on any runner.
+- [ ] The jobs meant for the rack follow section 3 below: no secrets, no `id-token: write`, no deploys.
+- [ ] Recommended: CodeQL (which includes Actions workflow checks) and OpenSSF Scorecard are enabled.
 
 ## 2. Target the rack
 
@@ -30,7 +50,7 @@ Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, 
 ✅ Lint, typecheck, unit and integration tests, builds whose output is only uploaded as a workflow artifact, and cache warming.
 
 ❌ **Never on the rack:**
-- Any job that reads `secrets.*` other than `GITHUB_TOKEN`.
+- Any job that reads `secrets.*` other than `GITHUB_TOKEN`. **This includes environment secrets protected by required reviewers:** GitHub notes that on self-hosted runners these "are not run in an isolated environment".
 - `permissions: id-token: write` (cloud OIDC roles).
 - Deploys, releases, publishing packages, and app-store or signing steps.
 - `pull_request_target` and `workflow_run` triggers that check out PR code.
@@ -78,3 +98,9 @@ jobs:
 ```
 
 There's a small race: a runner that was idle can be taken just before your job queues. The job then waits for the next free rack runner. Make sure the job also works on `ubuntu-latest`.
+
+**GitHub's queue limits** (from the self-hosted runner reference):
+- A job that waits in the queue for **more than 24 hours fails**.
+- If the runner a job was given doesn't pick it up within **60 seconds**, the job goes back in the queue. A rack machine dropping out costs about a minute, not a failure.
+
+Without the fallback, a paused rack (for example during a watchdog alert) turns into failed jobs after a day.

@@ -35,7 +35,7 @@ This repo's CI builds, signs and publishes a few **image flavors**:
 | `php` | base + PHP 8.x, Composer, common extensions | `img-php` |
 | `android` | base + JDK 17/21, Android SDK command-line tools, Gradle | `img-android` |
 
-Images are pinned by digest, and every machine pre-pulls them. A machine advertises a flavor label only when it has that image locally. Images are rebuilt weekly for security patches.
+Images are pinned by digest, and every machine pre-pulls them. A machine advertises a flavor label only when it has that image locally. Images are rebuilt weekly for security patches, **and immediately when GitHub releases a new runner version**: runners more than 63 days behind stop receiving jobs (see [ARCHITECTURE.md](ARCHITECTURE.md#runner-version-lifecycle)).
 
 ### 3. Package mirrors (pull-through, read-only for jobs) 🔶
 One mirror service per ecosystem, on each machine, on their own Docker network `sdrr-svc`:
@@ -61,6 +61,8 @@ Jobs keep using `actions/cache` and the caching built into `setup-node`, `setup-
 3. **Uploads** go straight to GitHub, and are never put in the local copy until GitHub lists them as entries.
 
 So a job only ever receives bytes that GitHub authorized for that job's token in that request (C1, C5). The mirror passes the job's token through but never stores it (C8).
+
+The traffic involved: cache lookups and uploads go to `results-receiver.actions.githubusercontent.com`, and the cached bytes come from `*.blob.core.windows.net` (per GitHub's self-hosted runner reference). The mirror sits in front of the second; the first always reaches GitHub.
 
 Spike questions:
 - How to route the runner's cache calls to the mirror: an endpoint override in our runner image (preferred), or intercepting only GitHub's cache hostnames with a rack CA trusted only inside job images.

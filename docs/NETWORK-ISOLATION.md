@@ -37,10 +37,22 @@ Layer 1 gives each job a small virtual network whose only exit is the internet. 
 - All IPv6 inside `sdrr0`.
 
 **Allowed:**
-- DNS, but **only to pinned public resolvers** (`1.1.1.1`, `9.9.9.9`). Never to the router, which sits on the LAN.
+- DNS, but **only to pinned, malware-filtering public resolvers**: Quad9 (`9.9.9.9`) and Cloudflare's malware-blocking resolver (`1.1.1.2`). Never to the router, which sits on the LAN. Filtering resolvers refuse known malware and mining domains, much like the `/etc/hosts` blocklist GitHub's hosted runners use against crypto-mining and malicious hosts.
 - TCP and UDP to every other (public) address, so `npm ci`, `apt`, Docker Hub and similar keep working.
 
-**Strict mode (`github-only`, planned for v2):** all container traffic goes through an egress proxy in the same Docker environment. The proxy allows only the domains GitHub's `/meta` endpoint lists for Actions, plus a per-rack list of package registries.
+**Strict mode (`github-only`, planned for v2):** all container traffic goes through an egress proxy in the same Docker environment, which allows only the domains below plus the cache mirrors' upstreams. GitHub's self-hosted runner reference requires **outbound HTTPS on port 443** and at least **70 kbps** up and down. It lists these domains:
+
+| Needed for | Domains |
+|------------|---------|
+| **Always** | `github.com`, `api.github.com`, `*.actions.githubusercontent.com` |
+| Downloading actions | `codeload.github.com` |
+| Logs, job summaries, artifacts, **caches** | `results-receiver.actions.githubusercontent.com`, `*.blob.core.windows.net` |
+| Runner updates (not needed on the rack: images carry the runner) | `objects.githubusercontent.com`, `objects-origin.githubusercontent.com`, `github-releases.githubusercontent.com`, `github-registry-files.githubusercontent.com` |
+| GitHub Packages / ghcr (only if a repo pulls public images or packages) | `*.pkg.github.com`, `pkg-containers.githubusercontent.com`, `ghcr.io` |
+| Git LFS | `github-cloud.githubusercontent.com`, `github-cloud.s3.amazonaws.com` |
+| Release assets | `release-assets.githubusercontent.com` |
+
+GitHub notes that only these names are stable, and that the `CNAME` records behind them change over time. So the proxy must filter **by name** (TLS SNI or HTTP CONNECT host), never by resolved IP. Re-check this table against GitHub's reference at every runner image rebuild.
 
 ## Layer 1: the rack network rules (Linux, the same on every host) ✅
 

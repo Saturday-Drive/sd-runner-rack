@@ -23,22 +23,22 @@ App managers can create and configure org apps, but installing one on the org us
 
 ## 3. Create the runner group
 
-This can be done in the UI *(owner)*, or by the App itself through the API, since runner groups fall under the *Self-hosted runners* permission 🔶:
+*(owner)* In the UI: Settings → Actions → Runner groups → New runner group.
+- Name: `sd-runner-rack`
+- Repository access: **Selected repositories** (none yet)
+- **Allow public repositories: unchecked** (the default)
 
-```
-POST /orgs/Saturday-Drive/actions/runner-groups
-{
-  "name": "sd-runner-rack",
-  "visibility": "selected",
-  "selected_repository_ids": [],
-  "allows_public_repositories": false,
-  "restricted_to_workflows": false
-}
-```
+Record the group's `id`. The broker passes it on every JIT request.
 
-Record the `id`. The broker passes it on every JIT request.
+Create it as a person, in the UI. Rule: the App/broker never creates or edits runner groups, so a compromised broker can't open the rack to public repos.
 
-Adding a repo: `PUT /orgs/Saturday-Drive/actions/runner-groups/{id}/repositories/{repo_id}`. Only add **private** repos whose maintainers have read [USING-THE-RACK.md](USING-THE-RACK.md).
+Adding a repo: only add **private** repos that pass the [onboarding checklist](USING-THE-RACK.md#onboarding-checklist-required-before-a-repo-joins). Then:
+1. Add the repo to `config/runner-group.json` by PR.
+2. Add it to the runner group in the GitHub UI (Settings → Actions → Runner groups → `sd-runner-rack` → Selected repositories).
+
+The broker never changes the group itself (see [ARCHITECTURE.md](ARCHITECTURE.md#broker-hardening)). Until both steps match, the watchdog keeps the rack paused.
+
+The GitHub docs confirm that organizations on the **Team plan** can create custom runner groups, and that a group allows only private repos by default.
 
 ## 4. Org Actions settings *(owner)*: check these
 
@@ -55,7 +55,18 @@ Hosting is still an open decision (see [ROADMAP.md](ROADMAP.md)). Whatever runs 
 - Storage for the machines table and the audit log.
 - A GitHub team **`runner-rack-admins`**, whose members approve machines (`POST /machines/{id}/approve`).
 - The **group watchdog**: a scheduled check every 5 minutes against `config/runner-group.json` in this repo. If the group drifts, JIT minting stops and the admins are alerted (see [ARCHITECTURE.md](ARCHITECTURE.md#broker-hardening)). To add a repo to the rack, update that file by PR **and** add the repo in the GitHub UI. Until both match, the watchdog keeps the rack paused.
-- An alert channel (Slack or email) for watchdog and health alerts.
+- An alert channel (Slack or email) for watchdog, runner-version and health alerts.
+- Object storage for **runner logs** (`_diag`), kept 14 days and readable by rack admins only.
+- If the scale-set option is chosen ([ARCHITECTURE.md](ARCHITECTURE.md#broker-implementation-two-options)): a small always-on VM or container service for the listener, since it holds a long-running connection.
+
+## Recurring admin tasks
+
+| When | Task |
+|------|------|
+| Each repo request | Check the [onboarding checklist](USING-THE-RACK.md#onboarding-checklist-required-before-a-repo-joins), then update `config/runner-group.json` by PR and the group in the UI |
+| Each new machine | Approve or reject it in the broker |
+| On alert | Watchdog drift: find out who changed the group in the org **audit log**. Runner-version deadline: merge the image rebuild PR |
+| Monthly | Review the org audit log for runner and runner-group events, remove stale machines, and check the org Actions settings (section 4) |
 
 ## 6. Protect this repo *(owner or repo admin)*
 
