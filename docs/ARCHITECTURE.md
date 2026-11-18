@@ -142,7 +142,7 @@ Both keep the same security model: the App key stays in the broker, machines onl
 | Start-up latency | Lowest: the runner is already registered when the job arrives | The JIT config is created when the job arrives. The container can be pre-started and wait for its config, so the extra delay should be seconds |
 | Code to maintain | A small TypeScript service | Go (the module), so a second language in the repo |
 
-**Proposal:** prototype B during M3. If its labels fit our routing and a small VM is acceptable, prefer it, since it's GitHub's supported path. Otherwise ship A.
+**Decided (2026-11-19): A**, on a Cloudflare Worker with D1, R2 and a cron trigger. B is built on GitHub's Go module, and this project is TypeScript and bash only; B also needs an always-on VM. B stays worth a look if the rack moves to many slots on servers, where demand awareness matters (see [PERFORMANCE.md](PERFORMANCE.md#tunables-by-tier)).
 
 ## Broker hardening
 
