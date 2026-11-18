@@ -16,7 +16,25 @@
 | **GitHub App "SD Runner Rack"** | Owned by the Saturday-Drive org | Org permission: *Self-hosted runners: read & write*, nothing else | Lets the broker call the runner APIs |
 | **Runner group `sd-runner-rack`** | GitHub org settings | — | Controls which repos can use the rack |
 
-Language: TypeScript (Node 20+), so code can be reused from deviceRack's scanner. A single-binary build may come later, so teammates don't need Node installed.
+Language: TypeScript on Node 22.18+ (Node runs the `.ts` files directly; `tsc` only type-checks), so code can be reused from deviceRack's scanner. Host scripts are bash. No Python. A single-binary build may come later, so teammates don't need Node installed.
+
+## Implementation layout
+
+npm workspaces, one per component. Dependencies are pinned exactly in `package-lock.json`, and CI installs with `npm ci --ignore-scripts`.
+
+| Workspace | Owns |
+|-----------|------|
+| `packages/shared` | **The contract** between all the others: broker API request/response types with strict validators, machine request signing (Ed25519), labels and runner names, machine status, shared constants (paths, bridges, blocked ranges, flavors, job uids), the `config/runner-group.json` schema. Runtime-neutral: it runs unchanged in Node and in a Cloudflare Worker, and CI type-checks it a second time with the Web Worker lib and no Node types. |
+| `packages/cli` | The `sdrr` command a person runs. |
+| `packages/agent` | The root `sdrr-agent` service: the JIT loop, one job per fresh container, log spool and upload. |
+| `packages/isolation` | nftables rules, the hardened container spec, rack Docker Engine settings, the discovery self-test. Grows out of `bench/`. |
+| `packages/scanner` | `sdrr scan`, ported from deviceRack. |
+| `broker` | The Cloudflare Worker: enrollment, approval, JIT, revoke, `/capacity`, `/logs`, `/heartbeat`, the watchdog. The only place the GitHub App key exists. |
+| `config/runner-group.json` | The expected runner group the watchdog enforces. `group_id: null` until admin setup, which keeps the rack paused. |
+
+**Machine request signing.** Every machine call is signed with the machine's Ed25519 key over `SDRR-SIG-V1`, the method, the path and query, an ISO timestamp, a nonce and the SHA-256 of the body, sent in `x-sdrr-machine`, `x-sdrr-timestamp`, `x-sdrr-nonce` and `x-sdrr-signature`. The broker accepts it within ±300 seconds of its clock, after the signature verifies, and only once per nonce. A captured request can't be replayed, or reused against another endpoint or body.
+
+**Enrollment and the device flow.** `/enroll/start` registers the machine's public key and hardware facts and returns the GitHub App's (public) client id. The CLI runs GitHub's device flow itself, then calls `/enroll/finish` with the user token in the `Authorization` header and a signature of the enrollment id as proof that it holds the key. The broker uses the token once, to check org membership, and never stores it. The machine is then `pending` until a rack admin approves it.
 
 ## Trust boundaries
 
@@ -108,6 +126,7 @@ These guards are a courtesy to people using the CLI. The firewall is what actual
 | GET | `/machines` | Org member | List machines, owners and last-seen times |
 | GET | `/capacity?labels=…` | GitHub Actions OIDC token from a **hosted** job in an org repo | Number of idle rack runners matching the labels, for the hosted fallback pattern ([USING-THE-RACK.md](USING-THE-RACK.md#hosted-fallback)) |
 | POST | `/logs` | Machine signature | Upload one finished runner's `_diag` logs. Kept **14 days**, readable by rack admins only |
+| POST | `/heartbeat` | Machine signature | Report health (isolation result, runner version, flavors present). The source of `unhealthy` and last-seen times. Added to the draft during implementation |
 
 ## Broker implementation: two options
 

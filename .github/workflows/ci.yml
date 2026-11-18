@@ -37,6 +37,17 @@ jobs:
         with:
           node-version: 22.23.5
 
+      # Exact versions from the committed lockfile (integrity-checked).
+      # --ignore-scripts: no dependency gets to run install scripts in CI.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Type-check every workspace (Node, plus the contract as a Worker)
+        run: npm run typecheck
+
+      - name: Workspace tests (packages, broker, config)
+        run: npm test
+
       - name: Claude kit tests (guard hooks, docs checker, repo policy)
         run: node --test .claude/tests/*.test.ts
 

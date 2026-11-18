@@ -1,0 +1,17 @@
+{
+  "name": "@sdrr/broker",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The rack broker (option A) on Cloudflare Workers + D1 (+ R2 for logs): enrollment with admin approval, JIT configs, revoke, /capacity, /logs, and the 5-minute runner-group watchdog. The only holder of the GitHub App key.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@sdrr/shared": "0.0.0"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  // Shared compiler settings. Nothing is emitted: Node 22.18+ runs the .ts
+  // files directly (type stripping), so `tsc` only type-checks. That's also
+  // why only erasable syntax is allowed (no enums, namespaces, parameter
+  // properties): the stripper deletes types, it doesn't transform code.
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  }
+}

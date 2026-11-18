@@ -1,0 +1,26 @@
+{
+  "name": "sd-runner-rack",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pool spare team computers into a rack of ephemeral, isolated self-hosted GitHub Actions runners.",
+  "type": "module",
+  "workspaces": [
+    "packages/shared",
+    "packages/scanner",
+    "packages/isolation",
+    "packages/agent",
+    "packages/cli",
+    "broker"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test \"packages/*/test/**/*.test.ts\" \"broker/test/**/*.test.ts\" \"config/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json && npm run typecheck --workspaces"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "7.0.2"
+  }
+}

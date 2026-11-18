@@ -1,0 +1,6 @@
+{
+  // Root files that don't belong to a workspace (config/ tests). Each
+  // workspace has its own tsconfig; `npm run typecheck` runs them all.
+  "extends": "./tsconfig.base.json",
+  "include": ["config"]
+}

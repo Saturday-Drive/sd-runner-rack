@@ -72,7 +72,7 @@ A job only ever sees its own container: no host processes, files, Wi-Fi, ARP tab
 ```bash
 git clone https://github.com/Saturday-Drive/sd-runner-rack.git
 cd sd-runner-rack
-npm ci && npm run build
+npm ci --ignore-scripts   # exact pinned versions; no build step (Node runs the .ts directly)
 
 npx sdrr doctor          # checks this machine can host a runner
 npx sdrr scan            # optional: list candidate computers on your network

@@ -22,8 +22,8 @@ sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-l
 - **Every piece of code ships with proper tests** (Nico, 2026-11-18): new behaviour and every bug fix get a test, a fix gets a test that fails without it, security checks get negative cases (prove the guard refuses), and tests are run with their real output reported. TypeScript uses `node:test` (`*.test.ts`); bash uses a `test-*.sh` script. A Stop hook blocks once when code changed without any test change.
 - Job containers never run as a uid that could be a host account: jobs are `61000:61000`, the W5 runner `61001:61001` (above Ubuntu's UID_MAX 60000). `bench/tests/config.test.ts` enforces it.
 
-## Stack (planned)
-TypeScript (strict, ESM), Node 20+. Scanner code is ported from New0/deviceRack (`packages/scanner`).
+## Stack
+TypeScript (strict, ESM) on Node 22.18+, npm workspaces (see ARCHITECTURE "Implementation layout"); `packages/shared` is the contract and must stay runtime-neutral (Node and Workers). The broker is a Cloudflare Worker + D1. Scanner code is ported from New0/deviceRack (`packages/scanner`). Checks: `npm ci --ignore-scripts && npm run typecheck && npm test`.
 
 **No Python in this project** (Nico, 2026-11-18): bash for host scripts, TypeScript for everything else. Don't add Python files, embedded Python or `python3` calls. The M2 harness in `bench/` predates this rule and is still Python until it's ported. The `.claude/` kit runs its `.ts` files directly on Node 22.18+ (type stripping, no build), so it uses erasable syntax only.
 

@@ -10,7 +10,7 @@
 
 You need only:
 - `sudo` on the machine;
-- **git and Node.js 20+**, to run the engine (a bootstrap script without Node may come later);
+- **git and Node.js 22.18 or newer**, to run the engine (a bootstrap script without Node may come later);
 - a GitHub account in the `Saturday-Drive` org.
 
 An admin approves every new machine (step 4).
@@ -37,8 +37,7 @@ Every download comes from the vendor's official source and is checked against a 
 ```bash
 git clone https://github.com/Saturday-Drive/sd-runner-rack.git
 cd sd-runner-rack
-npm ci
-npm run build
+npm ci --ignore-scripts
 ```
 
 ## 2. Check the machine

@@ -1,0 +1,11 @@
+{
+  // The contract must run unchanged in a Cloudflare Worker. Type-check src/
+  // with the Web Worker globals and WITHOUT Node types: any `node:*` import
+  // or Node-only global (Buffer, process) fails this check.
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "WebWorker"],
+    "types": []
+  },
+  "include": ["src"]
+}
