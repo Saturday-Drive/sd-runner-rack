@@ -1,0 +1,39 @@
+{
+   "blockdevices": [
+      {
+         "name": "sda",
+         "rota": true,
+         "type": "disk",
+         "size": 758038528,
+         "model": "Virtual Disk",
+         "mountpoints": []
+      },{
+         "name": "sdb",
+         "rota": true,
+         "type": "disk",
+         "size": 102121472,
+         "model": "Virtual Disk",
+         "mountpoints": [
+             "/usr/src/linux-headers-6.18.58.1-microsoft-standard-WSL2"
+         ]
+      },{
+         "name": "sdc",
+         "rota": true,
+         "type": "disk",
+         "size": 2147487744,
+         "model": "Virtual Disk",
+         "mountpoints": [
+             "[SWAP]"
+         ]
+      },{
+         "name": "sdd",
+         "rota": true,
+         "type": "disk",
+         "size": 1099511627776,
+         "model": "Virtual Disk",
+         "mountpoints": [
+             "/var/lib/docker", "/snap", "/var/snap/firefox/common/host-hunspell", "/mnt/wslg/distro", "/"
+         ]
+      }
+   ]
+}
