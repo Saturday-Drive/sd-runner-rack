@@ -32,6 +32,7 @@ Only GitHub writes: `generate-jitconfig` and deleting `sdrr-*` runners. **Never*
 - **Supply chain.** Every download pinned (version + checksum/signature/digest), never `curl | sh`, actions pinned to 40-char SHAs, images by digest. Whatever `enroll` installs, `remove` undoes.
 - **Honest markers.** ✅ standard/tested · 🔶 believed, must be checked · ⚠️ known gap. Never upgrade to ✅ without a test on that OS (or a primary-source citation for a "standard mechanism").
 - **Never claim code works unless you ran it.** Say what you ran.
+- **Tests for all code.** Every change ships with tests (node:test `*.test.ts`, or `test-*.sh` for bash); a fix gets a test that fails without it; guards get negative cases. Run them and report the real output.
 
 ## Pre-change checklist
 Before writing the change, answer in one line each (skip only with a reason):

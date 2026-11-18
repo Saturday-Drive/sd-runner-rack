@@ -19,6 +19,8 @@ sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-l
 - The GitHub App key exists only in the broker. Machines hold only a per-machine key that can request JIT configs.
 - Never claim an isolation mechanism works until it has been tested on that OS. Update the ✅/🔶/⚠️ markers in NETWORK-ISOLATION.md when you test one.
 - Job scratch space (`_work`, `/tmp`) is a fresh volume on the SSD per job, never tmpfs (RAM). Log uploads and image pulls always happen in the background.
+- **Every piece of code ships with proper tests** (Nico, 2026-11-18): new behaviour and every bug fix get a test, a fix gets a test that fails without it, security checks get negative cases (prove the guard refuses), and tests are run with their real output reported. TypeScript uses `node:test` (`*.test.ts`); bash uses a `test-*.sh` script. A Stop hook blocks once when code changed without any test change.
+- Job containers never run as a uid that could be a host account: jobs are `61000:61000`, the W5 runner `61001:61001` (above Ubuntu's UID_MAX 60000). `bench/tests/config.test.ts` enforces it.
 
 ## Stack (planned)
 TypeScript (strict, ESM), Node 20+. Scanner code is ported from New0/deviceRack (`packages/scanner`).

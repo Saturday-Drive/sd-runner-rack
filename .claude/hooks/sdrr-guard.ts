@@ -11,6 +11,8 @@
  *          workflow files.
  *   post   PostToolUse on Write|Edit|MultiEdit: after a Markdown edit, check
  *          links/anchors and remind about confidence markers.
+ *   stop   Stop: if code changed but no test file did, block the stop once
+ *          and ask for tests (CLAUDE.md: every piece of code ships with tests).
  *
  * IMPORTANT — what this is and isn't: a regex guardrail that catches the
  * obvious, honest mistakes an agent makes. It is NOT a security boundary; a
@@ -27,6 +29,7 @@
  * No dependencies.
  */
 
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, relative, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -237,6 +240,41 @@ export function postMarkdown(ti: ToolInput): object | null {
   return { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: notes.join("\n\n") } };
 }
 
+// ---------------------------------------------------------------- stop (tests rule)
+
+// Project rule (CLAUDE.md): every piece of code ships with tests.
+// "Code" = what runs: TypeScript, shell, nftables rules, Dockerfiles.
+const CODE_RE = /\.(?:ts|sh|nft)$|(?:^|\/)[^/]*Dockerfile[^/]*$/;
+// Test files: node:test files (*.test.ts) and bash test scripts (test-*.sh).
+const TEST_RE = /\.test\.ts$|(?:^|\/)test-[^/]*\.sh$/;
+
+/** Paths from `git status --porcelain=v1` lines (handles renames "a -> b"). */
+export function changedPaths(porcelain: string): string[] {
+  return porcelain.split("\n").filter((l) => l.length > 3)
+    .map((l) => l.slice(3).split(" -> ").at(-1)!.replace(/^"|"$/g, ""));
+}
+
+/**
+ * The reason to block a stop, or null. Blocks when code changed but no test
+ * file did. Coarse on purpose (any changed test file satisfies it): it's a
+ * reminder to write and run tests, not a coverage tool.
+ */
+export function checkStop(paths: string[]): string | null {
+  const code = paths.filter((p) => CODE_RE.test(p) && !TEST_RE.test(p));
+  const tests = paths.filter((p) => TEST_RE.test(p));
+  if (!code.length || tests.length) return null;
+  const list = code.slice(0, 10).map((p) => `- ${p}`).join("\n");
+  return "[sdrr-guard] Code changed but no test file did (CLAUDE.md: every piece of code ships with tests):\n" +
+    `${list}${code.length > 10 ? `\n- ... and ${code.length - 10} more` : ""}\n` +
+    "Add or update tests that cover these changes (node:test *.test.ts, or a test-*.sh script), run them, " +
+    "and report the real output. If a change truly needs no new test, say why in your reply.";
+}
+
+function gitChangedPaths(): string[] {
+  const r = spawnSync("git", ["-C", REPO, "status", "--porcelain=v1", "--untracked-files=all"], { encoding: "utf8", timeout: 10_000 });
+  return r.status === 0 ? changedPaths(r.stdout) : [];
+}
+
 // ---------------------------------------------------------------- main
 
 function emit(decision: Decision, reason: string): void {
@@ -250,11 +288,18 @@ function emit(decision: Decision, reason: string): void {
 }
 
 export function main(mode: string, stdin: string): void {
-  let payload: { tool_input?: ToolInput };
+  let payload: { tool_input?: ToolInput; stop_hook_active?: boolean };
   try {
     payload = JSON.parse(stdin);
   } catch {
     return; // Not our input shape: stay out of the way.
+  }
+  if (mode === "stop") {
+    // stop_hook_active: we already blocked once this turn; never loop.
+    if (payload?.stop_hook_active) return;
+    const reason = checkStop(gitChangedPaths());
+    if (reason) process.stdout.write(JSON.stringify({ decision: "block", reason }) + "\n");
+    return;
   }
   const ti = payload?.tool_input ?? {};
   let verdict: Verdict = null;

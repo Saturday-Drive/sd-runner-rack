@@ -16,7 +16,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkBash, checkWrite } from "../hooks/sdrr-guard.ts";
+import { changedPaths, checkBash, checkStop, checkWrite } from "../hooks/sdrr-guard.ts";
 import { checkDocs, slugify } from "../scripts/check-docs.ts";
 
 const CLAUDE = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -165,6 +165,33 @@ test("hook process: post marker reminder, ignores non-markdown", () => {
   const out = runHook("post", { tool_name: "Edit", tool_input: { file_path: `${REPO}/docs/SANDBOX.md`, old_string: "x", new_string: "Works ✅" } });
   assert.match(out.hookSpecificOutput.additionalContext, /✅ means tested/);
   assert.equal(runHook("post", { tool_name: "Edit", tool_input: { file_path: `${REPO}/bench/bench.sh`, new_string: "✅" } }), null);
+});
+
+test("stop guard: code without tests is blocked, with tests or docs-only is not", () => {
+  assert.match(checkStop(["bench/lib/core.ts"]) ?? "", /no test file did[\s\S]*bench\/lib\/core\.ts/);
+  assert.match(checkStop(["bench/setup/install-runtimes.sh"]) ?? "", /install-runtimes\.sh/);
+  assert.match(checkStop(["bench/isolation/sdrr-bench.nft"]) ?? "", /sdrr-bench\.nft/);
+  assert.match(checkStop(["bench/images/base.Dockerfile"]) ?? "", /base\.Dockerfile/);
+  assert.equal(checkStop(["bench/lib/core.ts", "bench/tests/core.test.ts"]), null);
+  assert.equal(checkStop(["bench/setup/install-runtimes.sh", "bench/setup/test-install-runtimes.sh"]), null);
+  assert.equal(checkStop(["docs/SANDBOX.md", "CLAUDE.md", "bench/config.example.json"]), null);
+  assert.equal(checkStop([]), null);
+  // A test file alone is fine, and test files never count as untested code.
+  assert.equal(checkStop([".claude/tests/guard.test.ts"]), null);
+});
+
+test("stop guard: long lists are truncated", () => {
+  const many = Array.from({ length: 12 }, (_, i) => `src/f${i}.ts`);
+  assert.match(checkStop(many) ?? "", /and 2 more/);
+});
+
+test("stop guard: porcelain parsing (modified, untracked, renamed, quoted)", () => {
+  assert.deepEqual(changedPaths(" M a.ts\n?? b/c.sh\nR  old.ts -> new.ts\n?? \"sp ace.ts\"\n"),
+    ["a.ts", "b/c.sh", "new.ts", "sp ace.ts"]);
+});
+
+test("hook process: stop never blocks twice (stop_hook_active)", () => {
+  assert.equal(runHook("stop", { stop_hook_active: true }), null);
 });
 
 test("check-docs: GitHub slugs", () => {
