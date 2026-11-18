@@ -1,0 +1,12 @@
+# Keeps the SHA-pinned GitHub Actions current (USING-THE-RACK onboarding
+# checklist; SECURITY.md). Dependabot updates the SHA and the version comment
+# together, and each bump is a reviewed PR, like every other pin in this repo.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

@@ -1,0 +1,63 @@
+# CI for sd-runner-rack: every test suite on every PR and on main.
+#
+# Runs on GitHub-hosted runners, never on the rack itself: this repo builds
+# signed images and deploys the broker later, so its own CI must not run on
+# self-hosted machines (THREAT-MODEL rule 3). Actions are pinned to full
+# commit SHAs from the actions' own repos (SECURITY.md); Dependabot bumps them.
+# The token is read-only and checkout doesn't keep credentials.
+# .claude/tests/repo-policy.test.ts enforces all of that on every workflow.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 22.18+ runs .ts files directly (type stripping), so there's no build
+      # step. Same version as the bench image.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+
+      - name: Claude kit tests (guard hooks, docs checker, repo policy)
+        run: node --test .claude/tests/*.test.ts
+
+      - name: Docs links and anchors
+        run: node .claude/scripts/check-docs.ts
+
+      - name: Bench tests
+        if: hashFiles('bench/tests/*.test.ts') != ''
+        run: node --test bench/tests/*.test.ts
+
+      - name: Runtime installer tests
+        if: hashFiles('bench/setup/test-install-runtimes.sh') != ''
+        run: bash bench/setup/test-install-runtimes.sh
+
+      - name: Shell syntax
+        run: |
+          git ls-files -z '*.sh' | xargs -0 -r -n1 bash -n
+
+      - name: No Python (project rule)
+        run: |
+          if git ls-files | grep -E '\.py$'; then
+            echo "::error::Python files are not allowed in this project (CLAUDE.md): use TypeScript or bash."
+            exit 1
+          fi
