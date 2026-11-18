@@ -6,58 +6,53 @@ Confidence markers: ✅ standard, well-documented mechanism · 🔶 believed to 
 
 ## v1 in one sentence
 
-**Every job is a fresh, hardened Docker container running Linux.** On Ubuntu hosts, the container runs directly on a Docker Engine that the rack owns. On macOS and Windows hosts, it runs inside a small Linux VM (the **rack VM**) that the engine creates and owns.
+**v1 hosts are Ubuntu machines. Every job is a fresh Linux container run by the rack's own Docker Engine under a stronger-than-default runtime (gVisor or a micro-VM), never plain runc.**
 
-| Host OS | Where the job's container runs | Jobs offered |
-|---------|--------------------------------|--------------|
-| Ubuntu 24.04 / 26.04 LTS | Dedicated Docker Engine instance on the host | `linux` (`x64` or `arm64`, matching the CPU) |
-| macOS 14+ (Intel or Apple Silicon) | Rack VM: Ubuntu Server under Lima with Apple Virtualization.framework, running Docker Engine | `linux` (`arm64` on Apple Silicon, `x64` on Intel) |
-| Windows 11 Pro / Enterprise | Rack VM: Ubuntu Server under Hyper-V, running Docker Engine | `linux` (`x64`) |
-| Windows 11 Home | 🔶 Rack VM under a hypervisor that doesn't need Hyper-V (VirtualBox or QEMU+WHPX); decided in M2 | `linux` |
-
-Native macOS jobs (Xcode) and native Windows jobs are **not in v1**. See [ROADMAP.md](ROADMAP.md).
+macOS and Windows hosts come in v1.1, using the rack VM design at the end of this doc. Their jobs are still Linux containers.
 
 ## Why not a user account, Docker Desktop or Kubernetes
 
 - **A user account** on the real OS can still list host processes, read the ARP table and interfaces, see the Wi-Fi name, browse Bonjour and ping-sweep the LAN. It isn't a sandbox.
-- **Docker Desktop** (the owner's own install) shares its VM with the owner's containers. It exposes `host.docker.internal`, which reaches the host's own services, and its traffic leaves through a host process that host firewalls can't single out. Its network-restriction features are paid tiers, and companies over 250 staff or $10M revenue need a paid licence. The rack never uses Docker Desktop and never touches it if it's installed.
+- **Docker Desktop** (the owner's own install) shares its VM with the owner's containers. It exposes `host.docker.internal`, which reaches the host's own services, and its traffic leaves through a host process that host firewalls can't single out. Its network-restriction features are paid tiers, and companies over 250 staff or $10M revenue need a paid licence. The rack never uses it.
 - **Kubernetes** is covered in [ARCHITECTURE.md](ARCHITECTURE.md#why-not-kubernetes).
+
+## The runtime: gVisor or a micro-VM, chosen in M2
+
+Plain containers (runc) share the host kernel, so one kernel bug turns a container escape into root on a computer in a teammate's home. **That isn't acceptable for v1.** M2 compares:
+
+| Option | What it adds | Cost | Unlocks |
+|--------|--------------|------|---------|
+| **gVisor (`runsc`)** | The job talks to a user-space kernel, not the host kernel | Slower syscall-heavy work (I/O, many small files); some compatibility gaps | — |
+| **Micro-VM per job** (Kata Containers or Firecracker) | The job gets its own guest kernel inside a VM | Needs hardware virtualization (VT-x/AMD-V) and about 100–200 MB RAM overhead per job | **Jobs that use Docker** (`services:`, `docker build`), safely, inside the job's own VM |
+
+How M2 decides: the full discovery self-test and the pilot repos' test suites must pass, and we compare job times on s5. If a machine can't run the chosen runtime (for example, no VT-x for micro-VMs), it isn't eligible. There's no fallback to runc.
 
 ## The rack's Docker Engine
 
-Whether it runs on an Ubuntu host or in the rack VM, it's configured the same way:
-
-- **A separate engine instance, not the host's default Docker.** It has its own socket (`/run/sdrr/docker.sock`, readable by root only), its own data directory (`/var/lib/sdrr/docker`) and its own systemd unit. The owner's own Docker, if any, is left alone. 🔶 Running this beside an existing Docker install needs testing on Ubuntu hosts; in the rack VM it's the only engine.
+- **A separate engine instance, not the host's default Docker.** It has its own socket (`/run/sdrr/docker.sock`, readable by root only), its own data directory (`/var/lib/sdrr/docker`) and its own systemd unit. The owner's own Docker, if any, is left alone. 🔶 Needs testing beside an existing Docker install.
 - Daemon settings:
-  - `userns-remap`: root inside a container is an unprivileged user on the host.
-  - `icc: false`: containers can't talk to each other.
-  - `no-new-privileges`, and `live-restore: false`.
-  - Default ulimits.
-  - Its own bridge, `sdrr0`, with `ip6tables` handling and IPv6 disabled.
+  - default runtime = the M2 choice;
+  - `userns-remap`, where compatible with the runtime 🔶;
+  - `icc: false`;
+  - `no-new-privileges`;
+  - two bridges: `sdrr0` (jobs) and `sdrr-svc` (cache mirrors, see [CACHING.md](CACHING.md));
+  - IPv6 off.
 - No TCP listener. Only the agent can reach the socket.
 
 ## Each job's container
 
-- Created from the **rack runner image**: GitHub's official `ghcr.io/actions/actions-runner` plus common build tools (git, Node LTS, Python, build-essential, jq). The image is **pinned by digest**, and later built and signed in this repo's CI.
+- Created from a **rack image flavor** (`base`, `node`, `php`, `android`; see [CACHING.md](CACHING.md#2-toolchains-baked-into-images-)). These build on GitHub's official `ghcr.io/actions/actions-runner`, are built and signed by this repo's CI, are pinned by digest, and are rebuilt weekly.
 - `--rm`, `--cap-drop ALL`, `--security-opt no-new-privileges`, the default seccomp and AppArmor profiles, a non-root user, a read-only root filesystem with a tmpfs `_work`, and `--pids-limit`, `--memory` and `--cpus` limits.
-- **No host mounts, no Docker socket, no `--privileged`, no devices, no `--net=host`.** It gets its own network, PID, IPC and UTS namespaces, and the hostname `sdrr-job`.
-- The one-time runner config is passed as an environment variable at `docker run`. It's never written to a shared folder.
-- 🔶 Option to test in M2: the **gVisor (`runsc`)** runtime, which gives the job a user-space kernel.
-
-## The rack VM (macOS and Windows hosts)
-
-- Built from the **official Ubuntu Server cloud image** (checksum verified against `SHA256SUMS`, and the GPG signature checked) plus a cloud-init seed. The seed installs the rack's Docker Engine, the nftables rules and a small helper, and nothing else.
-- **No shared folders, no clipboard, no port forwards except the control channel**, and no mounting of the host's home directory. Lima mounts the user's home by default; the rack config turns that off. 🔶
-- **Control channel:** an SSH link over the host-only network, with a key that only the host agent holds. It's used to drive the VM's Docker socket. 🔶 Lima's own socket forwarding over SSH may cover this on macOS.
-- **The machine key never enters the VM.** The host agent asks the broker for the JIT config and passes only that single-use config in. A compromised VM can't impersonate the machine.
-- **The VM stays up, but nothing persists inside it.** Each job's container is destroyed afterwards. The VM is rebuilt from the clean image **weekly**, after every image or rule update, and whenever a health check fails.
-- On macOS, the VM runs as a dedicated hidden user, `_sdrr`, through a LaunchDaemon. On Windows, a SYSTEM service runs it.
+- **No host mounts, no Docker socket, no `--privileged`, no devices, no `--net=host`.** It gets its own network, PID, IPC and UTS namespaces (and its own kernel, with micro-VMs) and the hostname `sdrr-job`.
+- The one-time runner config is passed as an environment variable at start. It's single-use and is consumed when the runner registers.
+- The container is prepared **before** a job is assigned (a warm runner) and destroyed right after it.
 
 ## What the job can still see (accepted)
 
 - The CPU model and count, and its memory limit.
 - **The teammate's public IP address.** Any server the job contacts sees the home connection's public IP. A VPN exit for egress is a v2 option.
 - The runner name (`sdrr-<machine-id>-<slot>-<n>`, never the host's real hostname) and the org/repo it's running for.
+- The cache mirrors' service ports, and nothing else on `sdrr-svc`.
 
 ## The discovery self-test
 
@@ -66,13 +61,31 @@ Whether it runs on an Ubuntu host or in the rack VM, it's configured the same wa
 | Check | Expected |
 |-------|----------|
 | TCP to the home router, to a LAN host recorded at enrollment, and to the host's LAN IP | fail |
-| TCP to the `sdrr0` gateway, the rack VM, or the host | fail |
+| TCP to the `sdrr0` gateway or the host | fail |
+| TCP to `sdrr-svc` on anything except the listed mirror ports | fail |
+| Asking a mirror to fetch a LAN address or a URL outside its upstream list | refused |
 | `169.254.169.254:80` | fail |
 | mDNS `_services._dns-sd._udp.local`, SSDP M-SEARCH, LLMNR, NetBIOS broadcast | no replies |
 | ARP / neighbour table | only the `sdrr0` gateway |
 | Ping sweep of the host's LAN /24 | no replies |
 | `traceroute 1.1.1.1` | no hops with private addresses |
 | Process list | only the container's own processes |
-| Network interfaces | only the container's `eth0` + `lo`; no host MAC, no host LAN IP, no Wi-Fi |
+| Network interfaces | only the container's own; no host MAC, no host LAN IP, no Wi-Fi |
 | Resolving the host's LAN hostname and the router's local name (both recorded at enrollment) | NXDOMAIN (public resolvers only) |
+| Kernel identity | gVisor or the micro-VM's guest kernel, never the host kernel |
 | `https://api.github.com` | success |
+
+## v1.1: macOS and Windows hosts (rack VM)
+
+On these hosts, the same rack Docker Engine, runtime and mirrors run inside a small **Linux VM that the engine creates and owns**:
+- macOS: Lima with Apple Virtualization.framework, run as hidden user `_sdrr`.
+- Windows 11 Pro: Hyper-V. Windows Home: a hypervisor to be chosen.
+
+The VM rules:
+- Built from the official Ubuntu Server cloud image (checksum and GPG verified) plus cloud-init.
+- **No shared folders, no clipboard, no mounting of the host's home directory.** The only control channel is SSH with a key that only the host agent holds.
+- **The machine key never enters the VM.** The host agent fetches the one-time config and passes only that in.
+- Rebuilt from the clean image weekly, after updates, and whenever a health check fails.
+- Filtered a second time at the host boundary. See [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md#layer-2-the-host-boundary-v11-macos-and-windows-hosts).
+
+A micro-VM runtime would mean a VM inside a VM (nested virtualization), which Macs and many Windows PCs don't support. So these hosts will probably use gVisor inside the rack VM.

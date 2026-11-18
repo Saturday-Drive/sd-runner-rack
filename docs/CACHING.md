@@ -1,0 +1,82 @@
+# Caching and warm starts, without weakening isolation
+
+**Goal:** jobs should start warm (toolchains ready, dependencies and build caches on local disk) while every job still starts in a **clean sandbox**.
+
+Confidence markers: ✅ standard, well-documented mechanism · 🔶 believed to work, must be checked in a spike · ⚠️ known gap.
+
+## Safety rules for caching (non-negotiable)
+
+Every cache in this doc must follow all of these. A design that breaks one is rejected, however fast it would be.
+
+| # | Rule | What it prevents |
+|---|------|------------------|
+| C1 | **Nothing a job writes is ever served to another job**, except through GitHub's own cache API, under GitHub's authorization for that job | Cache poisoning: a PR job planting files that a later `main` build uses |
+| C2 | **No shared writable folders** between jobs. `~/.gradle`, `node_modules`, `~/.npm` and similar are never mounted in from the host. | The same, and the agent can't know the job's repo or branch when it creates the container |
+| C3 | **Mirrors only fetch from a fixed list of public upstreams** over TLS. A job can't make a mirror fetch an arbitrary URL. | Using a mirror as a proxy into the LAN (SSRF), or as a way to plant content |
+| C4 | **Mirrors get the same LAN block as jobs** (`lan-deny`), and may only reach their own upstream hosts | A compromised mirror becoming a path into the home network |
+| C5 | **Private packages are never cached locally.** GitHub Packages, private npm scopes and private registries go straight upstream with the job's own credentials. | A cached private package being served to another repo's job that has no access to it |
+| C6 | **Jobs can only reach mirrors on the mirrors' listed ports**, and mirrors can never connect to jobs | Mirrors being used as stepping stones |
+| C7 | **Mirrors are hardened like jobs:** pinned image digests, non-root, read-only root filesystem except their data volume, `--cap-drop ALL`, gVisor, and updates only by reviewed PR | Mirror software bugs becoming persistent footholds |
+| C8 | **Mirrors never store or log job tokens** (`ACTIONS_RUNTIME_TOKEN`, registry credentials) | Token theft from the host disk or logs |
+| C9 | **Integrity checks stay on:** npm/pnpm/yarn lockfile hashes, and Gradle dependency verification where a repo enables it. `sdrr cache purge` wipes every mirror. | A poisoned mirror going unnoticed |
+
+## The layers
+
+### 1. Warm runner: no start-up wait ✅
+As soon as a job ends, the agent prepares the next one: a fresh container from the already-pulled image, and a new one-time runner config, idle and registered. When GitHub assigns a job, the runner starts at once. Rule 1 (one job per sandbox) is unchanged.
+
+### 2. Toolchains baked into images ✅
+This repo's CI builds, signs and publishes a few **image flavors**:
+
+| Flavor | Contents (draft) | Label |
+|--------|-------------------|-------|
+| `base` | git, curl, jq, build-essential, Node LTS, Python 3 | (default) |
+| `node` | base + pnpm, yarn, Playwright browsers | `img-node` |
+| `php` | base + PHP 8.x, Composer, common extensions | `img-php` |
+| `android` | base + JDK 17/21, Android SDK command-line tools, Gradle | `img-android` |
+
+Images are pinned by digest, and every machine pre-pulls them. A machine advertises a flavor label only when it has that image locally. Images are rebuilt weekly for security patches.
+
+### 3. Package mirrors (pull-through, read-only for jobs) 🔶
+One mirror service per ecosystem, on each machine, on their own Docker network `sdrr-svc`:
+
+| Ecosystem | Software (proposal) | Upstreams (fixed list) | How jobs use it |
+|-----------|---------------------|------------------------|-----------------|
+| npm / pnpm / yarn | Verdaccio | `registry.npmjs.org` | The image sets `NPM_CONFIG_REGISTRY` (and yarn/pnpm equivalents) |
+| Maven / Gradle | Reposilite | Maven Central, Google Maven, Gradle Plugin Portal | A Gradle init script and a Maven `settings.xml` mirror entry in the image |
+| PyPI | proxpi or devpi | `pypi.org`, `files.pythonhosted.org` | `PIP_INDEX_URL` |
+| apt | apt-cacher-ng | `archive.ubuntu.com`, `security.ubuntu.com` | apt proxy config in the image |
+
+Composer has no simple pull-through mirror, so PHP dependencies rely on layer 4 (Composer's cache through `actions/cache`).
+
+Each mirror has a disk quota and evicts least-recently-used entries. Expect 10–30 GB in total; `doctor` checks there's room.
+
+**Why jobs can't poison a mirror:** jobs can only *read* (C1). The mirror writes only bytes it fetched from its fixed upstream over TLS (C3), and lockfile hashes still check what's installed (C9). The remaining risk is a job exploiting a bug in the mirror software itself, which is what C4, C6 and C7 contain.
+
+### 4. GitHub cache mirror (authorization stays with GitHub) 🔶
+Jobs keep using `actions/cache` and the caching built into `setup-node`, `setup-gradle` and similar. A small service on the machine, the **cache mirror**, sits between the job and GitHub's cache service:
+
+1. Every cache **lookup** goes to GitHub with the job's own token. **GitHub decides** whether this job may read this entry (PRs read their own and the base branch's cache; caches never cross repos).
+2. When GitHub authorizes an entry, the mirror serves its bytes from local disk if it already has that exact entry (keyed by GitHub's storage object path). Otherwise it downloads once and keeps a copy.
+3. **Uploads** go straight to GitHub, and are never put in the local copy until GitHub lists them as entries.
+
+So a job only ever receives bytes that GitHub authorized for that job's token in that request (C1, C5). The mirror passes the job's token through but never stores it (C8).
+
+Spike questions:
+- How to route the runner's cache calls to the mirror: an endpoint override in our runner image (preferred), or intercepting only GitHub's cache hostnames with a rack CA trusted only inside job images.
+- Confirming that the storage object path is stable for each cache entry.
+
+### 5. Git checkout ✅
+Use the default shallow clone (`fetch-depth: 1`). A local git mirror would need repo credentials on the host, so it's deferred (v2 at the earliest).
+
+### 6. Keeping caches hot for heavy repos
+GitHub can't send a repo's jobs to the machine that already has its caches. For heavy pipelines (for example appNow's Gradle), an admin can give one or two strong machines a pool label (`pool-appnow`), and that repo's heavy jobs target it. Caches stay hot without loosening any rule.
+
+## What stays cold
+
+- **The first run of each repo on each machine.** Mirrors and caches are per machine. Sharing one mirror across a home's machines would mean letting jobs reach the LAN, so it's not allowed.
+- **Uploads** to GitHub's cache still go at home upload speed. Use cache keys based on lockfiles, so uploads happen mostly on `main` when dependencies change.
+
+## Network rules this adds
+
+`sdrr0` (jobs) → `sdrr-svc` (mirrors): **only** the mirror ports. `sdrr-svc` → internet: **only** the fixed upstream hosts, with the full `lan-deny` set always applied. `sdrr-svc` → `sdrr0`: dropped. The discovery self-test gains checks that a job can't reach mirror admin ports, and that a mirror can't be made to fetch a LAN or arbitrary URL.

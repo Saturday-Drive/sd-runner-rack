@@ -37,22 +37,17 @@ The project exists only if these rules hold. Details are in [docs/THREAT-MODEL.m
 3. **No secrets on the rack.** Deploy, release, signing and cloud-OIDC jobs stay on GitHub-hosted or Blacksmith runners.
 4. **Network isolation.** A job cannot reach the host's local network, link-local addresses or metadata endpoints. See [docs/NETWORK-ISOLATION.md](docs/NETWORK-ISOLATION.md).
 5. **No admin tokens are handed out.** A GitHub App, used only by the broker, issues short-lived just-in-time runner configs.
-6. **Opt-in only.** Scanning and enrollment happen only when a person runs the command on hardware they own. Nothing is provisioned automatically.
+6. **Opt-in only.** Scanning and enrollment happen only when a person runs the command on hardware they own, and an admin approves every new machine. Nothing is provisioned automatically.
 
 ## Platforms (v1)
 
-**Every v1 job is a fresh, hardened Linux Docker container.** `sdrr enroll` installs everything needed.
-
-| Host OS | Where the job container runs | Network filtering |
-|---------|------------------------------|-------------------|
-| Ubuntu 24.04 / 26.04 LTS | The rack's own Docker Engine on the host | nftables on bridge `sdrr0` |
-| macOS 14+ | Docker Engine inside an engine-owned Linux VM (Lima) | nftables in the VM + pf on the host |
-| Windows 11 Pro / Enterprise | Docker Engine inside an engine-owned Linux VM (Hyper-V) | nftables in the VM + Hyper-V port ACLs |
+**v1 hosts are Ubuntu 24.04 / 26.04 LTS machines. Every job is a fresh Linux container** on the rack's own Docker Engine, under **gVisor or a micro-VM** (never plain runc). Jobs start warm: a runner is already waiting, toolchains are baked into images, and dependencies and build caches come from local mirrors. Mirrors follow strict caching rules ([docs/CACHING.md](docs/CACHING.md)). `sdrr enroll` installs everything needed.
 
 A job only ever sees its own container: no host processes, files, Wi-Fi, ARP table or LAN neighbours. See [docs/SANDBOX.md](docs/SANDBOX.md).
 
-- **Old computers:** most 64-bit machines work. Ubuntu is the best host for them, and is required when the machine's own OS no longer gets security updates. See [docs/HARDWARE.md](docs/HARDWARE.md).
-- **Not in v1:** native macOS jobs (Xcode), native Windows jobs, jobs that use Docker themselves, and phones.
+- **Old computers:** most 64-bit machines work once they run Ubuntu. Ubuntu is required for v1, and in any case when the machine's own OS no longer gets security updates. See [docs/HARDWARE.md](docs/HARDWARE.md).
+- **v1.1:** macOS and Windows hosts, running the same Linux jobs inside an engine-owned VM.
+- **Later:** native macOS jobs (Xcode), native Windows jobs, phones.
 
 ## Documentation
 
@@ -64,7 +59,8 @@ A job only ever sees its own container: no host processes, files, Wi-Fi, ARP tab
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Contributors | Components, trust boundaries, job lifecycle |
 | [docs/HARDWARE.md](docs/HARDWARE.md) | Teammates adding a machine | Which computers qualify, old machines, when to install Ubuntu |
 | [docs/SANDBOX.md](docs/SANDBOX.md) | Everyone | Docker job containers, the rack VM, what a job can and can't see, the discovery self-test |
-| [docs/NETWORK-ISOLATION.md](docs/NETWORK-ISOLATION.md) | Everyone | How the sandbox is kept off your LAN, per OS |
+| [docs/NETWORK-ISOLATION.md](docs/NETWORK-ISOLATION.md) | Everyone | How the sandbox is kept off your LAN |
+| [docs/CACHING.md](docs/CACHING.md) | Everyone | Warm starts, image flavors, package mirrors, the GitHub cache mirror, and the caching safety rules C1–C9 |
 | [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) | Everyone | Threats, the six rules, remaining risks |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Contributors | Milestones and open decisions |
 | [SECURITY.md](SECURITY.md) | Everyone | How to report a security problem |
@@ -78,7 +74,7 @@ npm ci && npm run build
 
 npx sdrr doctor          # checks this machine can host a runner
 npx sdrr scan            # optional: list candidate computers on your network
-sudo npx sdrr enroll     # on the spare machine itself (Windows: admin PowerShell)
+sudo npx sdrr enroll     # on the spare Ubuntu machine itself
 npx sdrr status
 ```
 

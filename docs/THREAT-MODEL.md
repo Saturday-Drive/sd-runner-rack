@@ -28,12 +28,15 @@ Out of scope: a compromised GitHub, an attacker with physical access, or a teamm
 | 3 | No secrets on the rack | Secret theft by threat 1 | Policy in [USING-THE-RACK.md](USING-THE-RACK.md). The runner group can be limited to specific workflow files (`restricted_to_workflows`). Repos without secrets are preferred. |
 | 4 | Network isolation and encapsulation | Pivoting into, or even discovering, home LANs and host details (threat 1) | Each job runs in a container or VM with its own network stack. The host filters the sandbox network in both directions. A discovery self-test runs before every job. See [SANDBOX.md](SANDBOX.md) and [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md). |
 | 5 | No admin tokens handed out | Credential sprawl (threat 3) | Only the broker holds the App key. Machines hold a per-machine Ed25519 key that can only ask for JIT configs and can be revoked. |
-| 6 | Opt-in only | Accidental or automatic takeover of devices | `scan` only reports. `enroll` runs locally, needs admin rights on the machine plus the owner's GitHub approval, and refuses to run inside CI. |
+| 6 | Opt-in only | Accidental or automatic takeover of devices; untrusted hosts receiving code | `scan` only reports. `enroll` runs locally, needs admin rights on the machine plus the owner's GitHub sign-in, and refuses to run inside CI. **A rack admin approves every machine** before it gets any job. |
 
 ## Remaining risks we accept for v1
 
-- **Container escape on Ubuntu hosts.** Jobs share the host kernel, so an escape through a kernel bug reaches the host. Mitigations: hardened container flags, `userns-remap` (container root is not host root), gVisor (being evaluated in M2), unattended-upgrades, and spare machines only. If the machine key is exposed, it can be revoked and can only request JIT configs for that machine.
-- **Container escape on macOS and Windows hosts** lands in the rack VM, not on the host. The VM holds no machine key, is filtered again at the host boundary (layer 2), and is rebuilt weekly. That cuts persistence down to a week at most, and less once a health check fails.
+- **Sandbox escape on Ubuntu hosts.** Plain runc is not allowed: jobs run under gVisor (a user-space kernel) or a micro-VM (their own kernel), chosen in M2. An escape would need a gVisor or hypervisor bug, not just a Linux kernel bug. Further mitigations: hardened container flags, `userns-remap` where compatible, unattended-upgrades, and spare machines only. If the machine key is exposed, it can be revoked and can only request JIT configs for that machine.
+- **Cache mirrors become part of what we must trust.** A job that exploits a mirror bug could poison what later jobs download. Contained by caching rules C1–C9 ([CACHING.md](CACHING.md)): read-only for jobs, fixed upstreams, the LAN block applied to mirrors too, hardened mirror containers, lockfile integrity checks, and `sdrr cache purge`.
+- **A rack host can read the code of every rack repo, and could fake a result.** Hosts are admin-approved (rule 6), and a rack check must never be the only required check protecting `main` ([USING-THE-RACK.md](USING-THE-RACK.md)).
+- **Broker compromise** would expose the App key, which can edit the runner group. Mitigated by the minimal broker, the group watchdog that stops JIT minting on any drift, and key rotation. See [ARCHITECTURE.md](ARCHITECTURE.md#broker-hardening).
+- **Container escape on macOS and Windows hosts (v1.1)** lands in the rack VM, not on the host. The VM holds no machine key, is filtered again at the host boundary (layer 2), and is rebuilt weekly. That cuts persistence down to a week at most, and less once a health check fails.
 - **A host OS without security updates** would undermine every layer. `sdrr doctor` refuses to enroll one (see [HARDWARE.md](HARDWARE.md)).
 - **The job sees the teammate's public IP** through any server it contacts. See [SANDBOX.md](SANDBOX.md#what-the-job-can-still-see-accepted).
 - We rejected user-account sandboxes, the owner's Docker Desktop and Kubernetes. See [SANDBOX.md](SANDBOX.md#why-not-a-user-account-docker-desktop-or-kubernetes).
@@ -45,6 +48,7 @@ Out of scope: a compromised GitHub, an attacker with physical access, or a teamm
 ## Things to check regularly
 
 - The org's Actions settings: fork-PR workflows stay disabled for private repos.
-- The runner group's repository list.
+- The runner group's repository list (the broker watchdog alerts on changes, but review it anyway).
+- Machines in `pending`: approve or reject them; don't leave them waiting.
 - The broker's list of enrolled machines: remove stale ones.
 - `sdrr status` on each machine reports `isolation: ok`.

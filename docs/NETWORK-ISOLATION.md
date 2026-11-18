@@ -13,7 +13,7 @@ A VLAN (802.1Q) is set up on the **router and switch**, not on a computer. Most 
 | Layer | Where | Who sets it up | Required? |
 |-------|-------|----------------|-----------|
 | **1. Rack network rules.** nftables on the `sdrr0` bridge of the rack's Docker Engine | The Ubuntu host, or inside the rack VM | `sdrr enroll` | **Yes.** The same code on every host. |
-| **2. Host boundary.** Filtering on the rack VM's traffic as it leaves the host | macOS and Windows hosts only | `sdrr enroll` | **Yes** on macOS and Windows |
+| **2. Host boundary.** Filtering on the rack VM's traffic as it leaves the host | macOS and Windows hosts only (v1.1) | `sdrr enroll` | **Yes** on macOS and Windows |
 | **3. Router-level separation.** Guest Wi-Fi or a real VLAN | The home router | The machine's owner, following `sdrr doctor` guidance | Recommended |
 
 Layer 1 gives each job a small virtual network whose only exit is the internet. That's the same effect as a VLAN dedicated to GitHub traffic, enforced on each machine instead of on the router. On macOS and Windows, layer 2 still holds if a container escape takes over the rack VM.
@@ -49,7 +49,16 @@ Layer 1 gives each job a small virtual network whose only exit is the internet. 
 - The rack's Docker Engine has its own bridge, so these rules never touch the owner's other containers or traffic.
 - The agent re-applies and checks the rules before every job.
 
-## Layer 2: the host boundary (macOS and Windows)
+## Cache mirrors (`sdrr-svc`)
+
+The cache mirrors ([CACHING.md](CACHING.md)) sit on their own bridge, `sdrr-svc`:
+- **Jobs → mirrors:** only the listed mirror ports.
+- **Mirrors → jobs:** dropped.
+- **Mirrors → internet:** only their fixed upstream hosts, with the full blocked-ranges list above still applied.
+
+So a mirror can't be used as a proxy into the LAN, even if a job finds a bug in it.
+
+## Layer 2: the host boundary (v1.1: macOS and Windows hosts)
 
 | Host | How rack VM traffic is filtered | Confidence |
 |------|---------------------------------|------------|
@@ -64,7 +73,7 @@ Layer 1 gives each job a small virtual network whose only exit is the internet. 
 
 ## Known gaps
 
-- ⚠️ **Jobs that use Docker themselves** (`services:`, `container:`, `docker build`) are **not supported in v1**. Giving a job a Docker daemon safely needs a VM per job, which is v2.
+- ⚠️ **Jobs that use Docker themselves** (`services:`, `container:`, `docker build`) are **not supported in v1**. Giving a job a Docker daemon safely needs a VM per job. If M2 picks the micro-VM runtime, this becomes possible in v1.1.
 
 ## What isolation does *not* cover
 

@@ -53,7 +53,9 @@ Hosting is still an open decision (see [ROADMAP.md](ROADMAP.md)). Whatever runs 
 - Secrets: the App id, installation id, private key and runner group id.
 - HTTPS only, and nothing else exposed.
 - Storage for the machines table and the audit log.
-- An allowed-team setting: enrollment needs membership in a GitHub team (proposed: `runner-rack`).
+- A GitHub team **`runner-rack-admins`**, whose members approve machines (`POST /machines/{id}/approve`).
+- The **group watchdog**: a scheduled check every 5 minutes against `config/runner-group.json` in this repo. If the group drifts, JIT minting stops and the admins are alerted (see [ARCHITECTURE.md](ARCHITECTURE.md#broker-hardening)). To add a repo to the rack, update that file by PR **and** add the repo in the GitHub UI. Until both match, the watchdog keeps the rack paused.
+- An alert channel (Slack or email) for watchdog and health alerts.
 
 ## 6. Protect this repo *(owner or repo admin)*
 

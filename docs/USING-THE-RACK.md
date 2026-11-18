@@ -18,11 +18,12 @@ jobs:
       - run: npm ci && npm test
 ```
 
-Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, `x64-v2` / `x64-v3`, `ssd`.
+Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, `x64-v2` / `x64-v3`, `ssd`, image flavors `img-node` / `img-php` / `img-android`, and admin-assigned pools such as `pool-appnow`.
 
-- **v1 runs Linux jobs only**, in a Docker container, even on macOS and Windows hosts. There's no `macos` or `windows` label yet.
-- **Always state the architecture.** Apple Silicon hosts offer `arm64` Linux jobs. If your job needs x86 binaries, use `x64`.
-- The job runs in the rack runner image (Ubuntu-based, with git, Node LTS, Python and build-essential). Install anything else in a step, or ask for it to be added to the image.
+- **v1 runs Linux jobs only**, in a container on Ubuntu hosts. There's no `macos` or `windows` label.
+- **Always state the architecture** (`x64` or `arm64`). Arm64 hosts may join later.
+- **Pick an image flavor** so your toolchain is already installed. The default `base` image has git, Node LTS, Python and build-essential. Ask for anything widely needed to be added to a flavor.
+- **Caching works with no extra setup:** npm, Maven/Gradle, PyPI and apt use local mirrors automatically. `actions/cache`, `setup-node` and `setup-gradle` caches are served from local disk when GitHub authorizes them. Use **lockfile-based cache keys**, so uploads (slow over home internet) happen mostly when dependencies change. Details: [CACHING.md](CACHING.md).
 
 ## 3. What may run on the rack
 
@@ -34,12 +35,46 @@ Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, 
 - Deploys, releases, publishing packages, and app-store or signing steps.
 - `pull_request_target` and `workflow_run` triggers that check out PR code.
 - Jobs that need Docker (`services:`, `container:`, `docker build`). These aren't supported in v1. See [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md).
+- Installing **private packages** (GitHub Packages, private npm scopes). They're never cached locally (rule C5), so they'd need credentials, and credentials are secrets.
 - Jobs that need to reach a LAN resource. They can't, by design.
 
 Keep those jobs on `ubuntu-latest` or Blacksmith. Splitting a workflow is fine: tests on the rack, the deploy job on hosted runners with `needs: test`.
 
 ## 4. Things to know
 
-- Every job starts on a **clean machine**. Use `actions/cache` for dependencies; nothing on local disk survives between jobs.
-- The rack is made of spare home hardware: expect slower machines and machines going offline. For must-pass checks on `main`, consider running them on hosted runners as well.
-- If nobody's rack machine is free, jobs queue. GitHub doesn't fall back to hosted runners automatically.
+- Every job starts in a **clean sandbox**. Only the mirrors and GitHub-authorized caches make it warm; nothing your job writes to disk survives.
+- The rack is made of spare home hardware: expect slower machines and machines going offline.
+- **A rack check must never be the only required check protecting `main`.** A rack host could, in theory, fake a result. Keep at least one required check on hosted runners (for example, a fast lint/typecheck), or run the main-branch suite on hosted runners too.
+- If nobody's rack machine is free, jobs queue. GitHub doesn't fall back to hosted runners on its own; use the pattern below.
+
+## Hosted fallback
+
+A tiny first job on a hosted runner asks the broker whether a matching rack runner is idle, then picks where the real job runs. It costs a few seconds of hosted time.
+
+```yaml
+jobs:
+  pick:
+    runs-on: ubuntu-latest           # hosted: id-token is fine here, never on the rack
+    permissions:
+      id-token: write                # to prove to the broker this is an org repo
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        uses: Saturday-Drive/sd-runner-rack/actions/pick-runner@<full-sha>   # planned
+        with:
+          labels: '["self-hosted","sd-rack","linux","x64","img-node"]'
+          fallback: '"ubuntu-latest"'
+
+  test:
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@<full-sha>
+      - run: npm ci && npm test
+```
+
+There's a small race: a runner that was idle can be taken just before your job queues. The job then waits for the next free rack runner. Make sure the job also works on `ubuntu-latest`.

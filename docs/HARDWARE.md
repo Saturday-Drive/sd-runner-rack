@@ -1,6 +1,6 @@
 # Hardware: which computers can join, including old ones
 
-**Short answer:** most computers from the last ~12 years can join. For old machines, **Ubuntu is the best host**: it runs job containers directly, with no VM, so it has the least overhead. Ubuntu is **required** when a machine's own OS no longer gets security updates. That applies to old Macs stuck below macOS 14 and to PCs on Windows 10.
+**Short answer:** most computers from the last ~12 years can join. **v1 accepts Ubuntu hosts only**, and Ubuntu is the best host for old machines anyway: job containers run directly, with no VM. It's also **required** whenever a machine's own OS no longer gets security updates (old Macs stuck below macOS 14, PCs on Windows 10). macOS 14+ and Windows 11 hosts can join as they are from v1.1.
 
 ## Hard requirements (`sdrr doctor` checks all of them)
 
@@ -8,11 +8,14 @@
 |-------------|-----|
 | **A 64-bit CPU** (x86-64 or arm64) | GitHub's runner and Docker have no 32-bit builds. This rules out most PCs from before about 2007 and early Atom netbooks. |
 | **A host OS that still gets security updates** | A host that can't be patched can't be trusted to enforce isolation (THREAT-MODEL). |
-| **Hardware virtualization (VT-x / AMD-V; SLAT/EPT for Hyper-V)**, on macOS and Windows hosts only | The rack VM. Ubuntu hosts don't need it. |
-| 30 GB free disk (Ubuntu), 60 GB (macOS/Windows, for the VM) | Runner image, caches, job workspace |
-| RAM: **4 GB minimum on Ubuntu**, **8 GB minimum on macOS/Windows** | macOS and Windows hosts give part of their RAM to the rack VM |
+| **Hardware virtualization (VT-x / AMD-V)**, if M2 picks the micro-VM runtime, and always on v1.1 macOS/Windows hosts | Micro-VMs, and the rack VM. Most 64-bit Intel/AMD CPUs since about 2008 have it, but it may need enabling in the BIOS. |
+| **60 GB free disk** | Image flavors (~10 GB), cache mirrors (10–30 GB), job workspace |
+| **RAM: 4 GB minimum** (one job slot, tight) | The job, the runtime overhead and the mirrors (a few hundred MB) |
 
-Recommended: **an SSD**. `npm ci` and `git checkout` on a spinning disk are much slower. A cheap SATA SSD is the best upgrade for an old machine. 8 GB+ RAM on Ubuntu, 16 GB on macOS/Windows.
+Recommended:
+- **An SSD.** `npm ci` and `git checkout` on a spinning disk are much slower, and the mirrors live on this disk too. A cheap SATA SSD is the best upgrade for an old machine.
+- **8 GB+ RAM.** Machines with 16 GB+ can run two job slots.
+- **Wired Ethernet.** Wi-Fi drops fail jobs with "runner lost communication".
 
 ## By current OS
 
@@ -20,10 +23,10 @@ Recommended: **an SSD**. `npm ci` and `git checkout` on a spinning disk are much
 |-------------------|--------------------|--------|
 | Ubuntu 24.04 / 26.04 LTS | ✅ Yes | Best option. Server edition (no desktop) saves about 1–1.5 GB RAM. |
 | Older Ubuntu, or another Linux | ❌ Not in v1 | Reinstall Ubuntu 24.04 LTS Server. |
-| macOS 14 Sonoma or newer (roughly 2018+ Macs) | ✅ Yes, with the rack VM | 8 GB Macs work, but they're tight. |
+| macOS 14 Sonoma or newer (roughly 2018+ Macs) | ⏳ From v1.1, with the rack VM | Or install Ubuntu now (Intel Macs). 8 GB Macs are tight with a VM. |
 | macOS 13 or older (Mac stuck on an old version) | ❌ No security updates | Install Ubuntu. Intel Macs run it well; some older Broadcom Wi-Fi chips need the `bcmwl` driver. |
-| Windows 11 Pro / Enterprise | ✅ Yes, with the Hyper-V rack VM | |
-| Windows 11 Home | 🔶 Pending the M2 hypervisor choice | Or install Ubuntu. |
+| Windows 11 Pro / Enterprise | ⏳ From v1.1, with the Hyper-V rack VM | Or install Ubuntu now. |
+| Windows 11 Home | ⏳ v1.1, pending the hypervisor choice | Or install Ubuntu now. |
 | Windows 10 | ❌ Out of support (ended Oct 2025; the consumer extended updates ended Oct 2026) | Most PCs stuck on Windows 10 failed Windows 11's CPU/TPM checks. **Install Ubuntu.** |
 
 ## Speed expectations
