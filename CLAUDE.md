@@ -18,7 +18,7 @@ sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-l
 - Only a person running `sdrr scan` / `sdrr enroll` in a terminal may scan or provision anything. Never add automatic discovery or provisioning.
 - The GitHub App key exists only in the broker. Machines hold only a per-machine key that can request JIT configs.
 - Never claim an isolation mechanism works until it has been tested on that OS. Update the ✅/🔶/⚠️ markers in NETWORK-ISOLATION.md when you test one.
+- Job scratch space (`_work`, `/tmp`) is a fresh volume on the SSD per job, never tmpfs (RAM). Log uploads and image pulls always happen in the background.
 
 ## Stack (planned)
 TypeScript (strict, ESM), Node 20+. Scanner code is ported from New0/deviceRack (`packages/scanner`).
-- Job scratch space (`_work`, `/tmp`) is a fresh volume on the SSD per job, never tmpfs (RAM). Log uploads and image pulls always happen in the background.
