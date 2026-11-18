@@ -1,0 +1,7 @@
+{
+  "name": "sdrr-claude-kit",
+  "private": true,
+  "type": "module",
+  "description": "Claude Code hooks and scripts for this repo. Node 22.18+ runs the .ts files directly; no dependencies, no build.",
+  "engines": { "node": ">=22.18" }
+}

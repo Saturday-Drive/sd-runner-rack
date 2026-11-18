@@ -1,0 +1,273 @@
+#!/usr/bin/env node
+/**
+ * Claude Code guard hooks for sd-runner-rack.
+ *
+ * One script, three modes (wired in .claude/settings.json):
+ *
+ *   bash   PreToolUse on Bash: deny or escalate commands that break the
+ *          project's hard rules (docs/THREAT-MODEL.md, CLAUDE.md).
+ *   write  PreToolUse on Write|Edit|MultiEdit|NotebookEdit: refuse secret
+ *          files and secret-looking content, enforce SHA-pinned actions in
+ *          workflow files.
+ *   post   PostToolUse on Write|Edit|MultiEdit: after a Markdown edit, check
+ *          links/anchors and remind about confidence markers.
+ *
+ * IMPORTANT — what this is and isn't: a regex guardrail that catches the
+ * obvious, honest mistakes an agent makes. It is NOT a security boundary; a
+ * determined shell one-liner can get around any pattern list. The real
+ * boundaries are the ones the design docs describe (sandbox, firewall, broker).
+ *
+ * Decisions:
+ *   deny  -> the tool call is refused and the reason goes back to Claude.
+ *   ask   -> the user gets a permission prompt, even in auto mode.
+ *   (no output, exit 0) -> normal permission handling continues.
+ *
+ * Runs on Node 22.18+ directly (built-in TypeScript type stripping, so only
+ * erasable syntax here: no enums, no namespaces, no parameter properties).
+ * No dependencies.
+ */
+
+import { readFileSync } from "node:fs";
+import { dirname, relative, isAbsolute, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { checkDocs } from "../scripts/check-docs.ts";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO = resolve(HERE, "..", "..");
+
+export type Decision = "deny" | "ask";
+export type Verdict = [Decision, string] | null;
+
+// ---------------------------------------------------------------- shared
+
+// Credentials that must never appear in a command line or a file we write.
+// GitHub token formats: https://github.blog/2021-04-05-behind-githubs-new-authentication-token-formats/
+const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/, "a private key"],
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/, "a GitHub token"],
+  [/\bgithub_pat_[A-Za-z0-9_]{40,}\b/, "a GitHub fine-grained token"],
+  [/\bAKIA[0-9A-Z]{16}\b/, "an AWS access key id"],
+  [/\bxox[abprs]-[A-Za-z0-9-]{10,}\b/, "a Slack token"],
+];
+
+export function findSecret(text: string | undefined): string | null {
+  for (const [rx, what] of SECRET_PATTERNS) if (rx.test(text ?? "")) return what;
+  return null;
+}
+
+// ---------------------------------------------------------------- bash
+
+// A command word: start of string or after a shell separator / sudo / env.
+const CMD = String.raw`(?:^|[;&|(\x60]|\$\(|\bsudo\s+|\benv\s+)\s*`;
+const rx = (src: string, flags = "") => new RegExp(src, flags);
+
+// Host paths that must never be mounted into a container (exact roots;
+// a project subdirectory like /home/apps/x is fine).
+const HOST_ROOTS = String.raw`(?:/|/var/run|/run|/etc|/root|/home|/proc|/sys|/dev|/var/lib/docker)`;
+
+const BASH_RULES: Array<[Decision, RegExp, string]> = [
+  // --- Rule 6: only a person running `sdrr scan` ever looks at the LAN.
+  ["deny", rx(CMD + String.raw`(?:nmap|masscan|zmap|arp-scan|netdiscover|nbtscan|fping|avahi-browse|dns-sd|ssdp-scan)\b`),
+    "Network discovery tools are off-limits to agents (THREAT-MODEL rule 6: only a person running " +
+    "`sdrr scan` in a terminal may scan). If Nico wants this, he can run it himself with `! <command>`."],
+  ["deny", rx(CMD + String.raw`ping\s+(?:-\S+\s+)*-b\b`),
+    "Broadcast ping is LAN discovery (rule 6). Ask Nico to run it himself."],
+
+  // --- Rule 5 / broker hardening: nothing but the broker touches runner groups or mints runners.
+  ["deny", rx(String.raw`\bgh\s+api\b(?=.*(?:runner-groups|actions/runners?/|registration-token|remove-token|generate-jitconfig|actions/permissions|actions/hosted-runners))` +
+    String.raw`(?=.*(?:\s(?:-X|--method)\s*=?\s*(?:POST|PUT|PATCH|DELETE)\b|\s(?:-f|-F|--field|--raw-field|--input)\b))(?!.*\s(?:-X|--method)\s*=?\s*GET\b)`, "i"),
+    "Write calls to GitHub's runner / runner-group / Actions-permission APIs are forbidden " +
+    "(ARCHITECTURE 'Broker hardening': only the broker mints JIT configs, and nothing ever edits the " +
+    "runner group). Read-only GETs are fine."],
+  ["deny", /\bgh\s+(?:secret|variable)\s+(?:set|delete|remove)\b/,
+    "Agents never set or delete GitHub secrets/variables (rule 3; the App key lives only in the broker's store)."],
+  ["deny", /\bgh\s+auth\s+(?:token|refresh)\b|\bgh\s+auth\s+status\s+.*--show-token\b/,
+    "Printing a GitHub token puts it in the transcript. Not allowed."],
+
+  // --- Secrets on disk.
+  ["deny", rx(String.raw`(?:\bcat|\bless|\bmore|\bhead|\btail|\bbase64|\bxxd|\bcp|\bscp|\bcurl\b.*\s-[Fd]\s*@?)\s+[^|;&]*(?:\.pem\b|\.p8\b|\.key\b|/\.ssh/id_[a-z0-9]+(?!\.pub)\b|/etc/sd-runner-rack|\.env(?!\.example\b)(?:\.[\w-]+)?\b)`),
+    "That reads a key or secret file into the transcript. Secrets never pass through an agent (SECURITY.md)."],
+
+  // --- Sandbox hardening (SANDBOX.md 'Each job's container').
+  ["deny", rx(String.raw`\bdocker\s+(?:container\s+)?(?:run|create|exec)\b(?=.*(?:` + [
+      String.raw`--privileged\b`,
+      String.raw`--(?:net|network|pid|ipc|uts|userns|cgroupns)[= ](?:host|container:)`,
+      String.raw`docker\.sock`,
+      String.raw`--cap-add\b`,
+      String.raw`(?:seccomp|apparmor|systempaths)[=:]unconfined`,
+      String.raw`--device\b`,
+      String.raw`(?:\s-v|--volume)[= ]\s*${HOST_ROOTS}:`,
+      String.raw`--mount[= ]\S*(?:src|source)=${HOST_ROOTS}(?:[,\s]|$)`,
+    ].join("|") + "))"),
+    "Those docker flags break the sandbox rules (no --privileged, no host or shared namespaces, no docker.sock, " +
+    "no added caps, no unconfined profiles, no devices, no mounts of /, /run, /etc, /home and similar). See docs/SANDBOX.md."],
+  ["ask", /\bdocker\s+(?:container\s+)?(?:run|create)\b.*--runtime[= ]runc\b/,
+    "Plain runc is a benchmark reference only and never ships (SANDBOX.md). Confirm this is a bench reference run."],
+  ["ask", /\bdocker\s+(?:system|volume|image|container|network|builder)\s+prune\b/,
+    "Prune also hits containers/images outside this project (the owner's own Docker, the live runners on s5)."],
+
+  // --- Supply chain: everything is pinned and verified, never piped to a shell.
+  // Needs a real argument after curl/wget, so prose like "never `curl | sh`" isn't caught.
+  ["deny", /\b(?:curl|wget)\s+[^\s|][^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/,
+    "Piping a download into a shell skips the pinned-checksum rule (THREAT-MODEL 'Supply chain'). " +
+    "Download, verify the pinned SHA-256/signature, then run."],
+
+  // --- Host firewall: never wipe it (it's also what isolates s5's live runners).
+  ["deny", /\bnft\s+flush\s+ruleset\b|\biptables(?:-legacy|-nft)?\s+(?:-F|--flush)\b|\bufw\s+(?:disable|reset)\b/,
+    "Wiping the host firewall removes isolation for everything on the machine. Not allowed."],
+  ["ask", /\bnft\s+(?:delete|flush)\s+(?:table|chain)\b/,
+    "Removing nftables tables/chains can drop the isolation rules. Confirm the target table."],
+
+  // --- Root: Nico runs the sudo steps (TEST-PLAN-M2 'Machines').
+  ["ask", rx(CMD + String.raw`sudo\b`),
+    "sudo on this machine: Nico normally runs root steps himself (`! sudo ...`). Approve only if intended."],
+
+  // --- Bench: unisolated runs are for local development only.
+  ["ask", /\bbench\b.*--allow-unisolated\b/,
+    "--allow-unisolated runs jobs with no LAN isolation (results are never eligible). Confirm."],
+  ["ask", /\brm\s+-\w*[rf]\w*\s+[^;&|]*bench\/results\b/,
+    "bench/results holds raw baselines that later hardware is compared against (PERFORMANCE principle 5)."],
+
+  // --- Git: history on main is protected; no hook skipping.
+  ["deny", /\bgit\s+push\b.*(?:\s--force(?:-with-lease)?\b|\s-f\b|\s\+\S+)/,
+    "Force-push is not allowed from an agent. main is protected and the broker deploys from it."],
+  ["ask", /\bgit\s+(?:commit|push)\b.*--no-verify\b/, "--no-verify skips the repo's hooks. Confirm."],
+  ["ask", /\bgh\s+workflow\s+run\b|\bgh\s+pr\s+merge\b|\bgh\s+release\s+create\b/,
+    "That triggers CI/deploy or merges to main. Confirm."],
+];
+
+export function checkBash(cmd: string): Verdict {
+  if (!cmd) return null;
+  const secret = findSecret(cmd);
+  if (secret) return ["deny", `The command contains ${secret}. Never put credentials on a command line.`];
+  // Line continuations would otherwise hide a flag on the next line.
+  const flat = cmd.replace(/\\\n\s*/g, " ");
+  for (const [decision, re, reason] of BASH_RULES) if (re.test(flat)) return [decision, reason];
+  return null;
+}
+
+// ---------------------------------------------------------------- write
+
+const SECRET_FILE_RE =
+  /(?:^|\/)(?:\.env(?:\.(?!example$)[\w.-]+)?|[^/]+\.(?:pem|p8|p12|pfx|key)|id_(?:rsa|ed25519|ecdsa|dsa)|credentials\.json|machine-key[^/]*)$/;
+const WORKFLOW_RE = /(?:^|\/)\.github\/workflows\/[^/]+\.ya?ml$|(?:^|\/)actions\/[^/]+\/action\.ya?ml$/;
+// `uses: owner/repo[/path]@ref`; local (./) and docker:// refs are handled separately.
+const USES_RE = /^\s*-?\s*uses:\s*['"]?([^'"\s#]+)/gm;
+const SHA40 = /^[0-9a-f]{40}$/;
+
+type ToolInput = {
+  file_path?: string; notebook_path?: string; content?: string; new_string?: string;
+  new_source?: string; edits?: Array<{ new_string?: string }>; command?: string;
+};
+
+/** All new text a write-type tool call would put on disk. */
+export function writtenText(ti: ToolInput): string {
+  const parts = [ti.content, ti.new_string, ti.new_source, ...(ti.edits ?? []).map((e) => e.new_string)];
+  return parts.filter((p): p is string => !!p).join("\n");
+}
+
+export function checkWrite(ti: ToolInput): Verdict {
+  const path = ti.file_path ?? ti.notebook_path ?? "";
+  const rel = isAbsolute(path) ? relative(REPO, path) : path;
+  if (rel === ".git" || rel.startsWith(".git/")) {
+    return ["deny", "Writing inside .git/ directly is not allowed; use git commands."];
+  }
+  if (SECRET_FILE_RE.test(rel)) {
+    return ["deny", `${rel} looks like a key/secret file. Keys are never written by an agent ` +
+      "(the App key lives only in the broker's secret store; machine keys are made by `sdrr enroll`)."];
+  }
+  // Project language rule (CLAUDE.md "Stack"): bash or TypeScript, no Python.
+  // "ask", not "deny": bench/ is still Python until it's ported.
+  if (/\.py$/.test(rel)) {
+    return ["ask", `${rel} is Python, and this project uses bash or TypeScript only (CLAUDE.md). ` +
+      "Confirm this edit is to the not-yet-ported bench harness, or write it in TS/bash instead."];
+  }
+  const text = writtenText(ti);
+  const secret = findSecret(text);
+  if (secret) return ["deny", `The new content contains ${secret}. Use a placeholder and keep the real value in a secret store.`];
+  if (WORKFLOW_RE.test(rel)) {
+    for (const m of text.matchAll(USES_RE)) {
+      const ref = m[1];
+      if (ref.startsWith("./") || ref.startsWith("${{")) continue;
+      if (ref.startsWith("docker://")) {
+        if (!ref.includes("@sha256:")) return ["deny", `\`${ref}\` must be pinned by digest (docker://image@sha256:...).`];
+        continue;
+      }
+      const [name, at = ""] = ref.split("@");
+      if (!SHA40.test(at)) {
+        return ["deny", `\`uses: ${ref}\` is not pinned to a full 40-char commit SHA (SECURITY.md). ` +
+          `Use \`${name}@<sha> # vX.Y.Z\`, with the SHA taken from the action's own repo.`];
+      }
+    }
+    if (/^\s*pull_request_target\s*:|\bpull_request_target\b\s*(?:\]|,|$)/m.test(text)) {
+      return ["ask", "pull_request_target runs with repo secrets on PR code. This repo's threat model forbids " +
+        "checking out PR code under it. Confirm this workflow never checks out the PR head."];
+    }
+    if (/runs-on:\s*\[?[^\n]*\bself-hosted\b/.test(text)) {
+      return ["ask", "This repo's own CI builds signed images and deploys the broker (secrets): it must not " +
+        "run on self-hosted/rack runners (rule 3). Confirm."];
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- post (markdown)
+
+export function postMarkdown(ti: ToolInput): object | null {
+  const path = ti.file_path ?? "";
+  if (!path.endsWith(".md")) return null;
+  const notes: string[] = [];
+  let problems: ReturnType<typeof checkDocs> = [];
+  try {
+    problems = checkDocs(REPO, [path]);
+  } catch {
+    problems = []; // never let the checker break an edit
+  }
+  if (problems.length) {
+    const lines = problems.slice(0, 15).map((p) => `- ${p.at}: ${p.link} -> ${p.problem}`).join("\n");
+    notes.push(`Broken links/anchors involving ${relative(REPO, path)}:\n${lines}\n` +
+      "Fix them (a renamed heading changes its #anchor for every doc that links to it).");
+  }
+  if (writtenText(ti).includes("✅") && path.split("\\").join("/").includes("/docs/")) {
+    notes.push("You wrote a ✅ marker. ✅ means tested on that OS (CLAUDE.md hard rule). Make sure the " +
+      "evidence exists: a committed bench/results path, `sdrr isolate --test` output, or a " +
+      "GitHub docs citation for 'standard mechanism'. Otherwise use 🔶.");
+  }
+  if (!notes.length) return null;
+  return { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: notes.join("\n\n") } };
+}
+
+// ---------------------------------------------------------------- main
+
+function emit(decision: Decision, reason: string): void {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: decision,
+      permissionDecisionReason: `[sdrr-guard] ${reason}`,
+    },
+  }) + "\n");
+}
+
+export function main(mode: string, stdin: string): void {
+  let payload: { tool_input?: ToolInput };
+  try {
+    payload = JSON.parse(stdin);
+  } catch {
+    return; // Not our input shape: stay out of the way.
+  }
+  const ti = payload?.tool_input ?? {};
+  let verdict: Verdict = null;
+  if (mode === "bash") verdict = checkBash(ti.command ?? "");
+  else if (mode === "write") verdict = checkWrite(ti);
+  else if (mode === "post") {
+    const out = postMarkdown(ti);
+    if (out) process.stdout.write(JSON.stringify(out) + "\n");
+    return;
+  }
+  if (verdict) emit(...verdict);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(process.argv[2] ?? "", readFileSync(0, "utf8"));
+}

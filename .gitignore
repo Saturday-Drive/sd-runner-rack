@@ -6,3 +6,9 @@ dist/
 *.key
 *.p8
 .DS_Store
+__pycache__/
+*.pyc
+
+# Claude Code: personal overrides and agent worktrees stay local.
+.claude/settings.local.json
+.claude/worktrees/

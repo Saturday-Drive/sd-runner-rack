@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "deny": [
+      "Read(**/*.pem)",
+      "Read(**/*.key)",
+      "Read(**/*.p8)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(~/.ssh/**)",
+      "Read(~/.config/gh/hosts.yml)",
+      "Read(//etc/sd-runner-rack/**)",
+      "Edit(**/*.pem)",
+      "Edit(**/*.key)",
+      "Edit(**/.env)",
+      "Edit(.git/**)",
+      "Bash(gh auth token*)",
+      "Bash(gh secret set*)",
+      "Bash(gh secret delete*)",
+      "Bash(nmap *)",
+      "Bash(arp-scan *)",
+      "Bash(masscan *)",
+      "Bash(nft flush ruleset*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)"
+    ],
+    "allow": [
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git show*)",
+      "Bash(git branch)",
+      "Bash(git branch --list*)",
+      "Bash(git ls-files*)",
+      "Bash(git rev-parse*)",
+      "Bash(git check-ignore*)",
+      "Bash(gh pr list*)",
+      "Bash(gh pr view*)",
+      "Bash(gh pr diff*)",
+      "Bash(gh pr checks*)",
+      "Bash(gh issue list*)",
+      "Bash(gh issue view*)",
+      "Bash(gh run list*)",
+      "Bash(gh run view*)",
+      "Bash(gh repo view*)",
+      "Bash(node --test .claude/tests/*.test.ts)",
+      "Bash(node .claude/scripts/check-docs.ts)",
+      "Bash(node .claude/scripts/check-docs.ts --json)",
+      "Bash(.claude/scripts/session-context.sh)",
+      "Bash(bash -n *)",
+      "Bash(docker info*)",
+      "Bash(docker version*)",
+      "Bash(docker ps*)",
+      "Bash(docker images*)",
+      "Bash(docker network ls*)",
+      "Bash(docker network inspect*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/scripts/session-context.sh",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.ts bash",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.ts write",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.ts post",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  },
+  "autoMode": {
+    "soft_deny": [
+      "$defaults",
+      "Any non-GET call to GitHub's runner, runner-group or Actions-permissions APIs for Saturday-Drive (the broker alone mints JIT configs; nobody but an admin in the UI edits the runner group)",
+      "Changing Saturday-Drive org or repo settings (Actions permissions, branch protection, runner groups, GitHub Apps): Nico is an org member, not owner; hand these to him as commands",
+      "Running anything as root on this machine or on s5 (sudo, systemctl, nft, docker daemon.json): Nico runs root steps himself",
+      "Stopping, starting or reconfiguring the live GitHub runner services on s5 (actions.runner.* for New0/deviceRack and New0/appNow) or its devicerack-rc tmux session",
+      "Copying tokens, SSH keys or gh credentials from this WSL box to s5 or any other host",
+      "Network scanning or discovery of any LAN (nmap, arp-scan, mDNS/SSDP browsing, ping sweeps): only a person running `sdrr scan` may do it"
+    ],
+    "environment": [
+      "$defaults",
+      "**This repo**: Saturday-Drive/sd-runner-rack (private), a design-phase project for ephemeral self-hosted GitHub Actions runners on teammates' spare machines. Hard rules live in CLAUDE.md and docs/THREAT-MODEL.md",
+      "**Machines**: this WSL2 dev box (bench dev runs only, results never count) and s5, Nico's Ubuntu 26.04 test laptop on his home LAN, reached over SSH; s5 also runs live runners for New0/deviceRack and New0/appNow",
+      "**Secrets**: the GitHub App private key lives only in the (not yet deployed) broker's secret store; no secrets belong in this repo or on rack machines"
+    ]
+  }
+}
