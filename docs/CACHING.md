@@ -68,6 +68,9 @@ Spike questions:
 - How to route the runner's cache calls to the mirror: an endpoint override in our runner image (preferred), or intercepting only GitHub's cache hostnames with a rack CA trusted only inside job images.
 - Confirming that the storage object path is stable for each cache entry.
 
+### DNS cache ✅
+A small caching resolver (Unbound) on `sdrr-svc`. It's the **only** DNS server jobs can reach, and it forwards only to Quad9 and Cloudflare's malware-blocking resolver. Each fresh container would otherwise start with an empty DNS cache and repeat the same lookups (registry, GitHub, CDN) every job. Safety: jobs can only query it, never add records (C1). It validates DNSSEC where available, refuses private and LAN answers, and is hardened like the mirrors (C7). `sdrr cache purge` flushes it.
+
 ### 5. Git checkout ✅
 Use the default shallow clone (`fetch-depth: 1`). A local git mirror would need repo credentials on the host, so it's deferred (v2 at the earliest).
 
@@ -77,7 +80,30 @@ GitHub can't send a repo's jobs to the machine that already has its caches. For 
 ## What stays cold
 
 - **The first run of each repo on each machine.** Mirrors and caches are per machine. Sharing one mirror across a home's machines would mean letting jobs reach the LAN, so it's not allowed.
-- **Uploads** to GitHub's cache still go at home upload speed. Use cache keys based on lockfiles, so uploads happen mostly on `main` when dependencies change.
+- **Uploads** to GitHub's cache still go at home upload speed. Two habits keep them rare:
+  1. **Cache keys based on lockfiles**, so an entry is only re-saved when dependencies change.
+  2. **Only save caches from `main`.** PR jobs restore but never upload. GitHub's branch rules already make PR-saved caches mostly unusable by other branches, so uploading them costs time for little gain. See the pattern in [USING-THE-RACK.md](USING-THE-RACK.md#cache-pattern-restore-everywhere-save-only-on-main).
+
+## Speed unknowns that M2 must measure
+
+The runtime choice (gVisor vs micro-VM, see [SANDBOX.md](SANDBOX.md#the-runtime-gvisor-or-a-micro-vm-chosen-in-m2)) probably matters more for speed than any cache. gVisor is known to slow workloads with many small-file operations, which describes `npm ci`, `git checkout` and Gradle. Micro-VMs are faster on disk but use more RAM per job.
+
+**M2 test plan, on s5** (i7-7500U, 2 cores / 4 threads, 8 GB, SSD):
+
+| Workload | Why |
+|----------|-----|
+| appNow "Lint, Test & Typecheck" (`npm ci` + lint + tests) | A real JS job; the hosted baseline is about 393 s and s5 bare-metal ran it in 302–474 s |
+| appNow Gradle cache seed (or a smaller Gradle build) | Heavy disk and JVM work; on s5, about 17–18 min warm vs 40 min cold |
+| `git clone` of a large repo, and extracting a 1 GB `node_modules` tarball | Pure small-file disk speed |
+
+Each workload runs under **runc (reference only, never shipped)**, **gVisor**, and **a micro-VM (Kata or Firecracker)**, in three cache states:
+1. **Cold:** no mirrors, no cache.
+2. **Mirrors warm, no build cache.**
+3. **Fully warm:** mirrors plus GitHub-cache mirror (or an equivalent local restore while that mirror is still a spike).
+
+We record wall-clock time, peak RAM, and disk written. Each combination runs 3 times, and we compare medians.
+
+**Decision rule:** choose the runtime with the best fully-warm times **as long as** it passes the full discovery self-test and fits 8 GB machines with one job slot. If neither gVisor nor micro-VM gets within about 1.5× runc on the fully-warm appNow job, we revisit (for example, gVisor's newer file-system options, or narrowing which jobs go to the rack) before building M4. Results go into this doc.
 
 ## Network rules this adds
 

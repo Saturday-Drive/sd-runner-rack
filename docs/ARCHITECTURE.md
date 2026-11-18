@@ -50,8 +50,11 @@ Language: TypeScript (Node 20+), so code can be reused from deviceRack's scanner
 2. The agent sends `POST /jit` to the broker, signed with the machine key.
 3. The broker calls `POST /orgs/Saturday-Drive/actions/runners/generate-jitconfig` with `runner_group_id = <sd-runner-rack>`, the name `sdrr-<machine>-<slot>-<n>`, and labels derived from the hardware facts recorded at enrollment.
 4. The agent starts a fresh job container on the rack Docker Engine (directly on Ubuntu; through the rack VM's control channel on v1.1 hosts). It passes the JIT config as an environment variable and runs `run.sh --jitconfig`. The runner registers and waits idle: this is the **warm runner**. When GitHub assigns a job, the runner runs it and exits. The machine key never leaves the host.
-5. **Logs are saved before the container goes.** The agent copies the runner's `_diag` directory (`Runner_*` and `Worker_*` logs) out of the container, removes token-like strings, and sends it to the broker (`POST /logs`). GitHub states that ephemeral runners' logs "must be forwarded and preserved externally", since they're lost when the runner is removed.
-6. The container is removed, and the agent goes straight back to step 1, so the next warm runner is ready within seconds. On v1.1 hosts, the rack VM itself is rebuilt from the clean image weekly, after updates, and whenever a health check fails.
+5. **Logs are copied out before the container goes.** The agent copies the runner's `_diag` directory (`Runner_*` and `Worker_*` logs) to a root-only spool folder on the host. GitHub states that ephemeral runners' logs "must be forwarded and preserved externally", since they're lost when the runner is removed.
+6. The container and its scratch volume are deleted, and the agent goes straight back to step 1, so the next warm runner is ready within seconds.
+7. **In the background**, while the next runner already waits, the agent removes token-like strings from the spooled logs, uploads them to the broker (`POST /logs`) and deletes them locally. Log upload never delays the next job. If the broker is unreachable, logs wait in the spool, which is capped at 500 MB, oldest dropped first.
+
+On v1.1 hosts, the rack VM itself is rebuilt from the clean image weekly, after updates, and whenever a health check fails.
 
 The broker allows one open JIT config per machine slot, so a stolen machine key can't flood the org with runners.
 
@@ -63,6 +66,7 @@ GitHub's queue timing (from the self-hosted runner reference) that the agent and
 
 GitHub stops sending jobs to a runner version **63 days** after a newer version is released, and sooner for critical security updates. Our runner images are pinned and read-only, so runners can't update themselves inside a job container. Instead:
 - The runner's self-update is **disabled** in the image 🔶 (the exact switch for JIT runners is confirmed in M4). Updates only arrive through image rebuilds, so every runner on the rack runs a known, reviewed version.
+- **Image swaps never cost a job.** When a new image digest is published, the agent pulls it **in the background** (at low I/O priority) while jobs keep running on the current image. It verifies the signature and switches **only once the pull is complete**: the *next* warm runner uses the new image. The old image is removed once no container uses it. A machine that can't finish the pull before the runner deadline is marked `unhealthy` instead of running an outdated runner.
 - This repo's CI watches `actions/runner` releases and **opens a PR** to rebuild the image flavors as soon as one appears, alongside the weekly rebuild for OS patches.
 - The broker's scheduled check reads the runner end-of-life dates that GitHub's REST API publishes (`registration_deprecates_at`, `runtime_deprecates_at`). It alerts admins when the rack's version is within 14 days of either date.
 

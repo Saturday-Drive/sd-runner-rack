@@ -37,7 +37,9 @@ Layer 1 gives each job a small virtual network whose only exit is the internet. 
 - All IPv6 inside `sdrr0`.
 
 **Allowed:**
-- DNS, but **only to pinned, malware-filtering public resolvers**: Quad9 (`9.9.9.9`) and Cloudflare's malware-blocking resolver (`1.1.1.2`). Never to the router, which sits on the LAN. Filtering resolvers refuse known malware and mining domains, much like the `/etc/hosts` blocklist GitHub's hosted runners use against crypto-mining and malicious hosts.
+- DNS, but **only to the rack DNS cache** on `sdrr-svc`. That cache forwards **only to pinned, malware-filtering public resolvers**: Quad9 (`9.9.9.9`) and Cloudflare's malware-blocking resolver (`1.1.1.2`). Never to the router, which sits on the LAN.
+  - Filtering resolvers refuse known malware and mining domains, much like the `/etc/hosts` blocklist GitHub's hosted runners use against crypto-mining and malicious hosts.
+  - The cache keeps answers between jobs, so fresh containers don't repeat every lookup (see [CACHING.md](CACHING.md#dns-cache)). Jobs can only query it; it validates DNSSEC where available, and never serves local or LAN names.
 - TCP and UDP to every other (public) address, so `npm ci`, `apt`, Docker Hub and similar keep working.
 
 **Strict mode (`github-only`, planned for v2):** all container traffic goes through an egress proxy in the same Docker environment, which allows only the domains below plus the cache mirrors' upstreams. GitHub's self-hosted runner reference requires **outbound HTTPS on port 443** and at least **70 kbps** up and down. It lists these domains:
@@ -64,7 +66,7 @@ GitHub notes that only these names are stable, and that the `CNAME` records behi
 ## Cache mirrors (`sdrr-svc`)
 
 The cache mirrors ([CACHING.md](CACHING.md)) sit on their own bridge, `sdrr-svc`:
-- **Jobs → mirrors:** only the listed mirror ports.
+- **Jobs → mirrors:** only the listed mirror ports, plus port 53 on the rack DNS cache.
 - **Mirrors → jobs:** dropped.
 - **Mirrors → internet:** only their fixed upstream hosts, with the full blocked-ranges list above still applied.
 

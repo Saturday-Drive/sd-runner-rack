@@ -43,7 +43,28 @@ Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, 
 - **v1 runs Linux jobs only**, in a container on Ubuntu hosts. There's no `macos` or `windows` label.
 - **Always state the architecture** (`x64` or `arm64`). Arm64 hosts may join later.
 - **Pick an image flavor** so your toolchain is already installed. The default `base` image has git, Node LTS, Python and build-essential. Ask for anything widely needed to be added to a flavor.
-- **Caching works with no extra setup:** npm, Maven/Gradle, PyPI and apt use local mirrors automatically. `actions/cache`, `setup-node` and `setup-gradle` caches are served from local disk when GitHub authorizes them. Use **lockfile-based cache keys**, so uploads (slow over home internet) happen mostly when dependencies change. Details: [CACHING.md](CACHING.md).
+- **Caching works with no extra setup:** npm, Maven/Gradle, PyPI and apt use local mirrors automatically. `actions/cache`, `setup-node` and `setup-gradle` caches are served from local disk when GitHub authorizes them. Use **lockfile-based cache keys**, and **save caches only from `main`** (pattern below), so uploads over home internet stay rare. Details: [CACHING.md](CACHING.md).
+
+### Cache pattern: restore everywhere, save only on main
+
+```yaml
+    steps:
+      - uses: actions/checkout@<full-sha>
+      - uses: actions/cache/restore@<full-sha>          # every run: restore only
+        id: deps
+        with:
+          path: ~/.npm
+          key: npm-${{ hashFiles('package-lock.json') }}
+          restore-keys: npm-
+      - run: npm ci && npm test
+      - uses: actions/cache/save@<full-sha>             # upload only from main,
+        if: github.ref == 'refs/heads/main' && steps.deps.outputs.cache-hit != 'true'
+        with:                                           # and only when the key is new
+          path: ~/.npm
+          key: npm-${{ hashFiles('package-lock.json') }}
+```
+
+`gradle/actions/setup-gradle` already behaves this way by default: its cache is read-only on branches other than the default branch (`cache-read-only`). Keep that default.
 
 ## 3. What may run on the rack
 

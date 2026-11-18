@@ -42,7 +42,10 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 ## Each job's container
 
 - Created from a **rack image flavor** (`base`, `node`, `php`, `android`; see [CACHING.md](CACHING.md#2-toolchains-baked-into-images-)). These build on GitHub's official `ghcr.io/actions/actions-runner`, are built and signed by this repo's CI, are pinned by digest, and are rebuilt weekly.
-- `--rm`, `--cap-drop ALL`, `--security-opt no-new-privileges`, the default seccomp and AppArmor profiles, a non-root user, a read-only root filesystem with a tmpfs `_work`, and `--pids-limit`, `--memory` and `--cpus` limits.
+- `--rm`, `--cap-drop ALL`, `--security-opt no-new-privileges`, the default seccomp and AppArmor profiles, a non-root user, a read-only root filesystem, and `--pids-limit`, `--memory` and `--cpus` limits.
+- **Job scratch space on the SSD, never in RAM.** The runner's `_work` directory (checkout, `node_modules`, build outputs) and `/tmp` live on a **fresh scratch volume** created for this one job under `/var/lib/sdrr/scratch/<job>`, and **deleted with the container**. A RAM-backed tmpfs would be just as clean, but a 1 GB+ `node_modules` or a multi-GB Gradle build would run an 8 GB machine out of memory.
+  - Isolation is the same as tmpfs: a new empty volume per job, deleted after.
+  - Size: Docker can't cap a plain volume, so the agent watches free disk space during the job. Below a safety threshold (default 10 GB free), it stops the job and marks the run as failed for disk. 🔶 Proper per-volume limits (XFS project quotas, or a loop-mounted file system per job) are evaluated in M2.
 - **No host mounts, no Docker socket, no `--privileged`, no devices, no `--net=host`.** It gets its own network, PID, IPC and UTS namespaces (and its own kernel, with micro-VMs) and the hostname `sdrr-job`.
 - The one-time runner config is passed as an environment variable at start. It's single-use and is consumed when the runner registers.
 - The container is prepared **before** a job is assigned (a warm runner) and destroyed right after it.
@@ -72,6 +75,7 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 | Process list | only the container's own processes |
 | Network interfaces | only the container's own; no host MAC, no host LAN IP, no Wi-Fi |
 | Resolving the host's LAN hostname and the router's local name (both recorded at enrollment) | NXDOMAIN (public resolvers only) |
+| DNS queries to any server other than the rack DNS cache | fail |
 | Kernel identity | gVisor or the micro-VM's guest kernel, never the host kernel |
 | `https://api.github.com` | success |
 
