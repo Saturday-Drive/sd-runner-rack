@@ -88,22 +88,7 @@ GitHub can't send a repo's jobs to the machine that already has its caches. For 
 
 The runtime choice (gVisor vs micro-VM, see [SANDBOX.md](SANDBOX.md#the-runtime-gvisor-or-a-micro-vm-chosen-in-m2)) probably matters more for speed than any cache. gVisor is known to slow workloads with many small-file operations, which describes `npm ci`, `git checkout` and Gradle. Micro-VMs are faster on disk but use more RAM per job.
 
-**M2 test plan, on s5** (i7-7500U, 2 cores / 4 threads, 8 GB, SSD):
-
-| Workload | Why |
-|----------|-----|
-| appNow "Lint, Test & Typecheck" (`npm ci` + lint + tests) | A real JS job; the hosted baseline is about 393 s and s5 bare-metal ran it in 302–474 s |
-| appNow Gradle cache seed (or a smaller Gradle build) | Heavy disk and JVM work; on s5, about 17–18 min warm vs 40 min cold |
-| `git clone` of a large repo, and extracting a 1 GB `node_modules` tarball | Pure small-file disk speed |
-
-Each workload runs under **runc (reference only, never shipped)**, **gVisor**, and **a micro-VM (Kata or Firecracker)**, in three cache states:
-1. **Cold:** no mirrors, no cache.
-2. **Mirrors warm, no build cache.**
-3. **Fully warm:** mirrors plus GitHub-cache mirror (or an equivalent local restore while that mirror is still a spike).
-
-We record wall-clock time, peak RAM, and disk written. Each combination runs 3 times, and we compare medians.
-
-**Decision rule:** choose the runtime with the best fully-warm times **as long as** it passes the full discovery self-test and fits 8 GB machines with one job slot. If neither gVisor nor micro-VM gets within about 1.5× runc on the fully-warm appNow job, we revisit (for example, gVisor's newer file-system options, or narrowing which jobs go to the rack) before building M4. Results go into this doc.
+The full test plan (workloads, cache states C0/C1/C2, method, results format and decision rule) is in [TEST-PLAN-M2.md](TEST-PLAN-M2.md). What we learn is kept by hardware tier in [PERFORMANCE.md](PERFORMANCE.md), so it carries over from old machines to servers.
 
 ## Network rules this adds
 

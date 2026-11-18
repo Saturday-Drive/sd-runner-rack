@@ -9,7 +9,7 @@
 | Milestone | Scope | Done when |
 |-----------|-------|-----------|
 | M1 CLI base | TS monorepo; `doctor` (hardware, OS support status, VT-x, wired vs Wi-Fi, benchmark); `scan` (ported from deviceRack); unit tests | `doctor` and `scan` work on Ubuntu (and read-only on macOS/Windows, to recommend Ubuntu) |
-| M2 Sandbox spike | A separate rack Docker Engine; gVisor vs micro-VM (Kata/Firecracker) on s5; SSD scratch volumes and disk limits; nftables for `sdrr0` and `sdrr-svc`; the rack DNS cache; the discovery self-test; the **speed test plan** in [CACHING.md](CACHING.md#speed-unknowns-that-m2-must-measure) | The self-test passes; a runtime is chosen by the decision rule, with measured times written into CACHING.md; ✅/🔶 markers updated |
+| M2 Sandbox spike | A separate rack Docker Engine; gVisor vs micro-VM (Kata/Firecracker) on s5; SSD scratch volumes and disk limits; nftables for `sdrr0` and `sdrr-svc`; the rack DNS cache; the discovery self-test; the [M2 test plan](TEST-PLAN-M2.md) | The self-test passes under the chosen runtime; the runtime is chosen by the plan's decision rule; results committed in `bench/results/` and summarized in [PERFORMANCE.md](PERFORMANCE.md); ✅/🔶 markers updated |
 | M3 GitHub App + broker | App created and installed; runner group; prototype **option B (Runner Scale Set Client)** next to option A and pick one; broker: enroll (admin-approved), JIT, revoke, `/capacity`, `/logs`; group-drift watchdog; runner end-of-life alerts | One JIT runner on s5 runs a job from a test repo; its `_diag` logs reach the broker; changing the group triggers the alert and pauses JIT minting |
 | M4 Ubuntu agent | Enroll installer, warm runner, container per job, `remove` | 50 jobs in a row with nothing left behind; `remove` leaves a clean machine |
 | M5 Caching | Image flavors built and signed in CI, with automatic rebuild PRs on each `actions/runner` release; package mirrors; GitHub cache mirror spike, then build | Second-run times measured on a pilot repo; the caching rules C1–C9 checked by tests |
@@ -20,6 +20,7 @@
 - **Jobs that use Docker**, if M2 picked micro-VMs
 
 ## Later
+- **Move to stronger hardware (T2/T3 servers):** re-run the M2 test plan on the new machines and apply the tier tunables in [PERFORMANCE.md](PERFORMANCE.md). Shared per-site mirrors and Kubernetes/ARC need a design review first.
 - Native macOS jobs (Xcode) in a macOS VM on Apple Silicon; native Windows jobs once guest licensing is settled
 - `github-only` strict egress (the mirrors already handle most registry traffic)
 - A VPN exit for egress, so jobs don't reveal teammates' home public IPs

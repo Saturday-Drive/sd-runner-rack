@@ -62,6 +62,8 @@ A job only ever sees its own container: no host processes, files, Wi-Fi, ARP tab
 | [docs/NETWORK-ISOLATION.md](docs/NETWORK-ISOLATION.md) | Everyone | How the sandbox is kept off your LAN |
 | [docs/CACHING.md](docs/CACHING.md) | Everyone | Warm starts, image flavors, package mirrors, the GitHub cache mirror, and the caching safety rules C1–C9 |
 | [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) | Everyone | Threats, the six rules, remaining risks |
+| [docs/TEST-PLAN-M2.md](docs/TEST-PLAN-M2.md) | Contributors | How the job runtime is chosen: workloads, cache states, method, decision rule |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Contributors | Speed knowledge by hardware tier (old machines → servers), tunables, findings log |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Contributors | Milestones and open decisions |
 | [SECURITY.md](SECURITY.md) | Everyone | How to report a security problem |
 
