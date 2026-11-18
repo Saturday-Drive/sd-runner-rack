@@ -180,10 +180,10 @@ export function checkWrite(ti: ToolInput): Verdict {
       "(the App key lives only in the broker's secret store; machine keys are made by `sdrr enroll`)."];
   }
   // Project language rule (CLAUDE.md "Stack"): bash or TypeScript, no Python.
-  // "ask", not "deny": bench/ is still Python until it's ported.
+  // Nothing in the project is Python since the bench port (2026-11-19).
   if (/\.py$/.test(rel)) {
-    return ["ask", `${rel} is Python, and this project uses bash or TypeScript only (CLAUDE.md). ` +
-      "Confirm this edit is to the not-yet-ported bench harness, or write it in TS/bash instead."];
+    return ["deny", `${rel} is Python, and this project uses bash or TypeScript only (CLAUDE.md). ` +
+      "Write it in TypeScript (node:test for tests) or bash instead."];
   }
   const text = writtenText(ti);
   const secret = findSecret(text);

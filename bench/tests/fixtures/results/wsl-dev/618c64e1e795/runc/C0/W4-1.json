@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "profile_id": "618c64e1e795",
+  "profile": {
+    "hostname": "dev-box",
+    "cpu": {
+      "model": "13th Gen Intel(R) Core(TM) i7-13800H",
+      "arch": "x86_64",
+      "threads": 20,
+      "threads_per_core": 2,
+      "max_mhz": "",
+      "x86_level": "v3",
+      "virtualization": true
+    },
+    "ram_gib": 7.7,
+    "swap_gib": 2.0,
+    "disk": {
+      "path": "/home/dev/sdrr-bench",
+      "source": "/dev/sdd",
+      "fstype": "ext4",
+      "model": "Virtual Disk",
+      "transport": null,
+      "kind": "hdd"
+    },
+    "net": {
+      "iface": "eth0",
+      "type": "ethernet",
+      "link_mbps": 10000.0,
+      "github_download_mbps": 69.0
+    },
+    "software": {
+      "kernel": "6.18.58.1-microsoft-standard-WSL2",
+      "os": "Ubuntu 26.04.1 LTS",
+      "docker": "29.8.2",
+      "runsc": null,
+      "kata": null
+    },
+    "power": {
+      "on_ac": true,
+      "governor": null
+    },
+    "profile_id": "618c64e1e795"
+  },
+  "isolation": "none",
+  "session": "wsl-dev",
+  "reference_runtimes": [
+    "runc"
+  ],
+  "runtime": "runc",
+  "runtime_docker": "runc",
+  "runtime_flags": "",
+  "cache_state": "C0",
+  "scratch": "ssd-dir",
+  "workload": "W4",
+  "workload_title": "ninja-forms: PHP lint + unit tests with coverage, as in action-nf-php-test (one PHP version)",
+  "workload_commit": "703aec1242bac827c96fd7c22a4a56861248a0fb",
+  "run": 1,
+  "started_at": "2026-11-18T22:57:09",
+  "link_mbps": 10000.0,
+  "status": "ok",
+  "exit_code": 0,
+  "failed_step": null,
+  "phases": {
+    "checkout": 1.22,
+    "install": 6.846,
+    "lint": 25.994,
+    "test": 159.32
+  },
+  "steps": {
+    "checkout": 1.22,
+    "composer_install": 6.846,
+    "validate": 0.267,
+    "lint": 25.727,
+    "test_unit": 159.32
+  },
+  "total_s": 194.27,
+  "page_cache_dropped": false,
+  "metrics": {},
+  "cgroup_found": true,
+  "mem_peak_mib": 560.1,
+  "host_mem_delta_peak_mib": 252.2,
+  "cpu_user_s": 176.61,
+  "cpu_sys_s": 14.11,
+  "disk_read_mib": 1.5,
+  "disk_write_mib": 322.4,
+  "net_in_mib": 5.0,
+  "net_out_mib": 0.2,
+  "throttle_events": 0,
+  "max_temp_c": null,
+  "container_log_tail": "",
+  "log_file": "logs/W4-runc-C0-1557afcc61.log"
+}

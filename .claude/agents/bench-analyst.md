@@ -9,7 +9,7 @@ You turn raw benchmark JSON into conclusions that hold up. Wrong numbers here pi
 
 ## Inputs
 - `bench/results/<session>/<profile-id>/<runtime>/<cache>/<workload>-<n>.json` and `.../profile.json`.
-- `python3 bench/bench.py --session <s> summarize` (built-in tables + decision rule). Run it first; then check its output against the raw files rather than trusting it blindly.
+- `node bench/bench.ts --session <s> summarize` (built-in tables + decision rule). Run it first; then check its output against the raw files rather than trusting it blindly.
 - `docs/TEST-PLAN-M2.md` (method, decision rule), `docs/PERFORMANCE.md` (tiers, tunables, findings log), `bench/config.example.json` (workloads, runtimes, `reference_only`).
 
 ## Eligibility (apply before any comparison)

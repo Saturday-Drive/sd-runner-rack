@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-level rack of ephemeral, self-hosted GitHub Actions runners for Saturday-Drive private repos. Status: design phase. The docs are the spec; the only code is the M2 benchmark harness in `bench/` (stdlib Python). See `docs/ROADMAP.md`.
+sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-level rack of ephemeral, self-hosted GitHub Actions runners for Saturday-Drive private repos. Status: design phase. The docs are the spec; the only code is the M2 benchmark harness in `bench/` (TypeScript + bash) and the `.claude/` kit. See `docs/ROADMAP.md`.
 
 ## Read before changing anything
 - `docs/THREAT-MODEL.md`: the six security rules. They are hard constraints, not preferences.
@@ -25,11 +25,11 @@ sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-l
 ## Stack
 TypeScript (strict, ESM) on Node 22.18+, npm workspaces (see ARCHITECTURE "Implementation layout"); `packages/shared` is the contract and must stay runtime-neutral (Node and Workers). The broker is a Cloudflare Worker + D1. Scanner code is ported from New0/deviceRack (`packages/scanner`). Checks: `npm ci --ignore-scripts && npm run typecheck && npm test`.
 
-**No Python in this project** (Nico, 2026-11-18): bash for host scripts, TypeScript for everything else. Don't add Python files, embedded Python or `python3` calls. The M2 harness in `bench/` predates this rule and is still Python until it's ported. The `.claude/` kit runs its `.ts` files directly on Node 22.18+ (type stripping, no build), so it uses erasable syntax only.
+**No Python in this project** (Nico, 2026-11-18): bash for host scripts, TypeScript for everything else. Don't add Python files, embedded Python or `python3` calls. The `.claude/` kit runs its `.ts` files directly on Node 22.18+ (type stripping, no build), so it uses erasable syntax only.
 
 ## Claude kit (`.claude/`)
 - **Skills:** `sdrr-rules` (hard constraints + pre-change checklist; load before any change to isolation, agent, broker, caching, bench or workflows), `sdrr-bench` (M2 harness, s5 sessions), `sdrr-docs` (style, markers, the "change X → update Y" map).
 - **Agents (read-only):** `rack-security-reviewer`, `isolation-auditor`, `docs-consistency`, `bench-analyst`, `supply-chain-auditor`, `upstream-fact-checker`.
 - **Commands:** `/rack-review` (before commit/PR), `/threat-check <idea>` (before building), `/check-docs`, `/bench-status`, `/pin-check`, `/milestone`, `/s5-runbook`.
-- **Hooks:** `.claude/hooks/sdrr-guard.ts` refuses obvious rule breaks (LAN scans, runner-group writes, unsafe docker flags, piping downloads into a shell, secrets, unpinned `uses:`) and asks before sudo. Markdown edits get a link/anchor check. It's a guardrail, not the boundary. Tests: `node --test .claude/tests/*.test.ts`.
+- **Hooks:** `.claude/hooks/sdrr-guard.ts` refuses obvious rule breaks (LAN scans, runner-group writes, unsafe docker flags, piping downloads into a shell, secrets, unpinned `uses:`) and Python files, and asks before sudo. Markdown edits get a link/anchor check. It's a guardrail, not the boundary. Tests: `node --test .claude/tests/*.test.ts`.
 - Root steps, s5's live runners and GitHub org/repo settings are Nico's: hand him exact commands, saying which machine (WSL or s5).
