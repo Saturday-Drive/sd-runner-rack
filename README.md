@@ -9,7 +9,7 @@ Pool spare computers across the Saturday Drive team into one rack of **self-host
 1. **Find machines (only when a person asks).** On your own network, you run `sdrr scan`. It lists the computers it finds and which ones could become runners. It only reports and never changes anything. Nothing else in the system scans the network.
 2. **Enroll a machine (also only when a person asks).** On the spare machine itself, you run `sdrr enroll`. It sets up a sandbox for jobs, a firewall that keeps that sandbox off your home network, and a background agent. You approve the enrollment with your GitHub login.
 3. **Run one job, then start fresh.** The agent asks the rack broker for a one-time GitHub runner config, runs **exactly one job** in a fresh sandbox, wipes the sandbox, and then asks again.
-4. **Repos opt in.** Workflows target `runs-on: [self-hosted, sd-rack, linux]` (or `macos` / `windows`). An admin must have added the repo to the `sd-runner-rack` runner group.
+4. **Repos opt in.** Workflows target `runs-on: [self-hosted, sd-rack, linux, x64]`. An admin must have added the repo to the `sd-runner-rack` runner group.
 
 ```
  teammate's home network                                   GitHub
@@ -41,13 +41,18 @@ The project exists only if these rules hold. Details are in [docs/THREAT-MODEL.m
 
 ## Platforms (v1)
 
-| Host OS | Job sandbox (fresh per job) | Network filtering, on the host |
-|---------|-----------------------------|--------------------------------|
-| Ubuntu 24.04 / 26.04 LTS | Hardened container with its own network namespace | nftables on bridge `sdrr0` |
-| macOS 14+ | Virtualization.framework VM (macOS guests on Apple Silicon only; Linux guests on any Mac) | pf on the vmnet bridge, or the agent's own NAT |
-| Windows 11 Pro / Enterprise | Hyper-V VM | Hyper-V port ACLs |
+**Every v1 job is a fresh, hardened Linux Docker container.** `sdrr enroll` installs everything needed.
 
-A job only ever sees its own sandbox: no host processes, files, Wi-Fi, ARP table or LAN neighbours. See [docs/SANDBOX.md](docs/SANDBOX.md). Windows Home (no Hyper-V), Android, iOS and other devices are out of scope for v1.
+| Host OS | Where the job container runs | Network filtering |
+|---------|------------------------------|-------------------|
+| Ubuntu 24.04 / 26.04 LTS | The rack's own Docker Engine on the host | nftables on bridge `sdrr0` |
+| macOS 14+ | Docker Engine inside an engine-owned Linux VM (Lima) | nftables in the VM + pf on the host |
+| Windows 11 Pro / Enterprise | Docker Engine inside an engine-owned Linux VM (Hyper-V) | nftables in the VM + Hyper-V port ACLs |
+
+A job only ever sees its own container: no host processes, files, Wi-Fi, ARP table or LAN neighbours. See [docs/SANDBOX.md](docs/SANDBOX.md).
+
+- **Old computers:** most 64-bit machines work. Ubuntu is the best host for them, and is required when the machine's own OS no longer gets security updates. See [docs/HARDWARE.md](docs/HARDWARE.md).
+- **Not in v1:** native macOS jobs (Xcode), native Windows jobs, jobs that use Docker themselves, and phones.
 
 ## Documentation
 
@@ -57,7 +62,8 @@ A job only ever sees its own sandbox: no host processes, files, Wi-Fi, ARP table
 | [docs/USING-THE-RACK.md](docs/USING-THE-RACK.md) | Repo maintainers | Opting in, `runs-on`, what must not run on the rack |
 | [docs/ADMIN-SETUP.md](docs/ADMIN-SETUP.md) | Org admin / app manager | GitHub App, runner group, broker, org settings |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Contributors | Components, trust boundaries, job lifecycle |
-| [docs/SANDBOX.md](docs/SANDBOX.md) | Everyone | The job's sandbox per OS, what it can and can't see, the discovery self-test |
+| [docs/HARDWARE.md](docs/HARDWARE.md) | Teammates adding a machine | Which computers qualify, old machines, when to install Ubuntu |
+| [docs/SANDBOX.md](docs/SANDBOX.md) | Everyone | Docker job containers, the rack VM, what a job can and can't see, the discovery self-test |
 | [docs/NETWORK-ISOLATION.md](docs/NETWORK-ISOLATION.md) | Everyone | How the sandbox is kept off your LAN, per OS |
 | [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) | Everyone | Threats, the six rules, remaining risks |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Contributors | Milestones and open decisions |

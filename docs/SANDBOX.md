@@ -1,91 +1,78 @@
-# Sandbox: the job's identity and what it is allowed to see
+# Sandbox: where jobs run and what they can see
 
-**Goal:** a job knows only its own sandbox. It can't find, list or reach anything outside it: not the host's processes, files, users or hardware details beyond CPU/RAM, not the host's network interfaces, Wi-Fi, ARP table or LAN neighbours, and not other sandboxes.
+**Goal:** a job knows only its own sandbox. It can't find, list or reach anything outside it: not the host's processes, files, users or hardware details beyond CPU/RAM, not the host's network interfaces, Wi-Fi, ARP table or LAN neighbours, and not other jobs.
 
-## Why a user account is not enough
+Confidence markers: ✅ standard, well-documented mechanism · 🔶 believed to work, must be checked in a spike (M2) · ⚠️ known gap.
 
-Our first design ran macOS and Windows jobs as a dedicated standard user, and that leaks. Any local user can:
-- list every process on the machine (`ps`, `tasklist`),
-- read the ARP/neighbour table (`arp -a`) and the host's interfaces and IPs,
-- see the Wi-Fi SSID (`netsh wlan show interfaces` on Windows),
-- browse Bonjour/LLMNR/SSDP through system services that the firewall's user match doesn't cover,
-- ping-sweep the LAN, because unprivileged ICMP isn't covered by pf's `user` match,
-- read world-readable files in other users' homes.
+## v1 in one sentence
 
-None of this can be fully closed from inside a shared OS. **So the sandbox identity is a separate kernel or network stack, not a user account.**
+**Every job is a fresh, hardened Docker container running Linux.** On Ubuntu hosts, the container runs directly on a Docker Engine that the rack owns. On macOS and Windows hosts, it runs inside a small Linux VM (the **rack VM**) that the engine creates and owns.
 
-## The sandbox per OS (v1)
+| Host OS | Where the job's container runs | Jobs offered |
+|---------|--------------------------------|--------------|
+| Ubuntu 24.04 / 26.04 LTS | Dedicated Docker Engine instance on the host | `linux` (`x64` or `arm64`, matching the CPU) |
+| macOS 14+ (Intel or Apple Silicon) | Rack VM: Ubuntu Server under Lima with Apple Virtualization.framework, running Docker Engine | `linux` (`arm64` on Apple Silicon, `x64` on Intel) |
+| Windows 11 Pro / Enterprise | Rack VM: Ubuntu Server under Hyper-V, running Docker Engine | `linux` (`x64`) |
+| Windows 11 Home | 🔶 Rack VM under a hypervisor that doesn't need Hyper-V (VirtualBox or QEMU+WHPX); decided in M2 | `linux` |
 
-| Host OS | Sandbox | Job OS | Own kernel? | Own network stack? |
-|---------|---------|--------|-------------|--------------------|
-| Ubuntu | Hardened container, fresh per job | Linux | No (shared kernel) | Yes (own namespace) |
-| macOS (Apple Silicon) | VM via Apple Virtualization.framework, cloned per job | macOS (Xcode jobs) or Linux | Yes | Yes |
-| macOS (Intel) | VM via Virtualization.framework | **Linux only** (macOS guests need Apple Silicon) | Yes | Yes |
-| Windows 11 Pro/Enterprise | Hyper-V Gen2 VM, differencing disk per job | Linux (and Windows, see licensing) | Yes | Yes |
-| Windows 11 Home | **Not supported** (no Hyper-V) | — | — | — |
+Native macOS jobs (Xcode) and native Windows jobs are **not in v1**. See [ROADMAP.md](ROADMAP.md).
 
-### Linux: hardened container
-- A fresh container per job, removed afterwards. It has its own network, PID, IPC, UTS and mount namespaces, so the job sees only its own processes, its own `eth0`, an ARP table with nothing but the bridge gateway, and its own hostname (`sdrr-job`).
-- `--cap-drop ALL`, `--security-opt no-new-privileges`, the default seccomp and AppArmor profiles, a non-root user, a read-only root filesystem plus a tmpfs work directory, and CPU, memory and PID limits.
-- **No host mounts. No Docker socket. No `--net=host`, no `--privileged`, no devices.**
-- 🔶 Option to test in M2: run it under **gVisor (`runsc`)**, which gives the job a user-space kernel. That cuts the shared-kernel risk and hides host kernel details, at some cost in speed and compatibility.
+## Why not a user account, Docker Desktop or Kubernetes
 
-### macOS: VM per job
-- A golden image (macOS + Xcode + the runner, or Linux + the runner) lives under the agent's root-only directory.
-- For each job, the agent makes an **APFS copy-on-write clone** of the disk (instant), boots the VM, runs one job, then deletes the clone.
-- **No shared folders, no clipboard, no USB or audio devices.** The JIT config is passed in on a tiny read-only disk image that holds only that file, and the image is deleted with the VM.
-- At most 2 macOS VMs run at once per host (Apple's licence and a framework limit).
-- 🔶 Building the image: Xcode needs an Apple ID download. Prebuilt images (for example Cirrus Labs' Tart images) mean trusting a third party. This is an open decision.
+- **A user account** on the real OS can still list host processes, read the ARP table and interfaces, see the Wi-Fi name, browse Bonjour and ping-sweep the LAN. It isn't a sandbox.
+- **Docker Desktop** (the owner's own install) shares its VM with the owner's containers. It exposes `host.docker.internal`, which reaches the host's own services, and its traffic leaves through a host process that host firewalls can't single out. Its network-restriction features are paid tiers, and companies over 250 staff or $10M revenue need a paid licence. The rack never uses Docker Desktop and never touches it if it's installed.
+- **Kubernetes** is covered in [ARCHITECTURE.md](ARCHITECTURE.md#why-not-kubernetes).
 
-### Windows: Hyper-V VM per job
-- A golden VHDX. For each job, the agent creates a **differencing disk**, boots the VM, runs one job, then deletes the disk.
-- Enhanced session, the Guest Service Interface (`Copy-VMFile`), shared folders and device redirection are all **off**. The config is passed in on a small read-only VHDX.
-- 🔶 **Licensing:** Windows guests need a licence per VM. Linux guests have no such issue. v1 could ship Linux guests on Windows hosts first, which lets Windows machines add Linux capacity, and add Windows guests once licensing is settled.
+## The rack's Docker Engine
 
-## The sandbox network (all OSes)
+Whether it runs on an Ubuntu host or in the rack VM, it's configured the same way:
 
-Each sandbox sits on a small **host-only NAT network** that the agent owns:
-- Linux: bridge `sdrr0`.
-- macOS: the vmnet bridge, or a user-space network stack run by the agent.
-- Windows: internal vSwitch `sdrr` + `New-NetNat`.
+- **A separate engine instance, not the host's default Docker.** It has its own socket (`/run/sdrr/docker.sock`, readable by root only), its own data directory (`/var/lib/sdrr/docker`) and its own systemd unit. The owner's own Docker, if any, is left alone. 🔶 Running this beside an existing Docker install needs testing on Ubuntu hosts; in the rack VM it's the only engine.
+- Daemon settings:
+  - `userns-remap`: root inside a container is an unprivileged user on the host.
+  - `icc: false`: containers can't talk to each other.
+  - `no-new-privileges`, and `live-restore: false`.
+  - Default ulimits.
+  - Its own bridge, `sdrr0`, with `ip6tables` handling and IPv6 disabled.
+- No TCP listener. Only the agent can reach the socket.
 
-The host filters traffic in **both directions**, outside the sandbox, where the job can't touch it:
+## Each job's container
 
-| Direction | Rule |
-|-----------|------|
-| Sandbox → LAN / link-local / CGNAT / multicast / broadcast (the ranges in [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md)) | drop |
-| Sandbox → the host itself (gateway IP) | drop, except DHCP where the platform needs it |
-| Sandbox → another sandbox | drop |
-| **LAN sources → sandbox** (including ICMP "time exceeded" from the home router) | drop, so `traceroute` can't reveal the router's LAN address |
-| Sandbox → public DNS resolvers (pinned) | allow |
-| Sandbox → public internet | allow (`lan-deny`), or GitHub + registries only (`github-only`, v2) |
-| IPv6 | off inside the sandbox network |
+- Created from the **rack runner image**: GitHub's official `ghcr.io/actions/actions-runner` plus common build tools (git, Node LTS, Python, build-essential, jq). The image is **pinned by digest**, and later built and signed in this repo's CI.
+- `--rm`, `--cap-drop ALL`, `--security-opt no-new-privileges`, the default seccomp and AppArmor profiles, a non-root user, a read-only root filesystem with a tmpfs `_work`, and `--pids-limit`, `--memory` and `--cpus` limits.
+- **No host mounts, no Docker socket, no `--privileged`, no devices, no `--net=host`.** It gets its own network, PID, IPC and UTS namespaces, and the hostname `sdrr-job`.
+- The one-time runner config is passed as an environment variable at `docker run`. It's never written to a shared folder.
+- 🔶 Option to test in M2: the **gVisor (`runsc`)** runtime, which gives the job a user-space kernel.
 
-Where each OS enforces it:
-- **Linux:** nftables / `DOCKER-USER` rules on `sdrr0`. ✅
-- **Windows:** **Hyper-V port ACLs** on the VM's network adapter (`Add-VMNetworkAdapterExtendedAcl`), enforced by the host's vSwitch. 🔶 Must be checked on Windows 11 Pro.
-- **macOS:** pf rules on the vmnet bridge interface. 🔶 The alternative is a user-space network stack in the agent (the approach of Tart's "softnet"), where the agent itself implements NAT and refuses LAN destinations.
+## The rack VM (macOS and Windows hosts)
+
+- Built from the **official Ubuntu Server cloud image** (checksum verified against `SHA256SUMS`, and the GPG signature checked) plus a cloud-init seed. The seed installs the rack's Docker Engine, the nftables rules and a small helper, and nothing else.
+- **No shared folders, no clipboard, no port forwards except the control channel**, and no mounting of the host's home directory. Lima mounts the user's home by default; the rack config turns that off. 🔶
+- **Control channel:** an SSH link over the host-only network, with a key that only the host agent holds. It's used to drive the VM's Docker socket. 🔶 Lima's own socket forwarding over SSH may cover this on macOS.
+- **The machine key never enters the VM.** The host agent asks the broker for the JIT config and passes only that single-use config in. A compromised VM can't impersonate the machine.
+- **The VM stays up, but nothing persists inside it.** Each job's container is destroyed afterwards. The VM is rebuilt from the clean image **weekly**, after every image or rule update, and whenever a health check fails.
+- On macOS, the VM runs as a dedicated hidden user, `_sdrr`, through a LaunchDaemon. On Windows, a SYSTEM service runs it.
 
 ## What the job can still see (accepted)
 
-- The CPU model and count, and RAM size, of its own VM or container limits.
-- **The teammate's public IP address.** Every server the job contacts sees the home connection's public IP, as with any home server. A per-rack VPN exit for egress is a v2 option if this matters.
-- The runner name (`sdrr-<machine-id>-<slot>-<n>`; never the host's real hostname) and the org/repo it's running for.
+- The CPU model and count, and its memory limit.
+- **The teammate's public IP address.** Any server the job contacts sees the home connection's public IP. A VPN exit for egress is a v2 option.
+- The runner name (`sdrr-<machine-id>-<slot>-<n>`, never the host's real hostname) and the org/repo it's running for.
 
 ## The discovery self-test
 
-`sdrr isolate --test` boots a real sandbox and runs a probe **inside** it. The agent runs a quick version before every job. Every check must hold, or the machine is marked `unhealthy`.
+`sdrr isolate --test` starts a real job container and runs a probe **inside** it. The agent runs a quick version before every job. Every check must hold, or the machine is marked `unhealthy`.
 
 | Check | Expected |
 |-------|----------|
 | TCP to the home router, to a LAN host recorded at enrollment, and to the host's LAN IP | fail |
-| TCP to the sandbox gateway (the host), any port except DHCP | fail |
+| TCP to the `sdrr0` gateway, the rack VM, or the host | fail |
 | `169.254.169.254:80` | fail |
-| mDNS query `_services._dns-sd._udp.local`, SSDP M-SEARCH, LLMNR, NetBIOS broadcast | no replies |
-| ARP / neighbour table | only the sandbox gateway |
+| mDNS `_services._dns-sd._udp.local`, SSDP M-SEARCH, LLMNR, NetBIOS broadcast | no replies |
+| ARP / neighbour table | only the `sdrr0` gateway |
 | Ping sweep of the host's LAN /24 | no replies |
 | `traceroute 1.1.1.1` | no hops with private addresses |
-| Process list | only the sandbox's own processes |
-| Network interfaces | only the sandbox's own; no host MAC, no host LAN IP, no Wi-Fi |
+| Process list | only the container's own processes |
+| Network interfaces | only the container's `eth0` + `lo`; no host MAC, no host LAN IP, no Wi-Fi |
 | Resolving the host's LAN hostname and the router's local name (both recorded at enrollment) | NXDOMAIN (public resolvers only) |
 | `https://api.github.com` | success |

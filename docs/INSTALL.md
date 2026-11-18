@@ -4,21 +4,28 @@
 
 ## Before you start
 
-**Use a spare machine, never your daily laptop.** Jobs run code from many repos. Even with isolation in place, the machine should hold nothing you'd mind losing.
+**Use a spare machine, never your daily laptop.** Jobs run code from many repos. Even with isolation in place, the machine should hold nothing you'd mind losing. Check that the machine qualifies in [HARDWARE.md](HARDWARE.md); old machines are usually best on Ubuntu.
 
-| Need | Ubuntu 24.04 / 26.04 | macOS 14+ | Windows 11 **Pro / Enterprise** |
-|------|---------------------|-----------|------------|
-| Admin rights | `sudo` | an admin account | an admin PowerShell |
-| Node.js 20+ and git | `apt` / nodesource | Homebrew | winget |
-| Sandbox runtime | Docker Engine | Built in (Virtualization.framework) | Hyper-V (enabled by `enroll`; virtualization must be on in the BIOS) |
-| Job OS offered | Linux | macOS (Apple Silicon only) and Linux | Linux (Windows guests pending licensing) |
-| Disk free | 30 GB+ | 100 GB+ (macOS golden image + Xcode) | 60 GB+ |
-| RAM | 8 GB+ | 16 GB+ recommended (VMs) | 16 GB+ recommended (VMs) |
-| Power | Plugged in, sleep disabled (`doctor` checks this) | same | same |
+You need only:
+- **Admin rights** on the machine: `sudo` on Ubuntu/macOS, an admin PowerShell on Windows.
+- **git and Node.js 20+**, to run the engine. A one-line bootstrap script, so you don't need Node, may come later.
+- A GitHub account in the `Saturday-Drive` org, plus membership in the rack team (ask an admin).
 
-You also need a GitHub account in the `Saturday-Drive` org, and membership in the rack team (ask an admin).
+**`sdrr enroll` installs everything else** (next section). Don't install Docker yourself for the rack. If Docker or Docker Desktop is already installed, the rack leaves it alone and uses its own separate engine.
 
-**Recommended:** put the machine on your router's **guest Wi-Fi**, or a VLAN if your router supports one. The engine already keeps jobs off your LAN; this adds a second layer. See [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md).
+**Recommended:** put the machine on your router's **guest Wi-Fi**, or a VLAN if your router supports one. See [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md).
+
+## What `sdrr enroll` installs
+
+Every download comes from the vendor's official source and is checked against a pinned checksum, signature or key fingerprint before use. Everything is recorded, and `sdrr remove` undoes all of it.
+
+| Ubuntu host | macOS host | Windows host |
+|-------------|-----------|--------------|
+| Docker Engine from Docker's official apt repo (signing key fingerprint pinned), run as a **separate rack instance** | Lima (official release, checksum verified) | The Hyper-V feature (**needs a reboot**; enroll continues afterwards with `sdrr enroll --resume`) |
+| nftables rules (`inet sdrr`) | Hidden user `_sdrr`, a pf anchor, LaunchDaemons | An internal vSwitch `sdrr`, NetNat, and port ACLs |
+| The rack runner image (pinned digest) | The rack VM: Ubuntu Server cloud image + cloud-init (Docker Engine, nftables, runner image) | The rack VM: Ubuntu Server cloud image + cloud-init (same contents) |
+| The `sdrr-agent` systemd service | The `sdrr-agent` LaunchDaemon | The `sdrr-agent` Windows service |
+| unattended-upgrades on, sleep off, SSH key-only (if sshd exists) | Auto-updates check, sleep off (on AC power) | Windows Update check, sleep off |
 
 ## 1. Get the engine
 
@@ -35,11 +42,11 @@ npm run build
 npx sdrr doctor
 ```
 
-This only reads. It reports the OS, CPU, RAM, disk, sleep settings, auto-updates, the container runtime, whether the firewall is available, and whether the machine is on a guest network.
+This only reads. It checks the [hardware requirements](HARDWARE.md), whether the OS still gets security updates, virtualization support, sleep settings and the network type (for example, guest Wi-Fi), and runs a short benchmark.
 
 ## 3. (Optional) Find candidate machines on your network
 
-Run this from your usual computer if you have several spare machines and want to see which are reachable and suitable:
+From your usual computer:
 
 ```bash
 npx sdrr scan
@@ -60,11 +67,11 @@ npx sdrr enroll
 ```
 
 What happens, in order (it stops at the first failure):
-1. It runs `doctor` again.
-2. It sets up the sandbox: the container runtime on Linux, or the VM runtime and golden image on macOS and Windows (this download or build can take a while).
-3. It installs the network filtering and **tests it from inside a real sandbox**: it confirms the sandbox can't reach or discover your router, your LAN, this machine's processes or its Wi-Fi, and that it can reach GitHub.
+1. It runs `doctor` again, and shows the list of what it will install. You confirm.
+2. It installs the components in the table above. On Windows, it reboots once and you run `sdrr enroll --resume`.
+3. It starts a test job container and runs the **discovery self-test** inside it: the container must not reach or discover your router, your LAN, this machine's processes or its Wi-Fi, and it must reach GitHub.
 4. It shows a code. Open the link, sign in to GitHub and enter the code to approve the machine.
-5. It installs and starts the background agent.
+5. It starts the background agent.
 
 ## 5. Day to day
 
@@ -75,15 +82,13 @@ sudo npx sdrr resume
 npx sdrr isolate --test  # re-run the full isolation test
 ```
 
-Need the machine back for an hour? Run `pause`.
-
 ## 6. Removing a machine
 
 ```bash
 sudo npx sdrr remove
 ```
 
-This revokes the machine with the broker, removes the agent, the sandbox user or images, and the firewall rules, and deletes its runners from GitHub. Afterwards, `sdrr doctor` should show nothing left behind.
+This revokes the machine with the broker and deletes its runners from GitHub. It then uninstalls everything enroll installed: the agent, the rack VM, the rack's Docker instance and images, firewall rules, users and switches. On Windows it asks before turning Hyper-V off, in case you use it for something else. Afterwards, `sdrr doctor` should show nothing left behind.
 
 ## Troubleshooting
 
@@ -91,4 +96,4 @@ This revokes the machine with the broker, removes the agent, the sandbox user or
 |---------|-------------|
 | `isolation: FAILED` | Did a VPN or OS update reset the firewall? Run `sdrr isolate --test` for details. |
 | `unhealthy`, no jobs | `sdrr status`. The agent refuses work until isolation passes. |
-| Jobs stay queued on GitHub | Is the repo in the runner group, and do the `runs-on` labels match? See [USING-THE-RACK.md](USING-THE-RACK.md). |
+| Jobs stay queued on GitHub | Is the repo in the runner group, and do the `runs-on` labels match (`linux`, and `x64` vs `arm64`)? See [USING-THE-RACK.md](USING-THE-RACK.md). |

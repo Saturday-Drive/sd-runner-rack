@@ -32,10 +32,12 @@ Out of scope: a compromised GitHub, an attacker with physical access, or a teamm
 
 ## Remaining risks we accept for v1
 
-- **Shared-kernel containers on Linux.** A container escape through a kernel bug would give root on the host. Mitigations: hardened container flags, gVisor (being evaluated in M2), unattended-upgrades, and spare machines only. v2: a VM per job.
-- **VM escapes on macOS and Windows.** These are rare and high-value bugs. Mitigation: keep host OSes updated.
+- **Container escape on Ubuntu hosts.** Jobs share the host kernel, so an escape through a kernel bug reaches the host. Mitigations: hardened container flags, `userns-remap` (container root is not host root), gVisor (being evaluated in M2), unattended-upgrades, and spare machines only. If the machine key is exposed, it can be revoked and can only request JIT configs for that machine.
+- **Container escape on macOS and Windows hosts** lands in the rack VM, not on the host. The VM holds no machine key, is filtered again at the host boundary (layer 2), and is rebuilt weekly. That cuts persistence down to a week at most, and less once a health check fails.
+- **A host OS without security updates** would undermine every layer. `sdrr doctor` refuses to enroll one (see [HARDWARE.md](HARDWARE.md)).
 - **The job sees the teammate's public IP** through any server it contacts. See [SANDBOX.md](SANDBOX.md#what-the-job-can-still-see-accepted).
-- We rejected user-account sandboxes on macOS and Windows because they let a job discover host processes, interfaces, Wi-Fi and LAN neighbours. See [SANDBOX.md](SANDBOX.md#why-a-user-account-is-not-enough).
+- We rejected user-account sandboxes, the owner's Docker Desktop and Kubernetes. See [SANDBOX.md](SANDBOX.md#why-not-a-user-account-docker-desktop-or-kubernetes).
+- **Supply chain of what enroll installs** (Docker packages, Lima, Ubuntu images, the runner image): everything is checked against pinned keys, checksums or digests, and pins are updated only by reviewed PRs to this repo.
 - **Internet egress is open in `lan-deny` mode.** A job can send data from the checkout to any public host. This is the same exposure as hosted runners, and it's why rule 3 matters.
 - **`GITHUB_TOKEN`** is available to every job. Workflows should set `permissions: contents: read`.
 - **The broker is a single point of failure for new jobs.** If it's down, the rack goes idle and GitHub queues the jobs. That fails safe.

@@ -18,7 +18,11 @@ jobs:
       - run: npm ci && npm test
 ```
 
-Available labels: `sd-rack`, `linux` / `macos` / `windows`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`.
+Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, `x64-v2` / `x64-v3`, `ssd`.
+
+- **v1 runs Linux jobs only**, in a Docker container, even on macOS and Windows hosts. There's no `macos` or `windows` label yet.
+- **Always state the architecture.** Apple Silicon hosts offer `arm64` Linux jobs. If your job needs x86 binaries, use `x64`.
+- The job runs in the rack runner image (Ubuntu-based, with git, Node LTS, Python and build-essential). Install anything else in a step, or ask for it to be added to the image.
 
 ## 3. What may run on the rack
 
