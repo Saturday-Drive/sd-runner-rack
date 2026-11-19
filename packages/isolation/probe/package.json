@@ -1,0 +1,6 @@
+{
+  "name": "@sdrr/isolation-probe",
+  "private": true,
+  "type": "module",
+  "description": "The self-test probe. Mounted read-only into a job container and run with that image's Node 22.18+; no dependencies."
+}

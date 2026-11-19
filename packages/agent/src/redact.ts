@@ -1,0 +1,42 @@
+/**
+ * Removes token-like strings from runner logs before they leave the machine
+ * (docs/ARCHITECTURE.md "Job lifecycle" step 7; CACHING C8 spirit: no
+ * tokens stored). The broker re-redacts server-side; this is the first pass.
+ *
+ * Over-redacting a log line costs nothing; leaking a token costs a lot, so
+ * the patterns are broad. Each match becomes `[REDACTED:<kind>]`.
+ */
+
+const RULES: Array<[RegExp, string]> = [
+  // PEM private keys, whole block.
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "private-key"],
+  // GitHub tokens (classic prefixes and fine-grained).
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "github-token"],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "github-token"],
+  // JWTs (ACTIONS_RUNTIME_TOKEN, OIDC tokens, ...): header.payload.signature.
+  [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "jwt"],
+  // Authorization headers and "token: ..." style values.
+  [/\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{12,}/gi, "auth"],
+  // Azure blob SAS signatures (cache/artifact URLs carry `sig=`).
+  [/([?&](?:sig|se|sv|sp|skoid|sktid|skt|ske|sks|skv)=)[^&\s"']+/gi, "sas"],
+  // Known secret-bearing JSON/env fields.
+  [/("(?:AccessToken|accessToken|access_token|token|Token|jitconfig|encoded_jit_config|ACTIONS_RUNTIME_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN|privateKey|private_key)"\s*:\s*")[^"]+(")/g, "field"],
+  [/\b((?:ACTIONS_RUNTIME_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN|GITHUB_TOKEN|SDRR_JIT_CONFIG)\s*[=:]\s*)\S+/g, "env"],
+  // Long base64 blobs (an encoded JIT config is several hundred chars).
+  [/\b[A-Za-z0-9+/]{200,}={0,2}/g, "blob"],
+];
+
+export function redact(text: string): string {
+  let out = text;
+  for (const [re, kind] of RULES) {
+    out = out.replace(re, (...m: string[]) => {
+      // Keep a prefix group (field name, `?sig=`) when the pattern has one.
+      const groups = m.slice(1, -2);
+      if (kind === "field") return `${groups[0]}[REDACTED:${kind}]${groups[1]}`;
+      if (kind === "sas" || kind === "env") return `${groups[0]}[REDACTED:${kind}]`;
+      if (kind === "auth") return `${groups[0]} [REDACTED:${kind}]`;
+      return `[REDACTED:${kind}]`;
+    });
+  }
+  return out;
+}

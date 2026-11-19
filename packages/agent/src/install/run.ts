@@ -1,0 +1,84 @@
+/**
+ * Apply an install plan, recording the manifest after every step; and
+ * remove everything a manifest records, in reverse.
+ */
+
+import { at, fsx, type InstallCtx } from "./ctx.ts";
+import { loadManifest, newManifest, saveManifest, type Manifest, type UndoAction } from "./manifest.ts";
+import type { InstallInput, Step } from "./steps.ts";
+
+/**
+ * Run `steps` in order. A step already in the manifest is skipped (re-running
+ * enroll continues where it stopped). On a failure it stops, keeps what's
+ * recorded, and rethrows: `sdrr remove` then undoes exactly that.
+ */
+export async function applyPlan(ctx: InstallCtx, steps: readonly Step[], input: InstallInput, manifestPath: string): Promise<Manifest> {
+  const m = loadManifest(at(ctx, manifestPath)) ?? newManifest(ctx.now());
+  saveManifest(at(ctx, manifestPath), m);
+  for (const s of steps) {
+    if (m.entries.some((e) => e.step === s.id)) { ctx.log(`= ${s.title} (already done)`); continue; }
+    ctx.log(`- ${s.title}`);
+    const undo = await s.apply(ctx, input);
+    m.entries.push({ step: s.id, title: s.title, at: ctx.now().toISOString(), undo });
+    saveManifest(at(ctx, manifestPath), m);
+  }
+  return m;
+}
+
+/** Record extra undo actions under a step id (e.g. the machine key, written during enrollment). */
+export function recordStep(ctx: InstallCtx, manifestPath: string, step: string, title: string, undo: UndoAction[]): void {
+  const m = loadManifest(at(ctx, manifestPath)) ?? newManifest(ctx.now());
+  m.entries.push({ step, title, at: ctx.now().toISOString(), undo });
+  saveManifest(at(ctx, manifestPath), m);
+}
+
+async function undoOne(ctx: InstallCtx, a: UndoAction): Promise<void> {
+  switch (a.op) {
+    case "rm": fsx.rm(ctx, a.path); return;
+    case "rm-tree": {
+      // Only trees enroll creates: never "/", a top-level dir, or a home.
+      if (!/^\/(etc\/sd-runner-rack|var\/lib\/sdrr|opt\/sdrr|run\/sdrr)(\/|$)/.test(a.path)) throw new Error(`refusing to remove ${a.path}: not an sdrr path`);
+      fsx.rmTree(ctx, a.path);
+      return;
+    }
+    case "restore-file":
+      if (a.content_b64 === null) fsx.rm(ctx, a.path);
+      else fsx.write(ctx, a.path, Buffer.from(a.content_b64, "base64"), a.mode);
+      return;
+    case "apt-purge": {
+      if (!a.packages.length) return;
+      const r = await ctx.exec.run("apt-get", ["purge", "-y", ...a.packages], { timeoutMs: 1_800_000, env: { DEBIAN_FRONTEND: "noninteractive" } });
+      if (r.code !== 0) throw new Error(`apt-get purge failed: ${r.stderr.trim().split("\n").pop() ?? ""}`);
+      return;
+    }
+    case "cmd": {
+      const r = await ctx.exec.run(a.cmd, a.args, { timeoutMs: 300_000 });
+      if (r.code !== 0 && !a.tolerate) throw new Error(`${a.cmd} ${a.args.join(" ")} failed: ${r.stderr.trim()}`);
+      return;
+    }
+    case "sysctl": {
+      const r = await ctx.exec.run("sysctl", ["-w", `${a.key}=${a.value}`], { timeoutMs: 30_000 });
+      if (r.code !== 0) throw new Error(`sysctl ${a.key}=${a.value} failed: ${r.stderr.trim()}`);
+    }
+  }
+}
+
+/**
+ * Undo every manifest entry, newest first; within an entry, its actions
+ * newest first. Keeps going after an error (best effort), reports every
+ * failure, and deletes the manifest only when everything was undone.
+ */
+export async function removeAll(ctx: InstallCtx, manifestPath: string): Promise<{ undone: number; errors: string[] }> {
+  const m = loadManifest(at(ctx, manifestPath));
+  if (!m) return { undone: 0, errors: [] };
+  const errors: string[] = [];
+  let undone = 0;
+  for (const e of [...m.entries].reverse()) {
+    ctx.log(`- undo: ${e.title}`);
+    for (const a of [...e.undo].reverse()) {
+      try { await undoOne(ctx, a); undone++; } catch (err) { errors.push(`${e.step}: ${String((err as Error).message ?? err)}`); }
+    }
+  }
+  if (!errors.length) fsx.rm(ctx, manifestPath);
+  return { undone, errors };
+}

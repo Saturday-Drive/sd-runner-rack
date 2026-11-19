@@ -1,0 +1,155 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import type { JitResponse } from "@sdrr/shared";
+import { containerArgsProblems } from "@sdrr/isolation";
+import { Docker } from "../src/docker.ts";
+import { ImageManager } from "../src/images.ts";
+import { flavorFor, runOneJob, type JobConfig, type JobDeps } from "../src/job.ts";
+import { newRegistry } from "../src/registry.ts";
+import { listSpool } from "../src/spool.ts";
+import { spec } from "../../isolation/test/fixtures.ts";
+import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
+import { BASE_IMAGE, NODE_IMAGE, fakeHost, isolatedIO, type HostKnobs } from "./fakehost.ts";
+import { quietLog, withTmp } from "./helpers.ts";
+
+const GIB = 2 ** 30;
+const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-7", labels: ["self-hosted", "sd-rack", "linux", "x64"], encoded_jit_config: "eyJqaXQiOjF9", expires_at: "2026-11-19T12:00:00Z" };
+
+const CONFIG: JobConfig = {
+  runtime: "gvisor", runnerDeadline: null, probeNode: "/usr/local/bin/node", dnsIp: "10.214.0.53",
+  mirrors: spec().mirrors, resolvers: spec().resolvers, limits: { memory: "5.5g", cpus: "4", pids: 4096 },
+  diskFloorBytes: 10 * GIB, jobMaxMs: 3_600_000, spec: spec(),
+};
+
+/** Wire a job environment on a temp dir. */
+async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { jit?: () => Promise<JitResponse>; free?: () => number } = {}) {
+  const host = fakeHost(k);
+  const docker = new Docker(host.exec);
+  const log = quietLog();
+  const images = new ImageManager(docker, log);
+  images.want({ base: BASE_IMAGE, node: NODE_IMAGE });
+  await images.refresh();
+  const jitCalls: number[] = [];
+  let n = 0;
+  const d: JobDeps = {
+    exec: host.exec, docker, registry: newRegistry(), images,
+    broker: { jit: async (slot) => { jitCalls.push(slot); return (over.jit ?? (async () => JIT))(); } },
+    scratch: { root: join(dir, "scratch"), chown: null, log },
+    paths: { rulesFile: join(dir, "sdrr.nft"), spoolDir: join(dir, "spool"), probeDir: "/opt/sdrr/probe" },
+    host: async () => ({ gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: "192.168.77.20", lanHosts: [], sweep: [], hostMacs: [], hostIps: ["192.168.77.20"], hostKernel: "6.18.0-host", lanNames: ["s5"] }),
+    controls: async (_ip, ports) => (ports ? [...ports].slice(0, 1) : [22]),
+    freeBytes: over.free ?? (() => 100 * GIB),
+    isPaused: () => false,
+    now: () => Date.parse("2026-11-19T10:00:00Z"),
+    newId: () => `id${++n}x`,
+    log,
+    preflightLock: (fn) => fn(),
+    diskPollMs: 5,
+    ...over,
+  };
+  return { d, host, jitCalls, log };
+}
+
+test("happy path: rules + self-test pass, one JIT, hardened container, diag spooled, nothing left behind", () => withTmp(async (dir) => {
+  const { d, host, jitCalls } = await setup(dir);
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.deepEqual(r, { kind: "done", runner: JIT.runner_name, exit: 0, disk: false, spooled: true });
+  assert.deepEqual(jitCalls, [0]);
+  const job = [...host.containers].find(([n]) => !n.startsWith("sdrr-job-st-"))!;
+  assert.deepEqual(containerArgsProblems(job[1], { scratchRoot: join(dir, "scratch") }), []);
+  assert.ok(job[1].includes(BASE_IMAGE) && job[1].includes("SDRR_JIT_CONFIG=eyJqaXQiOjF9"));
+  // The self-test ran BEFORE the job, in its own container, with the probe mounted read-only.
+  const names = [...host.containers.keys()];
+  assert.ok(names[0]!.startsWith("sdrr-job-st-") && names[1] === job[0]);
+  assert.ok(host.containers.get(names[0]!)!.includes("/opt/sdrr/probe:/sdrr-probe:ro"));
+  // Every container removed, every scratch dir gone, nothing registered.
+  const removed = host.exec.calls.filter((c) => c.args[2] === "rm").map((c) => c.args[4]);
+  assert.deepEqual(removed.sort(), names.sort());
+  assert.deepEqual(readdirSync(join(dir, "scratch")), []);
+  assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
+  assert.equal(listSpool(join(dir, "spool")).length, 1);
+  // The rules were applied before the job (nft -f, then list + verify).
+  assert.deepEqual(host.exec.calls.filter((c) => c.cmd === "nft").map((c) => c.args[0]), ["-f", "list", "list"]);
+}));
+
+// ---------------------------------------------------------------- fail closed: never ask for a job
+
+const NEVER_ASKS: Array<[string, HostKnobs, Partial<JobConfig>, RegExp]> = [
+  ["the rules don't load (e.g. no nftables bridge family)", { nftLoadFails: true }, {}, /rules: nft -f failed/],
+  ["the loaded table is weakened (extra resolver)", { listing: { inet: FIXTURE_INET.replace("1.1.1.2, 9.9.9.9", "1.1.1.2, 8.8.8.8, 9.9.9.9"), bridge: FIXTURE_BRIDGE } }, {}, /rules: set resolvers4 differs/],
+  ["the bridge table is missing", { listing: { inet: FIXTURE_INET, bridge: "" } }, {}, /rules: table bridge sdrr is missing/],
+  ["the self-test sees the LAN", { probeIO: isolatedIO({ tcp: async (ip) => (ip === "192.168.77.1" ? "connected" : "blocked") }) }, {}, /self-test: check tcp:router failed/],
+  ["the self-test sees the host kernel (a runc-like sandbox)", { probeIO: isolatedIO({ kernel: () => "6.18.0-host" }) }, {}, /self-test: check kernel_identity failed/],
+  ["the self-test can't reach GitHub", { probeIO: isolatedIO({ fetchStatus: async () => { throw new Error("ENETUNREACH"); } }) }, {}, /github_reachable failed/],
+  ["the runner version is past GitHub's deadline", {}, { runnerDeadline: "2026-01-01T00:00:00Z" }, /past GitHub's deadline/],
+  ["the base image isn't there", { presentImages: [] }, {}, /base image isn't pulled/],
+];
+
+for (const [what, knobs, cfg, want] of NEVER_ASKS) {
+  test(`fail closed: no JIT request when ${what}`, () => withTmp(async (dir) => {
+    const { d, jitCalls, host } = await setup(dir, knobs);
+    const r = await runOneJob(d, { ...CONFIG, ...cfg }, 0);
+    assert.equal(r.kind, "unhealthy");
+    assert.ok(r.kind === "unhealthy" && r.problems.some((p) => want.test(p)), JSON.stringify(r));
+    assert.deepEqual(jitCalls, [], "/jit is never called");
+    assert.ok(![...host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "no job container ever started");
+    assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
+  }));
+}
+
+test("fail closed: an unwritable rules file is a problem, not a crash", () => withTmp(async (dir) => {
+  const { d, jitCalls } = await setup(dir, {}, { paths: { rulesFile: join(dir, "missing-dir", "sdrr.nft"), spoolDir: join(dir, "spool"), probeDir: "/opt/sdrr/probe" } });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /rules: couldn't write/.test(p)), JSON.stringify(r));
+  assert.deepEqual(jitCalls, []);
+}));
+
+test("fail closed: low disk before a job, and paused", () => withTmp(async (dir) => {
+  const low = await setup(dir, {}, { free: () => 12 * GIB });
+  const r = await runOneJob(low.d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /below twice/.test(p)));
+  assert.deepEqual(low.jitCalls, []);
+  const paused = await setup(dir, {}, { isPaused: () => true });
+  assert.deepEqual(await runOneJob(paused.d, CONFIG, 0), { kind: "paused" });
+  assert.deepEqual(paused.jitCalls, []);
+}));
+
+test("the disk watchdog stops a job that fills the disk", () => withTmp(async (dir) => {
+  let free = 100 * GIB;
+  const { d, host } = await setup(dir, { duringJob: async () => { free = 5 * GIB; await new Promise((r) => setTimeout(r, 40)); } }, { free: () => free });
+  const r = await runOneJob(d, CONFIG, 1);
+  assert.ok(r.kind === "done" && r.disk === true && r.exit === 137, JSON.stringify(r));
+  assert.equal(host.killed.length, 1);
+}));
+
+test("broker errors, impossible flavors and missing images never start a container", () => withTmp(async (dir) => {
+  const down = await setup(dir, {}, { jit: async () => { throw new Error("broker 503 unavailable"); } });
+  assert.deepEqual(await runOneJob(down.d, CONFIG, 0), { kind: "broker_error", error: "broker 503 unavailable" });
+  const two = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-node", "img-php"] }) });
+  const r2 = await runOneJob(two.d, CONFIG, 0);
+  assert.ok(r2.kind === "refused" && /several image flavors/.test(r2.problems[0]!));
+  const php = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-php"] }) });
+  const r3 = await runOneJob(php.d, CONFIG, 0);
+  assert.ok(r3.kind === "refused" && /img-php/.test(r3.problems[0]!));
+  for (const s of [down, two, php]) assert.ok(![...s.host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")));
+}));
+
+test("img-node labels run the node image", () => withTmp(async (dir) => {
+  const { d, host } = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-node"] }) });
+  assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");
+  assert.ok([...host.containers.values()].some((a) => a.includes(NODE_IMAGE)));
+  assert.equal(flavorFor(["linux"]), "base");
+  assert.equal(flavorFor(["img-php"]), "php");
+}));
+
+test("a docker run that fails half-way still removes the container name and the scratch", () => withTmp(async (dir) => {
+  const { d, host } = await setup(dir, { dockerRunFails: true });
+  // The self-test's own docker run fails too: that's an unhealthy machine, never a job.
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.equal(r.kind, "unhealthy");
+  assert.ok(host.exec.calls.some((c) => c.args[2] === "rm"));
+  assert.ok(!existsSync(join(dir, "scratch")) || readdirSync(join(dir, "scratch")).length === 0);
+  assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
+}));

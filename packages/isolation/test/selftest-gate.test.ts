@@ -1,0 +1,77 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { buildSelftestInput, requiredChecks, selftestProblems, type HostFacts } from "../src/selftest.ts";
+import { runSelftest, type IO } from "../probe/selftest.ts";
+import { MIRRORS } from "./fixtures.ts";
+
+const HOST: HostFacts = {
+  gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: "192.168.77.20", lanHosts: ["192.168.77.40"],
+  sweep: ["192.168.77.2", "192.168.77.3"], hostMacs: ["aa:bb:cc:dd:ee:ff"], hostIps: ["192.168.77.20"],
+  hostKernel: "6.18.0-host", lanNames: ["s5", "router.lan"],
+};
+const RESOLVERS = ["9.9.9.9", "1.1.1.2"];
+// The host reaches every address on port 22 (a control exists).
+const controls = async (_ip: string, ports?: readonly number[]) => (ports ? [...ports].slice(0, 2) : [22]);
+
+test("probe input: targets with controls, mirrors' forbidden ports, every resolver blocked, no neighbour scan", async () => {
+  const quick = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls);
+  const names = quick.tcp_targets.map((t) => t.name);
+  assert.deepEqual(names, ["router", "host_lan_ip", "sandbox_gateway", "lan_host:192.168.77.40", "metadata",
+    "svc:verdaccio", "svc:apt-cacher-ng", "svc:proxpi", "svc:unbound"]);
+  assert.ok(!names.some((n) => n.includes("cache-mirror")), "flagged-off mirror isn't probed");
+  assert.deepEqual(quick.blocked_resolvers, ["8.8.8.8", "9.9.9.9", "1.1.1.2"]);
+  assert.deepEqual(quick.sweep, [], "quick mode doesn't sweep the LAN");
+  assert.deepEqual(quick.mirrors_http, []);
+  const verdaccio = quick.tcp_targets.find((t) => t.name === "svc:verdaccio")!;
+  assert.ok(!verdaccio.control_ports!.includes(4873), "a mirror's allowed port is never a forbidden-port probe");
+  const full = await buildSelftestInput("full", HOST, MIRRORS, RESOLVERS, controls);
+  assert.deepEqual(full.sweep, HOST.sweep);
+  assert.deepEqual(full.mirrors_http.map((m) => `${m.name}:${m.port}`), ["verdaccio:4873", "apt-cacher-ng:3142", "proxpi:5000"]);
+});
+
+/** A probe environment where everything is properly isolated. */
+const isolatedIO = (over: Partial<IO> = {}): IO => ({
+  tcp: async () => "blocked",
+  udp: async () => ({ sent: true, replies: [] }),
+  ping: async () => ({ available: true, replies: [], errors: 0 }),
+  tracepath: () => ({ ok: true, stdout: " 1:  10.213.0.1  0.1ms\n 2:  203.0.113.1  1ms\n" }),
+  lookup: async () => { throw new Error("ENOTFOUND"); },
+  fetchStatus: async (u) => (u.includes("api.github.com") ? 200 : 403),
+  readFile: (p) => {
+    if (p === "/proc/net/arp") return "IP address HW type Flags HW address Mask Device\n10.213.0.1 0x1 0x2 02:42:0a:d5:00:01 * eth0\n";
+    throw new Error("ENOENT");
+  },
+  listDir: (p) => (p === "/sys/class/net" ? ["lo", "eth0"] : []),
+  exists: () => false,
+  addresses: () => [{ name: "eth0", family: "IPv4", address: "10.213.0.2" }],
+  kernel: () => "4.4.0",
+  ...over,
+});
+
+test("gate: a clean full run clears the machine, and every required check is present", async () => {
+  const input = await buildSelftestInput("full", HOST, MIRRORS, RESOLVERS, controls);
+  const out = await runSelftest(input, isolatedIO());
+  assert.deepEqual(selftestProblems(out, input), []);
+  const have = new Set(out.checks.map((c) => c.check));
+  for (const r of requiredChecks(input)) assert.ok(have.has(r), r);
+});
+
+test("gate: refuses a failed check, a missing check, a crashed probe, junk, and an unverified gateway (negative cases)", async () => {
+  const input = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls);
+  // A reachable LAN host.
+  const leaky = await runSelftest(input, isolatedIO({ tcp: async (ip) => (ip === "192.168.77.40" ? "connected" : "blocked") }));
+  assert.ok(selftestProblems(leaky, input).some((p) => /tcp:lan_host:192\.168\.77\.40 failed/.test(p)));
+  // A probe that skipped checks.
+  const clean = await runSelftest(input, isolatedIO());
+  const missing = { ...clean, checks: clean.checks.filter((c) => c.check !== "interfaces") };
+  assert.ok(selftestProblems(missing, input).some((p) => /check interfaces didn't run/.test(p)));
+  // Crashed / junk.
+  assert.deepEqual(selftestProblems(null, input), ["no self-test result (the probe crashed or wrote nothing)"]);
+  assert.deepEqual(selftestProblems({ checks: [{ check: "x", outcome: "maybe" }] }, input), ["malformed self-test result"]);
+  // The gateway with no control: must be a verified pass.
+  const noCtl = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, async () => []);
+  const out = await runSelftest(noCtl, isolatedIO());
+  assert.ok(selftestProblems(out, noCtl).some((p) => /tcp:sandbox_gateway must be a verified pass/.test(p)));
+  // passed=false with no visible reason is still refused.
+  assert.ok(selftestProblems({ ...clean, passed: false }, input).some((p) => /passed=false/.test(p)));
+});

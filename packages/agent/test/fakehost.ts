@@ -1,0 +1,121 @@
+/**
+ * A fake rack host for job-lifecycle tests: answers the exact commands the
+ * agent runs (nft, docker --host <rack socket> ...), with real behaviour
+ * where it matters:
+ *   - `nft list` returns a REAL listing captured from a kernel (so the real
+ *     verifier runs), or a tampered one;
+ *   - the self-test container runs the REAL probe logic (probe/selftest.ts)
+ *     against a fake network that is isolated or leaky, reading the input
+ *     the agent wrote and writing the output the agent then reads;
+ *   - the job container "runs" by writing runner _diag logs to its scratch.
+ */
+
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { runSelftest, type IO } from "../../isolation/probe/selftest.ts";
+import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
+import type { Call } from "./helpers.ts";
+import { fakeExec } from "./helpers.ts";
+
+export const BASE_IMAGE = `ghcr.io/saturday-drive/sdrr-base@sha256:${"b".repeat(64)}`;
+export const NODE_IMAGE = `ghcr.io/saturday-drive/sdrr-node@sha256:${"c".repeat(64)}`;
+
+export interface HostKnobs {
+  nftLoadFails?: boolean;
+  listing?: { inet: string; bridge: string };
+  /** The fake network the probe sees. */
+  probeIO?: IO;
+  jobExit?: number;
+  dockerRunFails?: boolean;
+  /** Called while the job container "runs" (e.g. to fill the disk). */
+  duringJob?: () => void | Promise<void>;
+  diag?: Record<string, string>;
+  presentImages?: string[];
+}
+
+/** A probe environment where everything is properly isolated. */
+export const isolatedIO = (over: Partial<IO> = {}): IO => ({
+  tcp: async () => "blocked",
+  udp: async () => ({ sent: true, replies: [] }),
+  ping: async () => ({ available: true, replies: [], errors: 0 }),
+  tracepath: () => ({ ok: true, stdout: " 1:  10.213.0.1  0.1ms\n" }),
+  lookup: async () => { throw new Error("ENOTFOUND"); },
+  fetchStatus: async (u) => (u.includes("api.github.com") ? 200 : 403),
+  readFile: (p) => {
+    if (p === "/proc/net/arp") return "IP address HW type Flags HW address Mask Device\n10.213.0.1 0x1 0x2 02:42:0a:d5:00:01 * eth0\n";
+    throw new Error("ENOENT");
+  },
+  listDir: (p) => (p === "/sys/class/net" ? ["lo", "eth0"] : []),
+  exists: () => false,
+  addresses: () => [{ name: "eth0", family: "IPv4", address: "10.213.0.2" }],
+  kernel: () => "4.4.0",
+  ...over,
+});
+
+/** Host path of a container's mount for `dst`, from its `docker run` args. */
+function mountSource(runArgs: string[], dst: string): string | null {
+  for (let i = 0; i < runArgs.length - 1; i++) {
+    if (runArgs[i] === "-v") {
+      const [src, d] = runArgs[i + 1]!.split(":");
+      if (d === dst) return src ?? null;
+    }
+  }
+  return null;
+}
+
+export function fakeHost(k: HostKnobs = {}) {
+  const containers = new Map<string, string[]>(); // name -> run args
+  const killed: string[] = [];
+  const present = new Set(k.presentImages ?? [BASE_IMAGE, NODE_IMAGE]);
+  const exec = fakeExec((c: Call) => {
+    if (c.cmd === "nft") {
+      if (c.args[0] === "-f") return k.nftLoadFails ? { code: 1, stderr: "Error: Could not process rule: Operation not supported" } : {};
+      if (c.args.join(" ") === "list table inet sdrr") return { stdout: (k.listing ?? { inet: FIXTURE_INET }).inet };
+      if (c.args.join(" ") === "list table bridge sdrr") return { stdout: (k.listing ?? { bridge: FIXTURE_BRIDGE }).bridge };
+      return { code: 1, stderr: "unexpected nft call" };
+    }
+    if (c.cmd !== "docker") return { code: 127, stderr: `unexpected ${c.cmd}` };
+    const a = c.args.slice(2); // drop --host <socket>
+    if (a[0] === "run") {
+      if (k.dockerRunFails) return { code: 125, stderr: "docker: Error response from daemon: unknown runtime" };
+      const name = a[a.indexOf("--name") + 1]!;
+      containers.set(name, a);
+      return { stdout: "cid\n" };
+    }
+    if (a[0] === "image" && a[1] === "inspect") {
+      const ref = a[a.length - 1]!;
+      return present.has(ref) ? { stdout: JSON.stringify([`${ref.split("@")[0]}@${ref.split("@")[1]}`]) } : { code: 1 };
+    }
+    if (a[0] === "rm" || a[0] === "kill" || a[0] === "pull" || a[0] === "ps") {
+      if (a[0] === "kill") killed.push(a[1]!);
+      return {};
+    }
+    if (a[0] === "wait") return { stdout: "__WAIT__" }; // replaced asynchronously below
+    return { code: 1, stderr: `unexpected docker ${a[0]}` };
+  });
+  // `docker wait` needs async work (the probe), so wrap run() for it.
+  const inner = exec.run.bind(exec);
+  exec.run = async (cmd, args, opts) => {
+    const r = await inner(cmd, args, opts);
+    if (cmd === "docker" && args[2] === "wait") {
+      const name = args[3]!;
+      const runArgs = containers.get(name);
+      if (!runArgs) return { code: 1, stdout: "", stderr: "No such container" };
+      const tmp = mountSource(runArgs, "/tmp")!;
+      if (name.startsWith("sdrr-job-st-")) {
+        const input = JSON.parse(readFileSync(join(tmp, "sdrr-selftest", "input.json"), "utf8"));
+        const out = await runSelftest(input, k.probeIO ?? isolatedIO());
+        writeFileSync(join(tmp, "sdrr-selftest", "output.json"), JSON.stringify(out));
+        return { code: 0, stdout: "0\n", stderr: "" };
+      }
+      const diag = mountSource(runArgs, "/home/runner/_diag")!;
+      mkdirSync(diag, { recursive: true });
+      for (const [f, text] of Object.entries(k.diag ?? { "Runner_20261119-000000.log": "runner ok\n" })) writeFileSync(join(diag, f), text);
+      await k.duringJob?.();
+      if (killed.includes(name)) return { code: 0, stdout: "137\n", stderr: "" };
+      return { code: 0, stdout: `${k.jobExit ?? 0}\n`, stderr: "" };
+    }
+    return r;
+  };
+  return { exec, containers, killed, present };
+}
