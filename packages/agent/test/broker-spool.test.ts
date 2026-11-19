@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HEADERS, MAX_LOG_BYTES, MemoryNonceStore, fromBase64Url, generateMachineKey, utf8, verifyRequest } from "@sdrr/shared";
 import { BrokerClient, BrokerError, enrollmentProof, type FetchLike } from "../src/broker.ts";
-import { enforceCap, listSpool, spoolDiag, uploadSpool } from "../src/spool.ts";
+import { enforceCap, listSpool, readSpoolEntry, spoolDiag, uploadSpool } from "../src/spool.ts";
 import { quietLog, withTmp } from "./helpers.ts";
 
 const RUNNER = "sdrr-abcdefghij-0-1";
@@ -85,13 +85,14 @@ test("spool: redacted .tar.gz per runner, oldest-first upload, deleted only once
   assert.deepEqual(listSpool(spool).map((e) => e.runnerName), [RUNNER, "sdrr-abcdefghij-0-2"]);
   // First upload fails: nothing deleted, stops there.
   const sent: string[] = [];
-  const failing = { logs: async (r: { runner_name: string }) => { sent.push(r.runner_name); throw new Error("down"); } };
+  // root hands entries over by NAME; the net side reads them (readSpoolEntry).
+  const failing = async (name: string) => { sent.push(readSpoolEntry(spool, name).runner_name); throw new Error("down"); };
   assert.equal(await uploadSpool(spool, failing, log), 0);
   assert.equal(listSpool(spool).length, 2);
   assert.deepEqual(sent, [RUNNER]);
   // Then the broker is back: both go, oldest first, and are deleted.
   const ok: Array<{ runner_name: string; sha256: string; content_base64: string }> = [];
-  assert.equal(await uploadSpool(spool, { logs: async (r) => { ok.push(r); return {}; } }, log), 2);
+  assert.equal(await uploadSpool(spool, async (name) => { ok.push(readSpoolEntry(spool, name)); return {}; }, log), 2);
   assert.deepEqual(ok.map((r) => r.runner_name), [RUNNER, "sdrr-abcdefghij-0-2"]);
   assert.ok(ok.every((r) => /^[0-9a-f]{64}$/.test(r.sha256) && Buffer.from(r.content_base64, "base64").length <= MAX_LOG_BYTES));
   assert.equal(listSpool(spool).length, 0);

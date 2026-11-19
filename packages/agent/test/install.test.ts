@@ -32,7 +32,7 @@ const REPO = join(import.meta.dirname, "..", "..", "..");
 import { spec } from "../../isolation/test/fixtures.ts";
 import type { Call } from "./helpers.ts";
 import { DOCKER_FORWARD_DROP, nftChains } from "./fakehost.ts";
-import { fakeExec, quietLog, withTmp } from "./helpers.ts";
+import { fakeAccounts, fakeExec, quietLog, seedAccounts, withTmp } from "./helpers.ts";
 
 const GVISOR_BYTES = Buffer.from("fake gvisor tarball");
 const KATA_BYTES = Buffer.from("fake kata tarball");
@@ -65,6 +65,8 @@ interface SysState {
   /** The checkout's HEAD (default "a" x 40) and `git status --porcelain` output (default clean). */
   gitHead?: string;
   gitStatus?: string;
+  /** chown calls ("owner path"), recorded by the fake. */
+  chowns?: string[];
 }
 
 /** A fake Ubuntu host. Files live under `root`; commands mutate `s`. */
@@ -72,6 +74,8 @@ function fakeUbuntu(root: string, s: SysState) {
   const r = (p: string) => (p.startsWith(root) ? p : join(root, p));
   return fakeExec((c) => {
     if (s.failOn?.(c)) return { code: 1, stderr: `injected failure: ${c.cmd} ${c.args.join(" ")}` };
+    const acct = fakeAccounts(root, c, { chowns: s.chowns ?? [] });
+    if (acct) return acct;
     const a = c.args;
     switch (c.cmd) {
       case "dpkg-query": return { stdout: s.installed.has(a[2]!) ? "install ok installed" : "unknown ok not-installed" };
@@ -171,11 +175,13 @@ function seedHost(root: string, extra: (root: string) => void = () => undefined)
   writeFileSync(join(root, "home/nico/.ssh/authorized_keys"), "ssh-ed25519 AAAA nico\n");
   writeFileSync(join(root, "usr/sbin/sshd"), "");
   writeFileSync(join(root, "etc/apt/apt.conf.d/20auto-upgrades"), 'APT::Periodic::Update-Package-Lists "0";\n');
+  seedAccounts(root);
   extra(root);
 }
 
 const INPUT = (runtime: InstallInput["runtime"] = "gvisor"): InstallInput => ({
-  runtime, spec: spec(), agentConfigJson: '{"fake":"config"}\n', images: [`ghcr.io/saturday-drive/sdrr-base@sha256:${"b".repeat(64)}`],
+  runtime, spec: spec(), local: { slots: 1, lan: { hosts: [], names: [] }, machine_id: "abcdefghij", machine_public_key: "A".repeat(43) },
+  rackJson: '{"rack_config_version":3}\n', images: [`ghcr.io/saturday-drive/sdrr-base@sha256:${"b".repeat(64)}`],
   probeSource: PROBE_DIR, agentSource: REPO, nodeBin: "/usr/bin/node",
 });
 
@@ -450,7 +456,7 @@ test("a wrong Docker key fingerprint aborts before the key is trusted; remove un
   const ctx = ctxFor(root, s);
   await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /fingerprint is 0000.*refusing it/);
   assert.ok(!readdirSync(join(root, "etc/apt/keyrings")).includes("sdrr-docker.asc"));
-  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["dirs"]);
+  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["user", "dirs"]);
   assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
   assert.deepEqual(snapshotTree(root), before);
 }));
@@ -462,7 +468,7 @@ test("a checksum mismatch deletes the download and installs nothing from it", ()
   await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), (e: unknown) => e instanceof ChecksumMismatch);
   assert.ok(!readdirSync(join(root, "opt/sdrr/runtimes")).some((n) => n.startsWith("gvisor")), "no runtime dir");
   assert.deepEqual(readdirSync(join(root, "opt/sdrr/runtimes/.dl")), [], "the bad download is gone");
-  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["dirs", "docker-apt-repo", "packages"]);
+  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["user", "dirs", "docker-apt-repo", "packages"]);
 }));
 
 test("a failure half-way, then a re-run continues; remove after a partial install is exact", () => withTmp(async (root) => {
@@ -472,7 +478,7 @@ test("a failure half-way, then a re-run continues; remove after a partial instal
   const ctx = ctxFor(root, s);
   await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /sdrr-docker\.service failed/);
   const done = loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step);
-  assert.deepEqual(done, ["dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft", "engine:partial"], "the engine's partial changes are recorded");
+  assert.deepEqual(done, ["user", "dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft", "engine:partial"], "the engine's partial changes are recorded");
   // Fixed: the re-run skips what's done and finishes.
   s.failOn = undefined;
   const m = await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
@@ -498,16 +504,16 @@ test("remove stops each unit first, then deletes its file, then reloads systemd"
   const seen: string[] = [];
   const inner = exec.run.bind(exec);
   exec.run = async (cmd, args, opts) => {
-    if (cmd === "systemctl") seen.push(`${args.join(" ")} [${["sdrr-agent.service", "sdrr-docker.service", "sdrr-nft.service"].map((u) => (statSync(unitFile(u), { throwIfNoEntry: false }) ? "1" : "0")).join("")}]`);
+    if (cmd === "systemctl") seen.push(`${args.join(" ")} [${["sdrr-agent.service", "sdrr-agent-net.service", "sdrr-docker.service", "sdrr-nft.service"].map((u) => (statSync(unitFile(u), { throwIfNoEntry: false }) ? "1" : "0")).join("")}]`);
     return inner(cmd, args, opts);
   };
   await removeAll(ctx, MANIFEST);
   assert.ok(exec.calls.length > start);
   const disables = seen.filter((l) => l.startsWith("disable --now"));
-  assert.deepEqual(disables.map((l) => l.split(" ")[2]), ["sdrr-agent.service", "sdrr-docker.service", "sdrr-nft.service"], "agent first, engine next, rules last");
-  // Each reload happens after the unit file it follows is gone: agent's reload sees [0..], etc.
+  assert.deepEqual(disables.map((l) => l.split(" ")[2]), ["sdrr-agent-net.service", "sdrr-agent.service", "sdrr-docker.service", "sdrr-nft.service"], "the net side, then root's agent, the engine next, rules last");
+  // Each reload happens after the unit files it follows are gone: the agents' reload sees [00..], etc.
   const reloads = seen.filter((l) => l.startsWith("daemon-reload"));
-  assert.deepEqual(reloads, ["daemon-reload [011]", "daemon-reload [001]", "daemon-reload [000]"]);
+  assert.deepEqual(reloads, ["daemon-reload [0011]", "daemon-reload [0001]", "daemon-reload [0000]"]);
 }));
 
 test("Kata with KVM installs and links /opt/kata; a foreign /opt/kata is refused", () => withTmp(async (root) => {
@@ -727,11 +733,12 @@ test("remove: keeps the rules (and everything older) while the agent, the engine
     assert.equal(s.forward, "1", `${name}: nothing older than the rules was undone`);
     assert.ok(s.installed.has("docker-ce"), name);
     const kept = loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step);
-    assert.deepEqual(kept.slice(0, 6), ["dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft"], `${name}: the manifest still records them`);
+    assert.deepEqual(kept.slice(0, 7), ["user", "dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft"], `${name}: the manifest still records them`);
     // Fixed: a second remove finishes the job.
     s.failOn = undefined;
     s.containers = [];
     s.enabled.delete("sdrr-agent.service");
+    s.enabled.delete("sdrr-agent-net.service");
     s.enabled.delete("sdrr-docker.service");
     const again = await removeMachine(ctx, MANIFEST, null);
     assert.deepEqual(again.errors, [], name);
@@ -746,12 +753,15 @@ test("rulesRemovalProblems: only inactive/failed/unknown units and an empty cont
     if (c.cmd === "ctr") return ctr;
     return { code: 127 };
   });
-  for (const st of ["inactive", "failed", "unknown"]) assert.deepEqual(await rulesRemovalProblems(exec({ "sdrr-agent.service": st, "sdrr-docker.service": st }, { stdout: "" })), [], st);
+  const all = (st: string) => ({ "sdrr-agent.service": st, "sdrr-agent-net.service": st, "sdrr-docker.service": st });
+  for (const st of ["inactive", "failed", "unknown"]) assert.deepEqual(await rulesRemovalProblems(exec(all(st), { stdout: "" })), [], st);
   for (const st of ["active", "activating", "deactivating", "reloading", ""]) {
-    assert.equal((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": st }, { stdout: "" }))).length, 1, JSON.stringify(st));
+    assert.equal((await rulesRemovalProblems(exec({ ...all("inactive"), "sdrr-docker.service": st }, { stdout: "" }))).length, 1, JSON.stringify(st));
+    // The net side still running counts too: it could still be handing a JIT config to a job.
+    assert.equal((await rulesRemovalProblems(exec({ ...all("inactive"), "sdrr-agent-net.service": st }, { stdout: "" }))).length, 1, `net ${JSON.stringify(st)}`);
   }
-  assert.equal((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": "inactive" }, { stdout: "a\nb\nc\nd\n" }))).length, 1);
-  assert.match((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": "inactive" }, { code: 1, stdout: "" })))[0]!, /can't list/);
+  assert.equal((await rulesRemovalProblems(exec(all("inactive"), { stdout: "a\nb\nc\nd\n" }))).length, 1);
+  assert.match((await rulesRemovalProblems(exec(all("inactive"), { code: 1, stdout: "" })))[0]!, /can't list/);
 });
 
 // ---------------------------------------------------------------- agent code: clean commit, no-follow reads, root-only dirs
@@ -788,7 +798,7 @@ test("agent code: only from a clean git checkout (real git): dirty, untracked or
   assert.equal(readFileSync(join(root, "sys", dir, "COMMIT"), "utf8"), `${head}\n`);
   // A modified tracked file.
   writeFileSync(join(src, "packages/agent/src/main.ts"), "// changed\n");
-  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /has uncommitted changes in the agent's packages \(M packages\/agent\/src\/main\.ts\)/);
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /has uncommitted changes in the agent's packages or config\/rack\.json \(M packages\/agent\/src\/main\.ts\)/);
   spawnSync("git", ["-C", src, "checkout", "--", "."]);
   // An untracked file in a copied package.
   writeFileSync(join(src, "packages/shared/src/extra.ts"), "export {};\n");

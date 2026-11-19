@@ -10,7 +10,9 @@ import { RACK_RUNTIMES, daemonConfigProblems, engineInfoProblems, generateRulese
 import { createHash } from "node:crypto";
 import { closeSync, constants as fsc, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { posix } from "node:path";
-import { PATHS } from "@sdrr/shared";
+import { IPC_SOCKET_DIR, NET_USER, PATHS } from "@sdrr/shared";
+import { accountProblems, passwdEntry } from "../account.ts";
+import type { LocalConfig } from "../config.ts";
 import { Docker } from "../docker.ts";
 import { STATUS_DIR } from "../state.ts";
 import { at, downloadVerified, fsx, pins, type InstallCtx } from "./ctx.ts";
@@ -21,8 +23,18 @@ import { HOST_PACKAGES, RUNTIME_ROOT, gvisorDir, kataDir } from "./pins.ts";
 export interface InstallInput {
   runtime: RackRuntime;
   spec: RulesetSpec;
-  /** agent.json content (validated by the caller). */
-  agentConfigJson: string;
+  /**
+   * agent.json: this machine's own values ONLY (config.ts LOCAL_FIELDS).
+   * enroll adds machine_id and machine_public_key once the broker assigned
+   * the id; the agent step refuses to install the service without them.
+   */
+  local: LocalConfig;
+  /**
+   * config/rack.json's text, exactly as committed (the caller read it from
+   * the clean checkout and validated it): copied next to the agent's code,
+   * where the agent and the CLI read it. Part of the code's content hash.
+   */
+  rackJson: string;
   /** Pinned image refs to pre-pull on the rack engine. */
   images: string[];
   /** Where the probe files come from (the installed @sdrr/isolation probe dir). */
@@ -76,16 +88,65 @@ const installed = async (ctx: InstallCtx, pkg: string) =>
 
 // ---------------------------------------------------------------- the steps
 
+/** The account files, as text (null = unreadable). */
+const accountFiles = (ctx: InstallCtx) => ({
+  passwd: fsx.read(ctx, "/etc/passwd")?.toString() ?? "",
+  group: fsx.read(ctx, "/etc/group")?.toString() ?? "",
+  shadow: fsx.read(ctx, "/etc/shadow")?.toString() ?? null,
+});
+
+/**
+ * The locked system user the net process runs as (account.ts): a system
+ * uid with its own group, no login shell, a locked password, no home.
+ * Created only if it isn't there; an existing `sdrr-agent` is used only if
+ * it is exactly that (otherwise enroll stops: never loosen someone's
+ * account, never take over one that isn't locked). Undo: userdel, only if
+ * enroll created it.
+ */
+export const userStep: Step = {
+  id: "user", title: `Create the locked system user ${NET_USER} (no login, no password) for the agent's network side`,
+  async apply(ctx) {
+    const undo: UndoAction[] = [];
+    if (!passwdEntry(accountFiles(ctx).passwd, NET_USER)) {
+      await run(ctx, "useradd", ["--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin",
+        "--comment", "sd-runner-rack agent, network side", NET_USER]);
+      undo.push({ op: "userdel", name: NET_USER });
+      // System accounts start locked; say so explicitly anyway.
+      await run(ctx, "usermod", ["--lock", NET_USER]);
+    } else ctx.log(`  ${NET_USER} already exists: checking it is the locked system user`);
+    const problems = accountProblems(accountFiles(ctx));
+    if (problems.length) throw new StepFailed(new Error(`the ${NET_USER} account isn't safe to run the agent's network side as: ${problems.join("; ")}`), undo);
+    return undo;
+  },
+};
+
+/** A path root-owned with group sdrr-agent (the net process may read it, never write it). */
+async function groupReadable(ctx: InstallCtx, path: string, mode: number): Promise<void> {
+  fsx.mkdir(ctx, path, mode);
+  await run(ctx, "chown", [`root:${NET_USER}`, at(ctx, path)]);
+  await run(ctx, "chmod", [mode.toString(8), at(ctx, path)]);
+}
+
 export const dirsStep: Step = {
-  id: "dirs", title: "Create the rack's root-only directories",
+  id: "dirs", title: "Create the rack's directories (root-only; the log spool readable by sdrr-agent)",
   async apply(ctx) {
     // These paths carry sdrr's name and belong to it alone, so remove always
     // takes them back (the config dir exists already: the manifest lives there).
-    for (const d of [PATHS.configDir, `${PATHS.configDir}/docker`, `${PATHS.configDir}/docker-cli`, PATHS.stateDir, PATHS.scratchDir, PATHS.logSpoolDir, "/opt/sdrr"]) {
+    for (const d of [PATHS.configDir, `${PATHS.configDir}/docker`, `${PATHS.configDir}/docker-cli`, PATHS.stateDir, PATHS.scratchDir]) {
       fsx.mkdir(ctx, d, 0o700);
     }
-    // Undo runs last-first: the state and runtime trees, then the config dir (manifest included).
-    return [{ op: "rm-tree", path: PATHS.configDir }, { op: "rm-tree", path: "/opt/sdrr" }, { op: "rm-tree", path: PATHS.stateDir }];
+    // Code and the self-test probe: readable by the net process (sdrr-agent), writable only by root.
+    fsx.mkdir(ctx, "/opt/sdrr", 0o755);
+    // The redacted runner-log spool: root writes, the net process reads and uploads.
+    await groupReadable(ctx, PATHS.logSpoolDir, 0o750);
+    // Undo runs last-first: the spool, state and the code/runtime trees, then
+    // /opt/sdrr only if empty (setup.sh's Node may live in /opt/sdrr/node: it
+    // removes that itself), then the config dir (manifest included).
+    return [
+      { op: "rm-tree", path: PATHS.configDir }, { op: "rmdir", path: "/opt/sdrr" },
+      { op: "rm-tree", path: AGENT_CODE_ROOT }, { op: "rm-tree", path: "/opt/sdrr/probe" }, { op: "rm-tree", path: RUNTIME_ROOT },
+      { op: "rm-tree", path: PATHS.stateDir }, { op: "rm-tree", path: PATHS.logSpoolDir },
+    ];
   },
 };
 
@@ -304,7 +365,15 @@ export const nftStep: Step = {
     ];
     await run(ctx, "systemctl", ["daemon-reload"]);
     await run(ctx, "systemctl", ["enable", "--now", NFT_UNIT]);
+    // A re-run (`sdrr update` with new rack networks): enable --now doesn't reload a loaded oneshot.
+    if (done.entries.some((e) => e.step === nftStep.id)) await run(ctx, "systemctl", ["restart", NFT_UNIT]);
     return undo;
+  },
+  /** Stale when the rules file isn't what the rack settings generate now (`sdrr update` after a rack.json network change). */
+  async stale(ctx, input, done) {
+    const forward = await decideForwardDrop(ctx.exec, () => done);
+    const want = generateRuleset({ ...input.spec, dropForeignForward: forward.drop });
+    return fsx.read(ctx, `${PATHS.configDir}/sdrr.nft`)?.toString() === want ? null : "the rack settings changed the rules";
   },
 };
 
@@ -370,6 +439,9 @@ export const probeStep: Step = {
     return [{ op: "rm-tree", path: dest }];
   },
 };
+
+/** Where the rack settings sit in the checkout and in the installed copy. */
+export const RACK_FILE_REL = "config/rack.json";
 
 /** Workspace packages the agent runs on, in dependency order. */
 export const AGENT_PACKAGES = ["shared", "isolation", "mirrors", "agent"] as const;
@@ -476,13 +548,13 @@ export async function checkoutCommit(ctx: InstallCtx, srcDir: string, owner: { u
   if (head.code !== 0 || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) {
     throw new Error(`${srcDir} isn't a git checkout git can read (git rev-parse: ${(head.stderr || head.stdout).trim().split("\n")[0] ?? ""}): enroll copies the agent only from a clean clone`);
   }
-  // Exactly what collectAgentCode copies; --ignored too: an ignored file there would be copied but isn't in the commit.
-  const copied = AGENT_PACKAGES.flatMap((p) => AGENT_PARTS.map((part) => `packages/${p}/${part}`));
+  // Exactly what collectAgentCode copies (and config/rack.json, which goes with it); --ignored too: an ignored file there would be copied but isn't in the commit.
+  const copied = [...AGENT_PACKAGES.flatMap((p) => AGENT_PARTS.map((part) => `packages/${p}/${part}`)), RACK_FILE_REL];
   const st = await gitInCheckout(ctx, srcDir, owner, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--", ...copied]);
   if (st.code !== 0) throw new Error(`git status failed in ${srcDir}: ${(st.stderr || st.stdout).trim().split("\n")[0] ?? ""}`);
   const dirty = st.stdout.split("\n").filter(Boolean);
   if (dirty.length) {
-    throw new Error(`${srcDir} has uncommitted changes in the agent's packages (${dirty.slice(0, 3).map((l) => l.trim()).join(", ")}${dirty.length > 3 ? ", ..." : ""}): ` +
+    throw new Error(`${srcDir} has uncommitted changes in the agent's packages or config/rack.json (${dirty.slice(0, 3).map((l) => l.trim()).join(", ")}${dirty.length > 3 ? ", ..." : ""}): ` +
       "root would run code that isn't in any commit. Commit or stash them (git stash -u), or check out a clean main, then run enroll again");
   }
   return commit;
@@ -534,6 +606,8 @@ async function collectAgentCode(ctx: InstallCtx, input: InstallInput): Promise<{
     for (const part of AGENT_PARTS) if (lstatSync(`${realSrc}/packages/${pkg}/${part}`, { throwIfNoEntry: false })) walk(`packages/${pkg}/${part}`);
   }
   if (!files.some(([rel]) => rel === "packages/agent/src/main.ts")) throw new Error("the agent's main.ts is missing from the checkout");
+  // The rack settings go next to the code, as committed (checkoutCommit refused a modified one): what both processes enforce.
+  files.push([RACK_FILE_REL, Buffer.from(input.rackJson)]);
   const h = createHash("sha256").update(`commit ${commit}\0`);
   for (const [rel, data] of files) h.update(`${rel}\0${data.length}\0`).update(data);
   const version = (JSON.parse(files.find(([rel]) => rel === "packages/agent/package.json")![1].toString()) as { version: string }).version;
@@ -605,6 +679,12 @@ export const agentCodeStep: Step = {
   },
 };
 
+/** The rack settings the installed agent enforces (null if no code is recorded). */
+export function installedRackFile(done: Manifest): string | null {
+  const dir = installedAgentDir(done);
+  return dir ? `${dir}/${RACK_FILE_REL}` : null;
+}
+
 /** Where agentCodeStep last put the code, from the manifest (null if it isn't recorded). */
 export function installedAgentDir(done: Manifest): string | null {
   const a = done.entries.findLast((e) => e.step === AGENT_CODE_STEP)?.undo.find((u) => u.op === "rm-tree");
@@ -612,12 +692,20 @@ export function installedAgentDir(done: Manifest): string | null {
 }
 
 export const AGENT_UNIT = "sdrr-agent.service";
+export const NET_UNIT = "sdrr-agent-net.service";
+
+/**
+ * The ROOT agent: nft, the rack engine, containers, scratch, mirrors. As
+ * tight as nft and Docker allow (they need root and netlink): no home, no
+ * kernel modules/logs/clock, no realtime, no setuid files, native syscalls
+ * only. It never talks to the broker (the net unit does).
+ */
 export const agentUnit = (execStart: string) => `# Generated by sdrr enroll; removed by sdrr remove.
 [Unit]
-Description=sd-runner-rack agent (one JIT runner per job, fresh sandbox each time)
+Description=sd-runner-rack agent, root side (isolation rules, rack engine, one fresh sandbox per job)
 After=network-online.target ${NFT_UNIT} ${ENGINE_UNIT}
 Requires=${NFT_UNIT} ${ENGINE_UNIT}
-Wants=network-online.target
+Wants=network-online.target ${NET_UNIT}
 
 [Service]
 ExecStart=${execStart}
@@ -628,15 +716,76 @@ ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
 UMask=0077
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# nft speaks netlink; the self-test's host controls use TCP; docker and the agent socket are unix sockets.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
+`;
+
+/**
+ * The NET side, as the locked sdrr-agent user: the broker client and the
+ * machine key, nothing else. No capabilities at all, a read-only system,
+ * no home, no devices, only unix and IP sockets, the @system-service
+ * syscall set. Its one writable place is its RuntimeDirectory, the status
+ * file's /run/sdrr-status. MemoryDenyWriteExecute is deliberately NOT set:
+ * Node's JIT (V8) writes code to memory and then runs it, so the process
+ * wouldn't start with it.
+ */
+export const netUnit = (execStart: string) => `# Generated by sdrr enroll; removed by sdrr remove.
+[Unit]
+Description=sd-runner-rack agent, network side (broker client; runs as the locked ${NET_USER} user)
+After=network-online.target ${AGENT_UNIT}
+Wants=network-online.target
+
+[Service]
+User=${NET_USER}
+Group=${NET_USER}
+ExecStart=${execStart}
+Restart=always
+RestartSec=5
+RuntimeDirectory=sdrr-status
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target
 `;
 
 export const agentStep: Step = {
-  id: "agent", title: "Install the sdrr-agent service",
+  id: "agent", title: "Install the agent's two services (root side, and the network side as sdrr-agent)",
   async apply(ctx, input, done) {
-    const cfg = `${PATHS.configDir}/agent.json`, unit = `/etc/systemd/system/${AGENT_UNIT}`;
+    const cfg = `${PATHS.configDir}/agent.json`, unit = `/etc/systemd/system/${AGENT_UNIT}`, nunit = `/etc/systemd/system/${NET_UNIT}`;
+    // agent.json holds this machine's values only, and needs the identity the broker assigned.
+    if (!input.local.machine_id || !input.local.machine_public_key) throw new Error("no machine id yet (the broker registration didn't finish): refusing to install the services");
     // Only the root-owned copy runs, never the checkout (agentCodeStep).
     const dir = installedAgentDir(done);
     if (!dir || !fsx.exists(ctx, `${dir}/packages/agent/src/main.ts`)) throw new Error("the agent's code isn't installed under /opt/sdrr/agent (agent-code step): refusing to install the service");
@@ -646,23 +795,34 @@ export const agentStep: Step = {
     // unit: a symlink anyone could repoint later is never what root runs.
     const node = nodeBinProblems(input.nodeBin, input.nodeBinFs ?? (ctx.root ? TEST_ROOT_NODE_FS : realNodeBinFs));
     if (!node.real) throw new Error(node.problems.join("; "));
-    fsx.write(ctx, cfg, input.agentConfigJson, 0o600);
+    const local: LocalConfig = { machine_id: input.local.machine_id, machine_public_key: input.local.machine_public_key, slots: input.local.slots, lan: input.local.lan };
+    fsx.write(ctx, cfg, `${JSON.stringify(local, null, 2)}\n`, 0o600);
     fsx.write(ctx, unit, agentUnit(`${node.real} ${dir}/packages/agent/src/main.ts`), 0o644);
+    fsx.write(ctx, nunit, netUnit(`${node.real} ${dir}/packages/agent/src/net-main.ts`), 0o644);
     await run(ctx, "systemctl", ["daemon-reload"]);
+    // Root first: it opens the socket the net side connects to.
     await run(ctx, "systemctl", ["enable", "--now", AGENT_UNIT]);
+    await run(ctx, "systemctl", ["enable", "--now", NET_UNIT]);
     // A re-run (new code): enable --now doesn't restart a running service.
-    if (done.entries.some((e) => e.step === agentStep.id)) await run(ctx, "systemctl", ["restart", AGENT_UNIT]);
+    if (done.entries.some((e) => e.step === agentStep.id)) {
+      await run(ctx, "systemctl", ["restart", AGENT_UNIT]);
+      await run(ctx, "systemctl", ["restart", NET_UNIT]);
+    }
     return [
-      // Last: the status dir the agent made (after the agent is stopped).
-      { op: "rm-tree", path: STATUS_DIR },
-      { op: "rm", path: cfg }, { op: "cmd", cmd: "systemctl", args: ["daemon-reload"], tolerate: true }, { op: "rm", path: unit },
+      // Last: the status and socket dirs (after both services are stopped).
+      { op: "rm-tree", path: STATUS_DIR }, { op: "rm-tree", path: IPC_SOCKET_DIR },
+      { op: "rm", path: cfg }, { op: "cmd", cmd: "systemctl", args: ["daemon-reload"], tolerate: true }, { op: "rm", path: unit }, { op: "rm", path: nunit },
       { op: "cmd", cmd: "systemctl", args: ["disable", "--now", AGENT_UNIT], tolerate: true },
+      { op: "cmd", cmd: "systemctl", args: ["disable", "--now", NET_UNIT], tolerate: true },
     ];
   },
   async stale(ctx, _input, done) {
     const dir = installedAgentDir(done);
     const unit = fsx.read(ctx, `/etc/systemd/system/${AGENT_UNIT}`)?.toString() ?? "";
-    return dir && !unit.includes(` ${dir}/packages/agent/src/main.ts\n`) ? `the service doesn't run the latest copy (${dir})` : null;
+    const nunit = fsx.read(ctx, `/etc/systemd/system/${NET_UNIT}`)?.toString() ?? "";
+    if (!dir) return null;
+    if (!unit.includes(` ${dir}/packages/agent/src/main.ts\n`) || !nunit.includes(` ${dir}/packages/agent/src/net-main.ts\n`)) return `the services don't run the latest copy (${dir})`;
+    return null;
   },
 };
 
@@ -704,4 +864,4 @@ export const hygieneStep: Step = {
 };
 
 /** The install plan, in order. The agent unit is last: nothing runs before everything else is in place. */
-export const INSTALL_STEPS: readonly Step[] = [dirsStep, dockerRepoStep, packagesStep, runtimeStep, sysctlStep, nftStep, engineStep, probeStep, hygieneStep, agentCodeStep, agentStep];
+export const INSTALL_STEPS: readonly Step[] = [userStep, dirsStep, dockerRepoStep, packagesStep, runtimeStep, sysctlStep, nftStep, engineStep, probeStep, hygieneStep, agentCodeStep, agentStep];

@@ -11,7 +11,7 @@ import { ImageManager, digestOf, runnerExpired } from "../src/images.ts";
 import { cleanupAll, installSignalCleanup, newRegistry, sweepLeftovers } from "../src/registry.ts";
 import { defaultPaths, isPaused, pathsUnder, pause, readStatus, resume, writeStatus } from "../src/state.ts";
 import { BASE_IMAGE, fakeHost } from "./fakehost.ts";
-import { fakeExec, quietLog, withTmp } from "./helpers.ts";
+import { TEST_VERSIONS, fakeExec, quietLog, withTmp } from "./helpers.ts";
 
 // ---------------------------------------------------------------- loop decisions
 
@@ -38,9 +38,9 @@ function agentWith(heartbeat: AgentDeps["heartbeat"], statuses: unknown[] = []) 
     host: async () => { throw new Error("not used"); }, controls: async () => [], freeBytes: () => 1e12,
     isPaused: () => false, now: () => Date.parse("2026-11-19T10:00:00Z"), newId: () => "x1", log,
     preflightLock: <T>(fn: () => Promise<T>) => fn(),
-    heartbeat, logs: async () => ({}), writeStatus: (s: unknown) => { statuses.push(s); }, sleep: async () => undefined,
+    heartbeat, uploadEntry: async () => ({}), writeStatus: (s: unknown) => { statuses.push(s); }, sleep: async () => undefined,
   } as unknown as AgentDeps;
-  const agent = new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", config: {} as never });
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", versions: TEST_VERSIONS, config: {} as never });
   agent.isolation = "ok"; // as after the first preflight: heartbeats go out from here on
   return { agent, jit, log };
 }

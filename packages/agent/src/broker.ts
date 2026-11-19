@@ -13,8 +13,8 @@
 import {
   type EnrollFinishRequest, type EnrollFinishResponse, type EnrollStartRequest, type EnrollStartResponse,
   type HeartbeatRequest, type HeartbeatResponse, type JitResponse, type LogsRequest, type LogsResponse,
-  type RevokeResponse, type Validator,
-  enrollFinishResponse, enrollStartResponse, errorResponse, fromBase64Url, heartbeatResponse, jitResponse,
+  type RevokeResponse, type Validator, type ClientIdResponse, type MachinesResponse,
+  clientIdResponse, machinesResponse, enrollFinishResponse, enrollStartResponse, errorResponse, fromBase64Url, heartbeatResponse, jitResponse,
   logsResponse, revokeResponse, signRequest, toBase64Url, utf8,
 } from "@sdrr/shared";
 
@@ -136,6 +136,10 @@ export class BrokerClient {
   enrollFinish(req: EnrollFinishRequest, userToken: string): Promise<EnrollFinishResponse> {
     return this.call("POST", "/enroll/finish", req, enrollFinishResponse, { bearer: userToken });
   }
+  /** The GitHub App's public client id (for `sdrr rack`'s device flow). */
+  clientId(): Promise<ClientIdResponse> { return this.call("GET", "/client-id", undefined, clientIdResponse, "none"); }
+  /** Every machine with its versions and rack-config standing (org members; `sdrr rack`). */
+  machines(userToken: string): Promise<MachinesResponse> { return this.call("GET", "/machines", undefined, machinesResponse, { bearer: userToken }); }
 }
 
 /** Proof of possession for /enroll/finish: Ed25519 signature of the UTF-8 enrollment id. */

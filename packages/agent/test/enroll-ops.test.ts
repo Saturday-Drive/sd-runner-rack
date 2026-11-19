@@ -92,14 +92,18 @@ function enrollDeps(root: string, over: Partial<EnrollDeps> = {}) {
   };
   return { d, web };
 }
-const INPUT = { runtime: "gvisor" as const, spec: spec(), agentConfigJson: "{}", images: [], probeSource: "/x", agentSource: "/x", nodeBin: "/usr/bin/node" };
+const INPUT = { runtime: "gvisor" as const, spec: spec(), local: { slots: 1, lan: { hosts: [], names: [] } }, rackJson: "{}", images: [], probeSource: "/x", agentSource: "/x", nodeBin: "/usr/bin/node" };
 
 test("enroll: install, full self-test, key (0600), device flow, pending; the agent goes in last; remove undoes all", () => withTmp(async (root) => {
   const { d, web } = enrollDeps(root);
   const r = await enroll(d, INPUT);
   assert.deepEqual(r, { machine_id: "abcdefghij", owner: "nico", status: "pending", group: "sd-runner-rack" });
-  const key = join(root, "etc/sd-runner-rack/machine.key");
+  const key = join(root, "etc/sdrr-agent/machine.key");
   assert.equal(statSync(key).mode & 0o777, 0o600);
+  assert.equal(statSync(join(root, "etc/sdrr-agent")).mode & 0o777, 0o700);
+  // Handed to the locked net user (key and its directory), never left to root alone or to anyone else.
+  const chowns = (d.ctx.exec as ReturnType<typeof fakeExec>).calls.filter((c) => c.cmd === "chown").map((c) => `${c.args[0]} ${c.args[1]!.slice(root.length)}`);
+  assert.deepEqual(chowns, ["sdrr-agent:sdrr-agent /etc/sdrr-agent/machine.key", "sdrr-agent:sdrr-agent /etc/sdrr-agent"]);
   assert.equal(JSON.parse(readFileSync(key, "utf8")).machine_id, "abcdefghij");
   const m = loadManifest(join(root, d.manifestPath))!;
   assert.deepEqual(m.entries.map((e) => e.step), ["dirs", "engine", "machine-key", "agent"], "the agent is installed after registration");
@@ -122,7 +126,7 @@ test("enroll stops before registering when the full self-test fails (and says ho
   const { d, web } = enrollDeps(root, { selftest: async () => ({ ok: false, problems: ["check tcp:router failed"] }) });
   await assert.rejects(enroll(d, INPUT), /self-test failed[\s\S]*tcp:router[\s\S]*sudo sdrr remove/);
   assert.ok(!web.seen.some((s) => s.url.includes("/enroll/")), "nothing sent to the broker");
-  assert.ok(!existsSync(join(root, "etc/sd-runner-rack/machine.key")), "no key created");
+  assert.ok(!existsSync(join(root, "etc/sdrr-agent/machine.key")), "no key created");
   assert.ok(!loadManifest(join(root, d.manifestPath))!.entries.some((e) => e.step === "agent"), "no agent installed");
 }));
 

@@ -18,7 +18,7 @@ import { BASE_IMAGE, DOCKER_FORWARD_DROP, NODE_IMAGE, RACK_NETWORKS, fakeHost, i
 import { decideForwardDrop } from "../src/forward.ts";
 import { readFileSync } from "node:fs";
 import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
-import { dockerCalls, fakeExec, manifestWith, quietLog, withTmp } from "./helpers.ts";
+import { TEST_VERSIONS, dockerCalls, fakeExec, manifestWith, quietLog, withTmp } from "./helpers.ts";
 
 const GIB = 2 ** 30;
 const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-7", labels: ["self-hosted", "sd-rack", "linux", "x64"], encoded_jit_config: "eyJqaXQiOjF9", expires_at: "2026-11-19T12:00:00Z" };
@@ -403,11 +403,11 @@ async function agentOver(dir: string, jit: () => Promise<JitResponse>, heartbeat
   const statuses: Status[] = [];
   const beats: HeartbeatRequest[] = [];
   const d: AgentDeps = {
-    ...s.d, heartbeat: async (r) => { beats.push(r); return heartbeat(); }, logs: async () => ({}),
+    ...s.d, heartbeat: async (r) => { beats.push(r); return heartbeat(); }, uploadEntry: async () => ({}),
     writeStatus: (st) => { statuses.push(st); }, sleep: async () => undefined, random: () => 0.5,
     mirrors: { checkQuotas: async () => [] },
   };
-  const agent = new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", config: CONFIG });
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", versions: TEST_VERSIONS, config: CONFIG });
   assert.equal(await agent.startup(), true); // sweep, first preflight, first heartbeat (approved: no hold)
   assert.equal(agent.brokerHold, null);
   return { ...s, agent, statuses, beats };
@@ -431,10 +431,10 @@ test("start-up: the first heartbeat waits for the first preflight and carries it
   const s = await setup(dir);
   const beats: HeartbeatRequest[] = [];
   const d: AgentDeps = {
-    ...s.d, heartbeat: async (r) => { beats.push(r); return b.heartbeat(r); }, logs: async () => ({}), writeStatus: () => undefined,
+    ...s.d, heartbeat: async (r) => { beats.push(r); return b.heartbeat(r); }, uploadEntry: async () => ({}), writeStatus: () => undefined,
     sleep: async () => undefined, random: () => 0.5, mirrors: { checkQuotas: async () => [] },
   };
-  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", config: CONFIG });
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", versions: TEST_VERSIONS, config: CONFIG });
   // Before anything is checked, the heartbeat loop sends nothing.
   assert.equal(await agent.heartbeatOnce(), null);
   assert.equal(beats.length, 0);
@@ -454,10 +454,10 @@ test("start-up: a machine whose first preflight fails says so in its first heart
   const s = await setup(dir, knobs);
   const beats: HeartbeatRequest[] = [];
   const d: AgentDeps = {
-    ...s.d, heartbeat: async (r) => { beats.push(r); return b.heartbeat(r); }, logs: async () => ({}), writeStatus: () => undefined,
+    ...s.d, heartbeat: async (r) => { beats.push(r); return b.heartbeat(r); }, uploadEntry: async () => ({}), writeStatus: () => undefined,
     sleep: async () => undefined, mirrors: { checkQuotas: async () => [] },
   };
-  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", config: CONFIG });
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", versions: TEST_VERSIONS, config: CONFIG });
   await agent.startup();
   assert.deepEqual([beats[0]!.healthy, beats[0]!.isolation], [false, "failed"]);
   assert.match(beats[0]!.detail, /rules: set resolvers4 differs/);
@@ -467,12 +467,13 @@ test("start-up: a machine whose first preflight fails says so in its first heart
 
 test("brokerErrorAction follows isRetryableBrokerError for every code in the shared contract", () => {
   for (const code of BROKER_ERROR_CODES) {
-    const want = code === "unauthorized" || code === "forbidden" ? "refused" : isRetryableBrokerError(code) ? "retry" : "fault";
+    const want = code === "unauthorized" || code === "forbidden" ? "refused" : code === "outdated" ? "outdated" : isRetryableBrokerError(code) ? "retry" : "fault";
     assert.equal(brokerErrorAction(code, ERROR_HTTP_STATUS[code]), want, code);
   }
   // The ones the agent must handle, spelled out (not only derived).
   for (const c of ["slot_busy", "rack_paused", "rack_full", "rate_limited", "github_error", "storage_error", "internal"]) assert.equal(brokerErrorAction(c, 503), "retry", c);
   for (const c of ["unauthorized", "forbidden"]) assert.equal(brokerErrorAction(c, 401), "refused", c);
+  assert.equal(brokerErrorAction("outdated", 409), "outdated", "not retried like slot_busy, not a refusal of the machine");
   for (const c of ["bad_request", "not_configured", "not_found", "conflict"]) assert.equal(brokerErrorAction(c, 400), "fault", c);
   // No HTTP answer: the network or the broker is down.
   assert.equal(brokerErrorAction(null, null), "retry");

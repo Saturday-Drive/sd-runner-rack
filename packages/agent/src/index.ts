@@ -21,6 +21,10 @@
  *   config.ts     agent.json and machine.key, strictly validated
  *   state.ts      paths, status file, pause flag
  *   main.ts       the service entry point
+ *   net-main.ts   the net process (sdrr-agent user): machine key, broker client, status file
+ *   ipc.ts        the agent socket between the two (NetLink, runNetSide)
+ *   account.ts    the locked sdrr-agent system user, checked
+ *   version.ts    the agent version and commit it reports
  */
 
 export * from "./agent.ts";
@@ -47,4 +51,8 @@ export * from "./install/manifest.ts";
 export * from "./install/pins.ts";
 export * from "./install/run.ts";
 export * from "./install/steps.ts";
-export { buildAgent, mutex } from "./main.ts";
+export { buildAgent, mutex, netGroup, type BuildOptions, type NetSide } from "./main.ts";
+export * from "./account.ts";
+export * from "./ipc.ts";
+export * from "./version.ts";
+export { brokerUrlFrom, netSideDeps } from "./net-main.ts";

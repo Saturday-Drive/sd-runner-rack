@@ -10,8 +10,13 @@
  *               the same function the broker checks /jit against (main.ts)
  *   heartbeat   every minute: health and isolation to the broker. Its answer
  *               can HOLD the machine (not approved, revoked, or the group
- *               watchdog paused JIT minting): then no slot asks for a job
- *   logs        every minute: upload and delete spooled _diag entries
+ *               watchdog paused JIT minting): then no slot asks for a job.
+ *               It reports the agent version, commit and rack config hash
+ *               (one rack configuration): a /jit answered `outdated`
+ *               holds the slot (OUTDATED_POLL_MS) and the status file says
+ *               "run ./setup.sh update"
+ *   logs        every minute: hand each spooled _diag entry (by name) to the
+ *               net process to upload, delete it once stored
  *   images      every 10 minutes: background pulls of wanted image digests
  *   mirrors     every 10 minutes: the quota watchdog for mirrors without
  *               their own size limit (mirrors.ts): purge when over, stop
@@ -31,8 +36,8 @@
  */
 
 import {
-  BROKER_ERROR_CODES, isRetryableBrokerError, looksLikeSecret, mayRequestJit, type BrokerErrorCode, type HeartbeatRequest, type HeartbeatResponse,
-  type MachineStatus,
+  BROKER_ERROR_CODES, OUTDATED_FIX, isRetryableBrokerError, looksLikeSecret, mayRequestJit, type AgentVersions, type BrokerErrorCode, type HeartbeatRequest,
+  type HeartbeatResponse, type MachineStatus,
 } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
 import type { CheckResult } from "./checks.ts";
@@ -40,12 +45,13 @@ import { preflight, runOneJob, type JobConfig, type JobDeps, type JobOutcome } f
 import { QUOTA_POLL_MS, type QuotaOutcome } from "./mirrors.ts";
 import { WITHHELD, safeProblem } from "./redact.ts";
 import { cleanupAll, sweepLeftovers } from "./registry.ts";
-import { uploadSpool } from "./spool.ts";
+import { uploadSpool, type EntryUploader } from "./spool.ts";
 import type { SlotState, Status } from "./state.ts";
 
 export interface AgentDeps extends JobDeps {
   heartbeat(req: HeartbeatRequest): Promise<HeartbeatResponse>;
-  logs(req: { runner_name: string; content_base64: string; sha256: string }): Promise<unknown>;
+  /** Upload one spool entry by file name (main.ts: the net process, over the agent socket). */
+  uploadEntry: EntryUploader;
   writeStatus(s: Status): void;
   sleep(ms: number): Promise<void>;
   /** [0, 1): back-off jitter. Default Math.random. */
@@ -58,12 +64,20 @@ export interface AgentOptions {
   machineId: string;
   slots: number;
   runnerVersion: string;
+  /** What this machine runs (version.ts): reported in every heartbeat and in the status file. */
+  versions: AgentVersions;
   config: JobConfig;
 }
 
 export const BACKOFF_MIN_MS = 30_000;
 export const BACKOFF_MAX_MS = 600_000;
 export const PAUSED_POLL_MS = 30_000;
+/**
+ * How long a slot waits after /jit answered `outdated`. Long: nothing
+ * changes until this machine updates (which restarts the agent) or the
+ * broker redeploys from a newer main (then the next ask succeeds).
+ */
+export const OUTDATED_POLL_MS = 300_000;
 
 /** Next backoff: doubles from BACKOFF_MIN up to BACKOFF_MAX. */
 export function nextBackoff(prev: number): number {
@@ -89,14 +103,19 @@ export function jittered(ms: number, random: () => number): number {
  *   refused  unauthorized / forbidden: the broker won't give this machine
  *            jobs (not approved, revoked, owner left the org). Stop asking
  *            and report it, until the broker's status for us changes
+ *   outdated this machine's rack config or agent isn't the rack's: no job
+ *            for this slot; hold (OUTDATED_POLL_MS) and show the fix
+ *            (./setup.sh update). The machine itself is fine, so it isn't
+ *            reported unhealthy
  *   fault    anything else (bad_request, not_configured, a malformed answer):
  *            a real problem: back off and report the machine unhealthy
  */
-export type BrokerErrorAction = "retry" | "refused" | "fault";
+export type BrokerErrorAction = "retry" | "refused" | "outdated" | "fault";
 
 export function brokerErrorAction(code: string | null, status: number | null): BrokerErrorAction {
   if (code === null) return "retry";
   if (code === "unauthorized" || code === "forbidden") return "refused";
+  if (code === "outdated") return "outdated";
   if ((BROKER_ERROR_CODES as readonly string[]).includes(code)) return isRetryableBrokerError(code as BrokerErrorCode) ? "retry" : "fault";
   // Client-side codes (bad_json, http_error, ...): an edge 5xx/429 page is an upstream error.
   return status !== null && (status >= 500 || status === 429) ? "retry" : "fault";
@@ -111,6 +130,7 @@ export function afterOutcome(o: JobOutcome, backoff: number, random: () => numbe
     case "broker_error": {
       const action = brokerErrorAction(o.code, o.status);
       if (action === "refused") return { waitMs: PAUSED_POLL_MS, backoff: 0, state: "paused" };
+      if (action === "outdated") return { waitMs: OUTDATED_POLL_MS, backoff: 0, state: "paused" };
       const b = nextBackoff(backoff);
       return { waitMs: jittered(b, random), backoff: b, state: action === "retry" ? "backoff" : "unhealthy" };
     }
@@ -143,6 +163,12 @@ export class Agent {
   brokerRefusal: { reason: string; status: string | null } | null = null;
   /** Mirrors the quota watchdog had to stop (mirror name -> why). Jobs use the public registries meanwhile. */
   readonly mirrorNotes = new Map<string, string>();
+  /**
+   * Set when /jit answered `outdated`: the broker's reason and the fix.
+   * A notice, not a health problem (like brokerRefusal); cleared by the next
+   * /jit that isn't answered `outdated`.
+   */
+  outdated: string | null = null;
 
   /**
    * Everything to report (status file, heartbeat detail): the machine's own
@@ -152,7 +178,7 @@ export class Agent {
    * /jit for that, and the two would hold each other up forever.
    */
   problems(): string[] {
-    return [...this.lastProblems, ...(this.brokerRefusal ? [this.brokerRefusal.reason] : []), ...this.mirrorNotes.values()];
+    return [...this.lastProblems, ...(this.brokerRefusal ? [this.brokerRefusal.reason] : []), ...(this.outdated ? [this.outdated] : []), ...this.mirrorNotes.values()];
   }
 
   status(): Status {
@@ -161,8 +187,8 @@ export class Agent {
       schema: 1, updated_at: new Date(this.d.now()).toISOString(), machine_id: this.o.machineId,
       health: this.lastProblems.length ? "unhealthy" : this.isolation === "ok" ? "healthy" : "starting",
       isolation: this.isolation, problems: problems.map((p) => printable(p, 300)),
-      paused: this.d.isPaused() || this.brokerHold !== null || this.brokerRefusal !== null, broker_status: this.brokerStatus,
-      runtime: this.o.config.runtime, flavors: this.d.images.readyFlavors(), slots: this.slots,
+      paused: this.d.isPaused() || this.brokerHold !== null || this.brokerRefusal !== null || this.outdated !== null, broker_status: this.brokerStatus,
+      runtime: this.o.config.runtime, flavors: this.d.images.readyFlavors(), slots: this.slots, versions: this.o.versions,
     };
   }
 
@@ -196,6 +222,8 @@ export class Agent {
         detail: this.heartbeatDetail(),
         runner_version: this.o.runnerVersion,
         flavors: this.d.images.readyFlavors(),
+        // One rack configuration: the broker compares these with config/rack.json before any /jit.
+        agent_version: this.o.versions.agent, agent_commit: this.o.versions.commit, rack_config_hash: this.o.versions.rack_config_hash,
       });
       this.brokerStatus = r.status;
       // A refusal stands until the broker's view of this machine changes.
@@ -232,12 +260,20 @@ export class Agent {
       this.d.log(`slot ${slot}: not taking jobs: ${printable(outcome.problems.join("; "), 500)}`);
     } else if (outcome.kind === "done") {
       this.lastProblems = [];
+      this.outdated = null;
       this.isolation = "ok";
       this.d.log(`slot ${slot}: ${outcome.runner} finished (exit ${outcome.exit}${outcome.disk ? ", stopped for disk" : ""})`);
     } else if (outcome.kind === "broker_error") {
       this.isolation = "ok"; // preflight passed before the broker call
       const action = brokerErrorAction(outcome.code, outcome.status);
-      if (action === "refused") {
+      if (action !== "outdated") this.outdated = null;
+      if (action === "outdated") {
+        // Not this machine's health: it's on another rack config or an older agent.
+        // Short, fix first: problem lines are cut to their last 300 characters.
+        this.outdated = `OUTDATED (no jobs until updated: ${OUTDATED_FIX}): ${printable(outcome.error, 200)}`;
+        this.lastProblems = [];
+        this.d.log(`slot ${slot}: ${this.outdated}`);
+      } else if (action === "refused") {
         // Stop asking: every slot sees this before its next /jit.
         this.brokerRefusal = { reason: `the broker refused this machine (${outcome.code}): ${outcome.error}; no jobs until its status changes or the agent restarts`, status: this.brokerStatus };
         this.lastProblems = [];
@@ -332,7 +368,7 @@ export class Agent {
   async run(): Promise<void> {
     const background = [
       this.loop(60_000, () => this.heartbeatOnce()),
-      this.loop(60_000, () => uploadSpool(this.d.paths.spoolDir, { logs: (r) => this.d.logs(r) }, this.d.log)),
+      this.loop(60_000, () => uploadSpool(this.d.paths.spoolDir, this.d.uploadEntry, this.d.log)),
       this.loop(600_000, () => this.d.images.refresh()),
       this.loop(QUOTA_POLL_MS, () => this.quotaOnce()),
     ];

@@ -12,7 +12,7 @@ import { AGENT_ENFORCED_QUOTAS, JOB_ENV, mirrorCatalog, notRunnable, volumeName,
 import { Agent, type AgentDeps } from "../src/agent.ts";
 import { Docker } from "../src/docker.ts";
 import { ENFORCED_BY_AGENT, MirrorManager, QUOTA_POLL_MS, checkQuota, measureVolume, mirrorOptions, type MirrorDeps } from "../src/mirrors.ts";
-import { dockerCalls, fakeExec, quietLog, type Call } from "./helpers.ts";
+import { TEST_VERSIONS, dockerCalls, fakeExec, quietLog, type Call } from "./helpers.ts";
 
 const GiB = 2 ** 30;
 const DATA = PATHS.dockerDataDir;
@@ -307,7 +307,7 @@ test("agent: the quota round reports purges and stops in the status file and hea
     heartbeat: async (r: never) => { beats.push(r); return { status: "approved", paused_by_watchdog: false }; },
     mirrors: { checkQuotas: async () => round },
   } as unknown as AgentDeps;
-  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", config: { runtime: "gvisor" } as never });
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", versions: TEST_VERSIONS, config: { runtime: "gvisor" } as never });
   await agent.quotaOnce();
   assert.ok(statuses.at(-1)!.problems.some((p) => /mirror npm was over its quota \(16\.0 GiB of 15\.0 GiB, 10 of 2000000 files\): purged and restarted/.test(p)));
   round = [{ kind: "ok", mirror: "npm", used: 1 * GiB, quota: 15 * GiB, inodes: 10, quotaInodes: 2_000_000 }];
