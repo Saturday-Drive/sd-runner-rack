@@ -1,7 +1,12 @@
 {
+  // Node-side check of src/ and test/ (tests run on Node). DOM supplies the
+  // Web Crypto/Streams type names (CryptoKey, ReadableStreamReadResult) that
+  // @types/node doesn't declare globally. The Worker-side check is
+  // tsconfig.worker.json: WebWorker globals, no Node types, src only.
   "extends": "../tsconfig.base.json",
-  "include": [
-    "src",
-    "test"
-  ]
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM"],
+    "resolveJsonModule": true
+  },
+  "include": ["src", "test"]
 }

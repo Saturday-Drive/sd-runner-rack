@@ -9,9 +9,12 @@
   },
   "scripts": {
     "test": "node --test \"test/**/*.test.ts\"",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.worker.json"
   },
   "dependencies": {
     "@sdrr/shared": "0.0.0"
+  },
+  "devDependencies": {
+    "miniflare": "4.20260730.0"
   }
 }

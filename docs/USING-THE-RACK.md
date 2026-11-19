@@ -106,6 +106,9 @@ jobs:
         with:
           labels: '["self-hosted","sd-rack","linux","x64","img-node"]'
           fallback: '"ubuntu-latest"'
+          # The action asks GitHub for an OIDC token with audience "sdrr-broker"
+          # (core.getIDToken('sdrr-broker')). The broker accepts no other audience,
+          # so a token minted for a cloud role can't be replayed against it.
 
   test:
     needs: pick
