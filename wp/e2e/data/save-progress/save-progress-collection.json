@@ -1,0 +1,41 @@
+{
+  "id": "save-progress",
+  "label": "Save Progress add-on",
+  "tests": {
+    "basic-save-progress": {
+      "id": "basic-save-progress",
+      "label": "Basic Save Progress",
+      "description": "Form with textbox, email, save button and submit button for testing core save and load progress functionality",
+      "form-import-filename": "basic-save-progress",
+      "submissions-import-filename": ""
+    },
+    "passive-mode": {
+      "id": "passive-mode",
+      "label": "Passive Mode (Local Storage)",
+      "description": "Form with passive mode enabled for testing localStorage auto-save without authentication",
+      "form-import-filename": "passive-mode",
+      "submissions-import-filename": ""
+    },
+    "multiple-saves": {
+      "id": "multiple-saves",
+      "label": "Multiple Saves",
+      "description": "Form with allow_multiple saves enabled for testing the saves table UI and multiple save entries",
+      "form-import-filename": "multiple-saves",
+      "submissions-import-filename": ""
+    },
+    "204-time-field-progress": {
+      "id": "204-time-field-progress",
+      "label": "Issue #204: Time Field Progress",
+      "description": "Tests that Time Only date fields restore saved values correctly instead of showing default 12:00",
+      "form-import-filename": "204-time-field-progress",
+      "submissions-import-filename": ""
+    },
+    "249-empty-header-cell": {
+      "id": "249-empty-header-cell",
+      "label": "Issue #249: Empty Header Cell",
+      "description": "Tests that empty field key in Save Table Columns does not generate an empty th cell in column headings ",
+      "form-import-filename": "249-empty-header-cell",
+      "submissions-import-filename": ""
+    }
+  }
+}

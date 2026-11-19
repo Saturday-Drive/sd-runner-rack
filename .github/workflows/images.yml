@@ -1,0 +1,176 @@
+# Rack images: test on every change, publish and sign from main, and keep the
+# runner version current (docs/CACHING.md "Toolchains baked into images",
+# docs/ARCHITECTURE.md "Runner version lifecycle").
+#
+# Runs on GitHub-hosted runners only, never on the rack (rule 3). Actions are
+# pinned to full commit SHAs from their own repos (SECURITY.md). The top-level
+# token is read-only; the two jobs that write ask for exactly what they need,
+# and both require github.ref == 'refs/heads/main' (a push to main, a schedule,
+# which always runs main, or a manual run started on main). So neither a pull
+# request's code nor a manual run of another branch ever gets a write token.
+# .claude/tests/repo-policy.test.ts enforces the rules, this one included.
+
+name: images
+
+on:
+  pull_request:
+    paths: ["images/**", "packages/mirrors/**", ".github/workflows/images.yml"]
+  push:
+    branches: [main]
+    paths: ["images/**", "packages/mirrors/**", ".github/workflows/images.yml"]
+  schedule:
+    - cron: "17 4 * * 1"   # weekly rebuild for OS security updates (Mondays)
+    - cron: "41 5 * * *"   # daily check for a new actions/runner release
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}-${{ github.event.schedule || github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: build and test images
+    if: github.event.schedule != '41 5 * * *'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+
+      - name: Offline tests (signature checks, runner pin updates, check matchers, php install checks)
+        run: |
+          bash images/test-check-lib.sh
+          bash images/test-fetch-toolchains.sh
+          bash images/test-update-runner.sh
+          bash images/test-php-setup.sh
+
+      - name: Build the flavors (verifies every download during the build)
+        run: |
+          for t in base node php; do
+            docker build -f images/flavors.Dockerfile --target "$t" -t "sdrr-flavor/$t:dev" images
+          done
+
+      - name: Run the flavors as jobs would (read-only, no caps, no network)
+        run: bash images/test-flavors-runtime.sh sdrr-flavor/
+
+      - name: Build our mirror images, pull the pinned third-party ones by digest
+        run: |
+          docker build -f images/mirrors/unbound.Dockerfile -t sdrr-unbound:dev images/mirrors
+          docker build -f images/mirrors/apt-cacher-ng.Dockerfile -t sdrr-apt-cacher-ng:dev images/mirrors
+          docker build -f images/mirrors/verdaccio.Dockerfile -t sdrr-verdaccio:dev images/mirrors
+          docker pull epicwink/proxpi@sha256:c1c21a5dba50385918116bea30a96fd7227193deef85fdde2d015897dcf4eb5c
+
+      - name: Mirror tests, including real containers on an internal network
+        run: |
+          npm ci --ignore-scripts
+          npm test -w @sdrr/mirrors
+
+  publish:
+    name: publish and sign
+    needs: test
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.schedule == '17 4 * * 1')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write   # push to ghcr.io/saturday-drive
+      id-token: write   # cosign keyless signing (Sigstore OIDC), this job only
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: sdrr-base, file: images/flavors.Dockerfile, target: base, context: images }
+          - { name: sdrr-node, file: images/flavors.Dockerfile, target: node, context: images }
+          - { name: sdrr-php, file: images/flavors.Dockerfile, target: php, context: images }
+          - { name: sdrr-unbound, file: images/mirrors/unbound.Dockerfile, target: "", context: images/mirrors }
+          - { name: sdrr-apt-cacher-ng, file: images/mirrors/apt-cacher-ng.Dockerfile, target: "", context: images/mirrors }
+          - { name: sdrr-verdaccio, file: images/mirrors/verdaccio.Dockerfile, target: "", context: images/mirrors }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: true
+          provenance: true
+          sbom: true
+          tags: ghcr.io/saturday-drive/${{ matrix.name }}:${{ github.sha }}
+
+      - name: Sign the pushed digest (keyless)
+        env:
+          IMAGE: ghcr.io/saturday-drive/${{ matrix.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          echo "${IMAGE}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Pin this digest in images/flavors.json or packages/mirrors (reviewed PR)." >> "$GITHUB_STEP_SUMMARY"
+
+  watch-runner:
+    name: new actions/runner release?
+    # Writes (branch, PR, issue): main only, like publish. Without the ref
+    # check, a manual run of any branch would run that branch's code here.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event.schedule == '41 5 * * *' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write        # push the pin branch
+      pull-requests: write   # open the pin PR
+      issues: write          # fallback when Actions may not open PRs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Open a pin PR when a release is at least 14 days old
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api repos/actions/runner/releases --paginate > releases.json
+          want="$(bash images/update-runner.sh pick releases.json "$(date +%s)")"
+          have="$(bash images/update-runner.sh current images/flavors.json)"
+          if [ -z "$want" ] || [ "$want" = "$have" ]; then echo "up to date ($have)"; exit 0; fi
+          branch="bot/actions-runner-$want"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then echo "$branch already exists"; exit 0; fi
+          digest="$(docker buildx imagetools inspect "ghcr.io/actions/actions-runner:$want" --format '{{json .Manifest}}' | jq -er .digest)"
+          bash images/update-runner.sh apply "$want" "$digest" images/flavors.Dockerfile images/flavors.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "images: actions/runner $want"
+          # persist-credentials is off, so pass the token only to this push.
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push origin "$branch"
+          body="actions/runner $want has been out for 14+ days (rack runners on $have). Index digest $digest, from ghcr.io/actions/actions-runner:$want. GitHub stops sending jobs to a runner version 63 days after a newer one ships. Review, let CI rebuild and test the flavors, then merge."
+          gh pr create --repo "$REPO" --head "$branch" --base main --title "images: actions/runner $want" --body "$body" \
+            || gh issue create --repo "$REPO" --title "Pin actions/runner $want" --body "$body Branch $branch is pushed; open the PR by hand (Actions may not create PRs in this repo)."

@@ -1,0 +1,67 @@
+# pick-runner: the hosted fallback (docs/USING-THE-RACK.md "Hosted fallback").
+#
+# Runs in a small first job on a GitHub-HOSTED runner. Two steps:
+#   1. The secrets guard (docs/WP-TESTING.md 2.2, THREAT-MODEL rule 3): fails
+#      the run unless the secrets context passed in `secrets-json` holds
+#      nothing but `github_token`. Fail closed: a malformed value fails too.
+#      Composite actions can't read the `secrets` context themselves (GitHub's
+#      contexts reference), so the calling workflow passes
+#      `secrets-json: ${{ toJSON(secrets) }}`. Meant for the reusable rack
+#      workflow (rack-unit.yml), called without secrets: in a workflow that
+#      can see any secret, it fails on purpose.
+#   2. The pick: asks the broker's GET /capacity, with an Actions OIDC token
+#      for the audience "sdrr-broker", whether an idle rack runner with these
+#      labels exists. Outputs `runner` = the labels (JSON) if yes, else the
+#      fallback. Any broker error or timeout picks the fallback: that is
+#      availability, not security (the rack job's own guards still apply).
+#      The broker URL comes from config/rack.json in this action's own
+#      checkout, never from an input, a variable or the environment.
+#
+# Composite + bash on purpose: no build step, no node_modules, nothing to
+# download. It needs only bash, curl and jq, which GitHub's Ubuntu images
+# ship. Inputs reach the scripts through env only, never pasted into a
+# `run:` body (no expression injection). Tests: bash actions/pick-runner/test-pick-runner.sh
+
+name: sd-runner-rack pick-runner
+description: Pick a rack runner when one is idle, else a hosted runner. Also refuses to run when secrets were passed.
+
+inputs:
+  labels:
+    description: The rack runner labels as a JSON array, e.g. '["self-hosted","sd-rack","linux","x64","img-node"]'. Must include self-hosted and sd-rack.
+    required: true
+  fallback:
+    description: The GitHub-hosted runner to use otherwise, as JSON, e.g. '"ubuntu-latest"' or '["ubuntu-24.04"]'. Only ubuntu-*, windows-* or macos-* labels.
+    required: true
+  secrets-json:
+    description: Always exactly the expression toJSON(secrets) (see docs/USING-THE-RACK.md). The step fails unless it holds only github_token.
+    required: true
+  timeout-seconds:
+    description: Seconds allowed for each HTTP call (token, then /capacity). On timeout the fallback is picked.
+    required: false
+    default: "10"
+
+outputs:
+  runner:
+    description: JSON for runs-on, to use as fromJSON(needs.<job>.outputs.runner)
+    value: ${{ steps.pick.outputs.runner }}
+  source:
+    description: '"rack" or "hosted"'
+    value: ${{ steps.pick.outputs.source }}
+
+runs:
+  using: composite
+  steps:
+    - name: Refuse secrets (only github_token may be present)
+      shell: bash
+      env:
+        SDRR_SECRETS_JSON: ${{ inputs.secrets-json }}
+      run: bash "$GITHUB_ACTION_PATH/check-secrets.sh"
+
+    - name: Pick the runner
+      id: pick
+      shell: bash
+      env:
+        PICK_LABELS: ${{ inputs.labels }}
+        PICK_FALLBACK: ${{ inputs.fallback }}
+        PICK_TIMEOUT: ${{ inputs.timeout-seconds }}
+      run: bash "$GITHUB_ACTION_PATH/pick.sh"

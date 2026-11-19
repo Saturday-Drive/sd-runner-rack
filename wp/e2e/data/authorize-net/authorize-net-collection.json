@@ -1,0 +1,13 @@
+{
+  "id": "authorize-net",
+  "label": "Authorize.net add-on",
+  "tests": {
+    "basic-save-progress": {
+      "id": "basic-submission-metabox",
+      "label": "Basic Submission Metabox",
+      "description": "Submission with sample transaction data",
+      "form-import-filename": "basic-submission-metabox",
+      "submissions-import-filename": "basic-submission-metabox"
+    }
+  }
+}

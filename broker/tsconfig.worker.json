@@ -1,0 +1,12 @@
+{
+  // The Worker code must run in workerd: type-check src/ with the Web Worker
+  // globals and WITHOUT Node types, like packages/shared's contract check.
+  // Any node:* import or Node-only global (Buffer, process) fails this check.
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "WebWorker"],
+    "types": [],
+    "resolveJsonModule": true
+  },
+  "include": ["src"]
+}

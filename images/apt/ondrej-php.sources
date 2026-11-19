@@ -1,0 +1,12 @@
+# Ondřej Surý's PHP PPA, used ONLY by the php flavor's build (images/flavors.Dockerfile).
+# Signed-By names the one pinned key: images/keys/ondrej-php-ppa-key.asc, whose
+# fingerprint (images/keys/ondrej-php-ppa-key.fingerprint) fetch-toolchains.sh
+# `aptkey` checks before writing the keyring. images/apt/ondrej-php.pref limits
+# this source to the exact php packages listed there; everything else from it
+# is pinned to -1 (never installed). Changing the source or the key is a
+# reviewed pin PR; if this source or key disappears the build fails.
+Types: deb
+URIs: https://ppa.launchpadcontent.net/ondrej/php/ubuntu/
+Suites: noble
+Components: main
+Signed-By: /etc/apt/keyrings/ondrej-php.gpg

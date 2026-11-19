@@ -1,0 +1,81 @@
+{
+  "settings": {
+    "objectType": "Form Setting",
+    "title": "uploads-788",
+    "show_title": 1,
+    "allow_public_link": 0,
+    "clear_complete": 1,
+    "hide_complete": 1,
+    "default_label_pos": "above",
+    "wrapper_class": "",
+    "element_class": "",
+    "key": "",
+    "add_submit": 0,
+    "currency": "",
+    "logged_in": false,
+    "not_logged_in_msg": "",
+    "sub_limit_msg": "The form has reached its submission limit.",
+    "unique_field_error": "A form with this value has already been submitted.",
+    "calculations": [],
+    "formContentData": [
+      "file-upload",
+      "submit"
+    ]
+  },
+  "fields": [
+    {
+      "objectType": "Field",
+      "objectDomain": "fields",
+      "order": 0,
+      "type": "file_upload",
+      "label": "file-upload",
+      "key": "file-upload",
+      "label_pos": "default",
+      "required": false,
+      "container_class": "",
+      "element_class": "",
+      "help_text": "",
+      "save_to_server": "1",
+      "upload_rename": "",
+      "media_library": "false",
+      "upload_multi_count": 1,
+      "upload_types": null,
+      "max_file_size": "",
+      "min_file_size": "0",
+      "select_files_text": "Select Files",
+      "cancel_upload_text": "Cancel"
+    },
+    {
+      "objectType": "Field",
+      "objectDomain": "fields",
+      "order": 999,
+      "type": "submit",
+      "label": "submit",
+      "key": "submit",
+      "processing_label": "Processing",
+      "container_class": "",
+      "element_class": ""
+    }
+  ],
+  "actions": [
+    {
+      "objectType": "Action",
+      "objectDomain": "actions",
+      "type": "save",
+      "label": "Record Submission",
+      "active": "1",
+      "order": 1,
+      "fields-save-toggle": "save_all",
+      "exception_fields": []
+    },
+    {
+      "objectType": "Action",
+      "objectDomain": "actions",
+      "type": "successmessage",
+      "label": "Success Message",
+      "active": "1",
+      "order": 2,
+      "message": "Form submitted successfully."
+    }
+  ]
+}

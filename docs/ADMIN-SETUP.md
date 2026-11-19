@@ -11,9 +11,17 @@ Org **Settings → Developer settings → GitHub Apps → New GitHub App**.
 | Name | `SD Runner Rack` |
 | Homepage URL | this repo's URL |
 | Webhook | **Off** for v1 (v2 may use `workflow_job` events for autoscaling) |
-| Permissions: Organization → **Self-hosted runners** | **Read and write** |
+| Callback URL | Leave empty: it's ignored when the App uses the device flow |
+| **Enable Device Flow** | **Checked**. `sdrr enroll` signs the owner in with it, and GitHub refuses the device flow until it's enabled |
+| Permissions: Organization → **Self-hosted runners** | **Read and write** (JIT configs, reading the runner group, listing and deleting `sdrr-*` runners) |
+| Permissions: Organization → **Members** | **Read-only** (is this person an active org member, are they in `runner-rack-admins`, is a machine's owner still in the org) |
+| Permissions: Repository → **Metadata** | **Read-only** (whether the group's repos are private) |
 | Every other permission | **No access** |
 | Where can it be installed? | **Only on this account** |
+
+Checked against GitHub's "Permissions required for GitHub Apps" reference on 2026-11-19. Two things to know:
+- **Self-hosted runners: write** also allows runner-group writes, and GitHub can't split it. The rule "the broker never changes the runner group" is therefore enforced by the broker's code (an allowlist of the exact GitHub calls it may make) and by the watchdog, not by the App's permissions. See [THREAT-MODEL.md](THREAT-MODEL.md#remaining-risks-we-accept-for-v1).
+- A person's GitHub sign-in is used for one call only: "who are you?". Membership and the admin team are checked with the App's own token, so they don't depend on what that person's token can see. Whether GitHub answers exactly as documented (for example 404 for a non-member) stays 🔶 until it's run against Saturday-Drive.
 
 Then generate a **private key**. Store it **only** in the broker's secret store. Never commit it, never put it on a rack machine, never paste it in chat.
 
@@ -38,6 +46,8 @@ Adding a repo: only add **private** repos that pass the [onboarding checklist](U
 
 The broker never changes the group itself (see [ARCHITECTURE.md](ARCHITECTURE.md#broker-hardening)). Until both steps match, the watchdog keeps the rack paused.
 
+**Restricting the group to workflows** (optional, `restricted_to_workflows` in GitHub): list the exact refs in `config/runner-group.json` as `restricted_workflows`, in the same PR as the UI change. A reusable workflow that lives in an org repo **outside** the group's repositories (for example `Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@refs/heads/main`, [WP-TESTING.md](WP-TESTING.md#22-no-secrets-on-the-rack-rule-3)) is allowed only when that repo is listed in **`workflow_repositories`**, never added to `repositories` (that would give its own workflows the rack), and only at `@refs/heads/main` or a full commit SHA. The watchdog then checks every workflow repository live on each run (it must exist, be private and belong to Saturday-Drive), so **the App's installation must include that repo** (Metadata: read is enough; it is never written). ⚠️ GitHub documents workflow access for groups in its Enterprise Cloud and Server docs only; check the group's settings page shows "Workflow access" on our Team plan before relying on it.
+
 The GitHub docs confirm that organizations on the **Team plan** can create custom runner groups, and that a group allows only private repos by default.
 
 ## 4. Org Actions settings *(owner)*: check these
@@ -45,12 +55,13 @@ The GitHub docs confirm that organizations on the **Team plan** can create custo
 - **Fork pull request workflows in private repos:** off, or at least "require approval".
 - Allowed actions: prefer "selected", or at least require SHA pinning.
 - The default `GITHUB_TOKEN` permission: **read**.
+- **This repo** (sd-runner-rack, private): Settings → Actions → General → Access → "Accessible from repositories in the Saturday-Drive organization", so other org repos can call `actions/pick-runner` (the [hosted fallback](USING-THE-RACK.md#hosted-fallback)). Callers pin it to a full commit SHA.
 
 ## 5. Deploy the broker
 
-Hosting is still an open decision (see [ROADMAP.md](ROADMAP.md)). Whatever runs it needs:
+Decided: a Cloudflare Worker with D1, R2 and a cron trigger (see [ARCHITECTURE.md](ARCHITECTURE.md#broker-implementation-two-options)). The exact deploy steps are in the [manual checklist](MANUAL-CHECKLIST.md#step-4-cloudflare-d1-r2-the-audit-lock-deploy), steps 4 and 5. It needs:
 
-- Secrets: the App id, installation id, private key and runner group id.
+- Secrets: the App's private key (a Worker secret). Not secret, set in `broker/wrangler.toml` by PR: the App id, installation id, client id and **`GITHUB_ORG_ID`** (`gh api /orgs/Saturday-Drive --jq .id`). Without the org id, `/capacity` refuses every request. The runner group id goes in `config/runner-group.json`.
 - HTTPS only, and nothing else exposed.
 - Storage for the machines table and the audit log.
 - A GitHub team **`runner-rack-admins`**, whose members approve machines (`POST /machines/{id}/approve`).
@@ -58,6 +69,7 @@ Hosting is still an open decision (see [ROADMAP.md](ROADMAP.md)). Whatever runs 
 - An alert channel (Slack or email) for watchdog, runner-version and health alerts.
 - Object storage for **runner logs** (`_diag`), kept 14 days and readable by rack admins only.
 - If the scale-set option is chosen ([ARCHITECTURE.md](ARCHITECTURE.md#broker-implementation-two-options)): a small always-on VM or container service for the listener, since it holds a long-running connection.
+- **`config/rack.json`, by PR**, once the broker is deployed and the images are published: **the one rack configuration** every machine enforces and the broker compares them with ([ARCHITECTURE.md](ARCHITECTURE.md#one-rack-configuration)). It holds `rack_config_version` (a positive integer: bump it in every PR that changes the file), `min_agent_version` (x.y.z: agents older than this get no jobs), and the rack settings (`broker_url`, `runtime`, `runner_version`, `runner_deadline`, `probe_node`, digest-pinned `images`, `network`, `mirrors`, `limits`, `disk_floor_gib`, `job_max_hours`; the agent's own strict schema, `packages/agent/src/config.ts`). A machine's own values (`slots`, `lan`, its id and key) are refused here, and `network.resolvers` may only be `9.9.9.9` / `1.1.1.2`. The committed file is `rack_config_version: 0` (not published): until it's published, `./setup.sh` stops at enroll before changing anything, and the broker mints nothing. **The broker bundles this file at deploy time**: after merging a change, deploy the broker from `main` (section 6), then every machine shows `OUTDATED` until its owner runs `./setup.sh update`; `sdrr rack` lists who is behind. Apply the D1 migrations before such a deploy (`wrangler d1 migrations apply sdrr-broker --remote`; `0002_versions.sql` adds the version columns).
 
 ## Recurring admin tasks
 
@@ -67,15 +79,17 @@ Hosting is still an open decision (see [ROADMAP.md](ROADMAP.md)). Whatever runs 
 | Each new machine | Approve or reject it in the broker |
 | On alert | Watchdog drift: find out who changed the group in the org **audit log**. Runner-version deadline: merge the image rebuild PR |
 | Monthly | Review the org audit log for runner and runner-group events, remove stale machines, and check the org Actions settings (section 4) |
+| After a `config/rack.json` change is deployed | `sdrr rack`: ask the owners of `outdated` machines to run `./setup.sh update` |
 
 ## 6. Protect this repo *(owner or repo admin)*
 
 - Branch protection on `main`: PRs required, at least 1 review.
 - The broker deploys only from `main`.
-- CODEOWNERS on `src/agent/`, `src/isolation/` and `broker/`.
+- CODEOWNERS on `packages/agent/`, `packages/isolation/`, `packages/shared/`, `broker/`, `images/`, `.github/` and `config/`.
 
 ## Rotating and revoking
 
 - **App key leaked:** revoke the key in the App settings, generate a new one, and update the broker. Existing runners finish their single job; new JIT requests use the new key.
 - **Machine compromised:** `POST /machines/{id}/revoke`, then delete its runners from the org runner list.
+- **Someone leaves the org:** nothing to do by hand for their machines. Once a day the broker checks each machine's owner; when the owner is no longer an active member, the machine gets no more jobs and is flagged on `GET /machines`. The flag is permanent: the machine must be removed (`sdrr remove`) and, if someone else takes it over, enrolled again by its new owner. Also remove the person from `runner-rack-admins` if they were in it.
 - **Turning the whole rack off:** remove every repo from the runner group. Jobs then stay queued until they time out, so switch the workflows back to hosted runners first.

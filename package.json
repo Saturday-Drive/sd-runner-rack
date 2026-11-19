@@ -8,6 +8,7 @@
     "packages/shared",
     "packages/scanner",
     "packages/isolation",
+    "packages/mirrors",
     "packages/agent",
     "packages/cli",
     "broker"
@@ -16,7 +17,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "test": "node --test \"packages/*/test/**/*.test.ts\" \"broker/test/**/*.test.ts\" \"config/*.test.ts\"",
+    "test": "node --test \"packages/*/test/**/*.test.ts\" \"broker/test/**/*.test.ts\" \"config/*.test.ts\" \"test/e2e/*.test.ts\" \"wp/e2e/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json && npm run typecheck --workspaces"
   },
   "devDependencies": {

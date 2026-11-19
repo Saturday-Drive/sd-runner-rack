@@ -15,6 +15,10 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
+    "@sdrr/agent": "0.0.0",
+    "@sdrr/isolation": "0.0.0",
+    "@sdrr/mirrors": "0.0.0",
+    "@sdrr/scanner": "0.0.0",
     "@sdrr/shared": "0.0.0"
   }
 }

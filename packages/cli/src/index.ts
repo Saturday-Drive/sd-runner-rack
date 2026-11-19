@@ -1,14 +1,25 @@
 #!/usr/bin/env node
 /**
- * @sdrr/cli: placeholder (milestone M1, M4).
+ * @sdrr/cli: the `sdrr` command a person runs (docs/INSTALL.md).
  *
- * The `sdrr` command a person runs: doctor, scan, enroll, status, pause, resume, remove, isolate --test, cache purge. Scan and enroll refuse to run without a TTY or inside CI (THREAT-MODEL rule 6).
- *
- * It imports the contract so the workspace wiring is exercised by CI from
- * day one; the real code replaces this file.
+ * This file is only the entry point: it wires the real host (sys.ts) and
+ * stdout/stderr into main(), which holds all the logic and is tested with a
+ * fake host. Requires Node 22.18+ (it runs the .ts sources directly).
  */
 
-import { RUNNER_GROUP_NAME } from "@sdrr/shared";
+import { pathToFileURL } from "node:url";
+import { main } from "./main.ts";
+import { realSys } from "./sys.ts";
 
-export const WORKSPACE = "@sdrr/cli";
-export const RUNNER_GROUP = RUNNER_GROUP_NAME;
+export { EXIT, GuardRefused, HELP, MACHINE_COMMANDS, main, parseFlags, printable, UsageError, VERSION, type Io } from "./main.ts";
+export { buildAgentConfig, MACHINE_DECIDED } from "./rack.ts";
+export { realMachine, RACK_SETTINGS_FILE, type Machine } from "./machine.ts";
+export { formatDoctor, profileOf, runDoctor, type DoctorReport } from "./doctor/index.ts";
+export { realSys, type Sys } from "./sys.ts";
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = await main(process.argv.slice(2), realSys, {
+    out: (s) => process.stdout.write(s),
+    err: (s) => process.stderr.write(s),
+  });
+}

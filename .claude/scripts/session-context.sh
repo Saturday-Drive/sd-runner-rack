@@ -8,10 +8,30 @@ cd "$(dirname "$0")/../.." || exit 0
 
 echo "## sd-runner-rack session bootstrap"
 echo
-echo "Status: design phase + M2 bench harness. Hard rules: CLAUDE.md, docs/THREAT-MODEL.md, docs/CACHING.md (C1-C9)."
-echo "Kit: skills \`sdrr-rules\`, \`sdrr-bench\`, \`sdrr-docs\`; agents \`rack-security-reviewer\`, \`isolation-auditor\`,"
+
+# --- status, derived from the tree (a hard-coded "design phase" went stale once).
+# What code exists: the npm workspaces, plus the bench harness and setup.sh.
+ws=$(node -e 'try { const p = JSON.parse(require("fs").readFileSync("package.json", "utf8")); process.stdout.write((p.workspaces || []).join(" ")); } catch {}' 2>/dev/null)
+[ -d bench ] && ws="${ws:+$ws }bench(M2)"
+[ -f setup.sh ] && ws="${ws:+$ws }setup.sh"
+echo "Code: ${ws:-none found}. Package map, trust boundaries and per-area tests: skill \`sdrr-code\`."
+# How much has run for real: ticked vs all boxes in the manual checklist.
+if [ -f docs/MANUAL-CHECKLIST.md ]; then
+  done_n=$(grep -cE '^[[:space:]]*- \[[xX]\]' docs/MANUAL-CHECKLIST.md)
+  open_n=$(grep -cE '^[[:space:]]*- \[ \]' docs/MANUAL-CHECKLIST.md)
+  all_n=$((done_n + open_n))
+  if [ "$done_n" -eq 0 ]; then
+    echo "Status: tested against fakes only; nothing has run on a real machine yet (docs/MANUAL-CHECKLIST.md: 0/$all_n checks done; those steps are Nico's)."
+  else
+    echo "Status: docs/MANUAL-CHECKLIST.md: $done_n/$all_n checks done on real machines; everything else is tested against fakes only."
+  fi
+else
+  echo "Status: no docs/MANUAL-CHECKLIST.md; see docs/ROADMAP.md."
+fi
+echo "Hard rules: CLAUDE.md, docs/THREAT-MODEL.md, docs/CACHING.md (C1-C9)."
+echo "Kit: skills \`sdrr-rules\`, \`sdrr-code\`, \`sdrr-bench\`, \`sdrr-docs\`; agents \`rack-security-reviewer\`, \`isolation-auditor\`,"
 echo "\`docs-consistency\`, \`bench-analyst\`, \`supply-chain-auditor\`, \`upstream-fact-checker\`;"
-echo "commands \`/rack-review\`, \`/threat-check\`, \`/check-docs\`, \`/bench-status\`, \`/pin-check\`, \`/milestone\`, \`/s5-runbook\`."
+echo "commands \`/rack-review\`, \`/threat-check\`, \`/check-docs\`, \`/bench-status\`, \`/pin-check\`, \`/milestone\`, \`/s5-runbook\`, \`/s5-setup\`."
 echo
 
 # --- git state
@@ -54,7 +74,9 @@ fi
 [ -f HANDOFF.md ] && echo "**HANDOFF.md exists: read it first.**" && echo
 
 # --- open PRs (needs gh; silent if unavailable). timeout keeps startup fast offline.
-prs=$(timeout 6 gh pr list --repo Saturday-Drive/sd-runner-rack --state open --limit 10 \
+# SDRR_SESSION_NO_GH=1 skips the call (the kit tests use it: no network in tests).
+prs=""
+[ -z "${SDRR_SESSION_NO_GH:-}" ] && prs=$(timeout 6 gh pr list --repo Saturday-Drive/sd-runner-rack --state open --limit 10 \
       --json number,title,isDraft --jq '.[] | "- #\(.number)\(if .isDraft then " [draft]" else "" end) \(.title)"' 2>/dev/null)
 echo "### Open PRs"
 echo "${prs:-_(none, or gh unavailable)_}"
