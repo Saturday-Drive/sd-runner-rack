@@ -32,16 +32,17 @@ Layer 1 gives each job a small virtual network whose only exit is the internet. 
 | `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4` | Reserved or special-purpose ranges |
 
 **Also dropped:**
-- Container-to-container traffic (`icc: false`, plus an nftables rule).
+- Container-to-container traffic: the `bridge sdrr` table drops frames between two ports of the same bridge, and the `inet sdrr` forward chain drops routed traffic between two jobs. Docker's `icc: false` is set too, but it is **not** an enforcement layer here: the rack engine runs with `iptables: false`, so Docker installs no rules for it.
 - Traffic **from** LAN addresses **to** containers, so ICMP errors from the home router can't reveal it through `traceroute`.
 - All IPv6 inside `sdrr0`.
+- **Forwarding for anything that isn't rack traffic.** `sdrr enroll` turns on `net.ipv4.ip_forward` for the rack's NAT, so the forward chain's first rule drops every forwarded packet that neither enters nor leaves an sdrr bridge. The host doesn't become a router for the LAN. Replies to job and mirror traffic still pass, because they leave through a bridge. Tested with real packets in a namespace (`lan_to_internet`); 🔶 on s5.
 
 **Allowed:**
 - DNS, but **only to the rack DNS cache** on `sdrr-svc`. That cache forwards **only to pinned, malware-filtering public resolvers**: Quad9 (`9.9.9.9`) and Cloudflare's malware-blocking resolver (`1.1.1.2`). Never to the router, which sits on the LAN.
   - Filtering resolvers refuse known malware and mining domains, much like the `/etc/hosts` blocklist GitHub's hosted runners use against crypto-mining and malicious hosts.
   - The cache keeps answers between jobs, so fresh containers don't repeat every lookup (see [CACHING.md](CACHING.md#dns-cache-)). Jobs can only query it; it validates DNSSEC where available, and never serves local or LAN names.
   - "Only to the rack DNS cache" covers UDP and TCP port 53 and DNS-over-TLS (853). **DNS-over-HTTPS** to a public resolver is ordinary HTTPS on 443, so `lan-deny` can't block it; it can't reach LAN names either way. `github-only` mode closes it.
-- TCP and UDP to every other (public) address, so `npm ci`, `apt`, Docker Hub and similar keep working.
+- Any protocol (TCP, UDP, ICMP, ...) to every other (public) address, so `npm ci`, `apt`, Docker Hub and similar keep working. The rules filter by destination, not by protocol, apart from the DNS ports above.
 
 **Strict mode (`github-only`, planned for v2):** all container traffic goes through an egress proxy in the same Docker environment, which allows only the domains below plus the cache mirrors' upstreams. GitHub's self-hosted runner reference requires **outbound HTTPS on port 443** and at least **70 kbps** up and down. It lists these domains:
 
@@ -59,17 +60,21 @@ GitHub notes that only these names are stable, and that the `CNAME` records behi
 
 ## Layer 1: the rack network rules (Linux, the same on every host) ✅
 
-- An nftables table `inet sdrr` with a `forward` chain matching `iifname "sdrr0"`, placed before Docker's own rules (or in `DOCKER-USER`), drops the ranges above.
-- An `input` chain drops anything from `sdrr0` addressed to the host or VM itself.
+- An nftables table `inet sdrr`. Its `forward` chain (priority `filter - 10`, before any other filter) drops the ranges above for `sdrr0`, the mirror rules below for `sdrr-svc`, and every forwarded packet that touches neither bridge. Every filter rule is a `drop`; nothing in the chain is an `accept` that could skip the drops.
+- Its `input` chain drops anything from `sdrr0` **or** `sdrr-svc` addressed to the host or VM itself.
+- Its `postrouting` chain masquerades both bridges' egress. The rack engine runs with Docker's iptables management off (`iptables: false`, as Docker documents for a second daemon), so NAT is ours too.
+- A second table, `bridge sdrr`, drops frames switched between two ports of the same bridge (job to job, mirror to mirror, ARP included), whatever `br_netfilter` does. It needs the kernel's nftables bridge family (`CONFIG_NF_TABLES_BRIDGE`): a module on Ubuntu's generic kernels, missing from WSL2's. Both tables load in one atomic transaction: without the bridge family neither loads, and the agent takes no jobs.
+- The agent checks that the loaded tables are **exactly** the generated ones: every set's elements, every chain's statements in order, and no extra chain, set, map or table flag (an added `nat prerouting` chain with a `dnat` is refused).
 - The rack's Docker Engine has its own bridge, so these rules never touch the owner's other containers or traffic.
-- The agent re-applies and checks the rules before every job.
+- The agent re-applies and checks the rules before every job, and re-checks them every 15 seconds while jobs run. If they're gone or changed, it stops every job container at once and takes no job until they verify again.
 
 ## Cache mirrors (`sdrr-svc`)
 
 The cache mirrors ([CACHING.md](CACHING.md)) sit on their own bridge, `sdrr-svc`:
 - **Jobs → mirrors:** only the listed mirror ports, plus port 53 on the rack DNS cache.
 - **Mirrors → jobs:** dropped.
-- **Mirrors → internet:** only their fixed upstream hosts, with the full blocked-ranges list above still applied.
+- **Mirrors → internet:** any public address, with the full blocked-ranges list above still applied. "Only their fixed upstream hosts" is enforced by **each mirror's own config** (its upstreams are pinned there), not by nftables: upstream CDNs don't have stable IP addresses. Filtering by name needs the egress proxy (`github-only`).
+- **Mirrors → other mirrors:** dropped, the DNS cache included. Mirrors resolve names through the pinned public resolvers directly.
 
 So a mirror can't be used as a proxy into the LAN, even if a job finds a bug in it.
 
@@ -88,7 +93,10 @@ So a mirror can't be used as a proxy into the LAN, even if a job finds a bug in 
 
 ## Known gaps
 
-- ⚠️ **Hairpin NAT through the home router.** The home's own public IP is a public address, so `lan-deny` allows it. A router with NAT loopback could then pass a job's connection to that IP on to a port-forwarded LAN service or to its own admin page. Not yet blocked or tested. Planned fix: record the public IP at enrollment (and when it changes), block it for `sdrr0`, and add a self-test probe.
+- 🔶 **Hairpin NAT through the home router.** The home's own public IP is a public address, so `lan-deny` alone allows it. A router with NAT loopback could then pass a job's connection to that IP on to a port-forwarded LAN service or to its own admin page. The addresses in `network.wan4` (agent.json) are now dropped for both bridges, and the self-test probes each one (`tcp:wan4:<ip>`, with a host control through the router). Tested with real packets in a namespace; 🔶 until tested on s5.
+  - ⚠️ Still a gap: `wan4` is filled **by hand**. Enroll doesn't record the public IP, and the agent doesn't follow a changed one, because finding it needs a lookup on a third-party service, which v1 doesn't do. An empty or stale `wan4` leaves the hole open.
+- 🔶 **Docker's embedded DNS on `sdrr0`.** On a user-defined bridge, Docker's embedded DNS (`127.0.0.11`) answers container names, so a job might resolve its siblings' names and addresses (traffic to them is still dropped). The self-test now tries to resolve its own container name and every live job's (`dns_container_name:*`), and any answer fails the machine. Whether gVisor or Kata containers reach the embedded DNS at all is checked on s5 (manual checklist).
+- ⚠️ **The forward drop applies to the owner's own forwarding too.** With the rack enrolled, the host forwards only rack traffic: an owner's system Docker containers, VMs (libvirt), or a Tailscale/WireGuard subnet router on the same machine lose forwarded connectivity. Rack machines are meant to be spare machines; record it on s5 if it bites (manual checklist step 4).
 - ⚠️ **Jobs that use Docker themselves** (`services:`, `container:`, `docker build`) are **not supported in v1**. Giving a job a Docker daemon safely needs a VM per job. If M2 picks the micro-VM runtime, this becomes possible in v1.1.
 
 ## What isolation does *not* cover
