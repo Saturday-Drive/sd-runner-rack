@@ -456,15 +456,17 @@ for (const [code, status] of [["unauthorized", 401], ["forbidden", 403]] as cons
     assert.deepEqual((await agent.slotOnce(0, 0)).outcome, { kind: "paused" });
     assert.deepEqual((await agent.slotOnce(1, 0)).outcome, { kind: "paused" });
     assert.deepEqual(jitCalls, [0]);
-    // Reported: status file and heartbeat.
+    // Reported: status file and heartbeat detail.
     const st = statuses.at(-1)!;
-    assert.equal(st.health, "unhealthy");
     assert.equal(st.paused, true);
     assert.ok(st.problems.some((p) => new RegExp(`refused this machine \\(${code}\\)`).test(p)), JSON.stringify(st.problems));
     await agent.heartbeatOnce(); // same status: the refusal stands
     assert.ok(agent.brokerRefusal);
-    assert.equal(beats.at(-1)!.healthy, false);
     assert.match(beats.at(-1)!.detail, new RegExp(code));
+    // ...but it isn't a health problem: reporting unhealthy would make the
+    // broker refuse /jit for THAT, and the two would hold each other up forever.
+    assert.equal(beats.at(-1)!.healthy, true);
+    assert.equal(st.health, "healthy");
     // A changed status lifts it.
     answer = { status: "unhealthy", paused_by_watchdog: false };
     await agent.heartbeatOnce();

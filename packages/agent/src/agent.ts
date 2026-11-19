@@ -132,17 +132,25 @@ export class Agent {
    * Kept apart from lastProblems, which another slot's outcome may reset.
    */
   brokerRefusal: { reason: string; status: string | null } | null = null;
+  /** Mirrors the quota watchdog had to stop (mirror name -> why). Jobs use the public registries meanwhile. */
+  readonly mirrorNotes = new Map<string, string>();
 
-  /** Everything to report: the last slot problems plus a standing broker refusal. */
+  /**
+   * Everything to report (status file, heartbeat detail): the machine's own
+   * problems, then notices that are NOT about its health: a standing broker
+   * refusal and stopped mirrors. Only lastProblems decide `healthy`: if a
+   * refusal counted, the broker would mark the machine unhealthy, refuse
+   * /jit for that, and the two would hold each other up forever.
+   */
   problems(): string[] {
-    return this.brokerRefusal ? [...this.lastProblems, this.brokerRefusal.reason] : this.lastProblems;
+    return [...this.lastProblems, ...(this.brokerRefusal ? [this.brokerRefusal.reason] : []), ...this.mirrorNotes.values()];
   }
 
   status(): Status {
     const problems = this.problems();
     return {
       schema: 1, updated_at: new Date(this.d.now()).toISOString(), machine_id: this.o.machineId,
-      health: problems.length ? "unhealthy" : this.isolation === "ok" ? "healthy" : "starting",
+      health: this.lastProblems.length ? "unhealthy" : this.isolation === "ok" ? "healthy" : "starting",
       isolation: this.isolation, problems: problems.map((p) => printable(p, 300)),
       paused: this.d.isPaused() || this.brokerHold !== null || this.brokerRefusal !== null, broker_status: this.brokerStatus,
       runtime: this.o.config.runtime, flavors: this.d.images.readyFlavors(), slots: this.slots,
@@ -160,11 +168,10 @@ export class Agent {
   /** One heartbeat; updates the broker hold. Returns the answer, or null when the broker is unreachable. */
   async heartbeatOnce(): Promise<HeartbeatResponse | null> {
     try {
-      const problems = this.problems();
       const r = await this.d.heartbeat({
-        healthy: problems.length === 0 && this.isolation === "ok",
+        healthy: this.lastProblems.length === 0 && this.isolation === "ok",
         isolation: this.isolation === "ok" ? "ok" : "failed",
-        detail: printable(problems.join("; "), 500),
+        detail: printable(this.problems().join("; "), 500),
         runner_version: this.o.runnerVersion,
         flavors: this.d.images.readyFlavors(),
       });
