@@ -4,13 +4,21 @@
  * Exit codes, stable for scripts and for the agent:
  *   0  success (doctor: the machine is ready)
  *   1  the command ran and found a problem (doctor: not ready), or failed
- *   2  usage error, or a command not implemented in this build
- *   3  refused by a safety guard (scan/enroll without a person at a terminal)
+ *   2  usage error
+ *   3  refused by a safety guard: scan/enroll without a person at a
+ *      terminal or inside CI, a machine-changing command without root, or
+ *      enroll stopped before registering (cancelled, self-test failed)
  */
 
+import { EnrollRefused } from "@sdrr/agent";
+import { printable as clean } from "@sdrr/isolation";
 import { formatReport, RefusedError, scan } from "@sdrr/scanner";
+import { cacheCmd, enrollCmd, isolateCmd, pauseCmd, removeCmd, resumeCmd, statusCmd } from "./commands.ts";
 import { formatDoctor, profileOf, runDoctor } from "./doctor/index.ts";
+import { GuardRefused, UsageError, parseFlags } from "./flags.ts";
 import type { Sys } from "./sys.ts";
+
+export { GuardRefused, UsageError, parseFlags };
 
 export const VERSION = "0.0.0";
 
@@ -21,8 +29,10 @@ export interface Io {
   err: (s: string) => void;
 }
 
-/** Commands other milestones wire up; until then they say so and exit 2. */
-export const NOT_YET = ["enroll", "status", "pause", "resume", "remove", "isolate", "cache"] as const;
+/** The commands that act on this machine through @sdrr/agent (commands.ts). */
+export const MACHINE_COMMANDS = {
+  enroll: enrollCmd, status: statusCmd, pause: pauseCmd, resume: resumeCmd, remove: removeCmd, isolate: isolateCmd, cache: cacheCmd,
+} as const;
 
 export const HELP = `sdrr ${VERSION}: pool spare machines into the sd-runner-rack.
 
@@ -41,33 +51,30 @@ Commands:
               --concurrency <n> parallel connects (default 64)
               --no-names        skip reverse DNS and mDNS names
               --json            machine-readable report
-  enroll, status, pause, resume, remove, isolate --test, cache purge
-            Planned (docs/INSTALL.md); not in this build yet.
+  enroll    Add THIS machine to the rack (sudo; only a person at a terminal,
+            never in CI; there is no --yes). Runs doctor, shows what it will
+            install and asks you to confirm, installs it, runs the full
+            isolation self-test, then you sign in to GitHub. The machine
+            then waits for a rack admin's approval.
+  status    Health, isolation, approval, current jobs (no sudo needed).
+              --json      machine-readable
+  pause     Finish the current job, then take no more (sudo).
+  resume    Take jobs again (sudo).
+  remove    Revoke this machine with the broker (its runners are deleted
+            from GitHub) and undo everything enroll installed (sudo).
+            Exit 1 if anything couldn't be undone.
+  isolate --test
+            Verify the loaded isolation rules and run the full discovery
+            self-test in a job container (sudo; changes nothing).
+  cache purge
+            Wipe every mirror's cached data and restart it empty (sudo).
 
   --help, -h     this help
   --version, -v  print the version
 
-Exit codes: 0 ok, 1 problem found, 2 usage error, 3 refused by a safety guard.
+Exit codes: 0 ok, 1 problem found (or failed), 2 usage error,
+3 refused by a safety guard (no terminal, CI, not root, enroll stopped).
 `;
-
-class UsageError extends Error {}
-
-/** Parse flags for one command: booleans and "--name value" pairs, nothing else. */
-export function parseFlags(args: string[], booleans: string[], valued: string[] = []): Record<string, string | true> {
-  const out: Record<string, string | true> = {};
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    const name = a.replace(/^--/, "");
-    if (!a.startsWith("--")) throw new UsageError(`unexpected argument: ${a}`);
-    if (booleans.includes(name)) out[name] = true;
-    else if (valued.includes(name)) {
-      const v = args[++i];
-      if (v === undefined || v.startsWith("--")) throw new UsageError(`--${name} needs a value`);
-      out[name] = v;
-    } else throw new UsageError(`unknown option for this command: ${a}`);
-  }
-  return out;
-}
 
 function positiveInt(v: string | true | undefined, name: string, max: number): number | undefined {
   if (v === undefined) return undefined;
@@ -114,22 +121,27 @@ export async function main(argv: string[], sys: Sys, io: Io): Promise<number> {
       io.out(f.json ? `${JSON.stringify(report, null, 2)}\n` : `${formatReport(report)}\n`);
       return EXIT.ok;
     }
-    if ((NOT_YET as readonly string[]).includes(cmd)) {
-      io.err(`sdrr ${cmd}: not implemented yet in this build (see docs/ROADMAP.md).\n`);
-      return EXIT.usage;
+    if (Object.hasOwn(MACHINE_COMMANDS, cmd)) {
+      return await MACHINE_COMMANDS[cmd as keyof typeof MACHINE_COMMANDS](rest, sys, io, HELP);
     }
     io.err(`sdrr: unknown command '${printable(cmd)}'. Run \`sdrr --help\`.\n`);
     return EXIT.usage;
   } catch (e) {
+    // Messages can carry text from GitHub, the broker or a job: made printable before the terminal.
+    const msg = clean(String((e as Error)?.message ?? e), 4000);
     if (e instanceof RefusedError) {
-      io.err(`${e.message}\n`);
+      io.err(`${msg}\n`);
+      return EXIT.refused;
+    }
+    if (e instanceof EnrollRefused || e instanceof GuardRefused) {
+      io.err(`sdrr ${cmd}: ${msg}\n`);
       return EXIT.refused;
     }
     if (e instanceof UsageError) {
-      io.err(`sdrr ${cmd}: ${e.message}. Run \`sdrr --help\`.\n`);
+      io.err(`sdrr ${cmd}: ${msg}. Run \`sdrr --help\`.\n`);
       return EXIT.usage;
     }
-    io.err(`sdrr ${cmd}: ${(e as Error).message}\n`);
+    io.err(`sdrr ${cmd}: ${msg}\n`);
     return EXIT.problem;
   }
 }

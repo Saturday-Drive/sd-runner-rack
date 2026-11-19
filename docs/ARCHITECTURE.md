@@ -6,7 +6,7 @@
 
 | Component | Runs where | Privilege | Job |
 |-----------|-----------|-----------|-----|
-| **`sdrr` CLI** | Any teammate machine | The person who runs it (enroll asks for elevation) | `doctor`, `scan`, `enroll`, `status`, `pause`, `resume`, `remove`, `isolate --test` |
+| **`sdrr` CLI** | Any teammate machine | The person who runs it (enroll asks for elevation) | `doctor`, `scan`, `enroll`, `status`, `pause`, `resume`, `remove`, `isolate --test`, `cache purge` |
 | **`sdrr agent`** | Each enrolled machine | root (systemd); on v1.1 hosts, a LaunchDaemon or SYSTEM service | Keeps the firewall rules in place, asks the broker for JIT configs, starts one runner in a fresh sandbox, wipes it, repeats |
 | **Rack Docker Engine** | The Ubuntu host, or inside the rack VM | A separate instance with a root-only socket | Runs the job containers on bridge `sdrr0` |
 | **Rack VM** (v1.1, macOS and Windows only) | Lima (macOS) or Hyper-V (Windows) | A Linux VM owned by the agent; no shared folders | Hosts the rack Docker Engine; rebuilt weekly |

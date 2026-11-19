@@ -12,6 +12,7 @@ import { closeSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, 
 import { arch, cpus, hostname, release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { realDeps, run, type Run, type ScanDeps } from "@sdrr/scanner";
+import { realMachine, type Machine } from "./machine.ts";
 
 export interface Sys {
   platform: NodeJS.Platform;
@@ -37,6 +38,8 @@ export interface Sys {
   now: () => Date;
   /** The scanner's view of the host, for `sdrr scan`. */
   scan: ScanDeps;
+  /** The agent-side doors for enroll, status, pause, resume, remove, isolate --test, cache purge. */
+  machine: Machine;
 }
 
 export function benchCpu(ms: number): number {
@@ -124,6 +127,7 @@ export const realSys: Sys = {
   benchNet,
   now: () => new Date(),
   scan: realDeps,
+  machine: realMachine(),
 };
 
 /** Where doctor writes its disk-benchmark file: /var/tmp lives on the work disk, unlike a tmpfs /tmp. */

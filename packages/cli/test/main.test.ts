@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { EXIT, HELP, main, NOT_YET, parseFlags, printable, VERSION } from "../src/index.ts";
+import { EXIT, HELP, MACHINE_COMMANDS, main, parseFlags, printable, VERSION } from "../src/index.ts";
 import { fakeDeps } from "../../scanner/test/helpers.ts";
 import { s5Like, wslDev } from "./helpers.ts";
 
@@ -35,13 +35,11 @@ test("unknown command: exit 2, control characters never echoed", async () => {
   assert.equal(printable("a\x1bb\x07c\x9b"), "a?b?c?");
 });
 
-test("every not-yet command says so and exits 2", async () => {
-  assert.deepEqual([...NOT_YET], ["enroll", "status", "pause", "resume", "remove", "isolate", "cache"]);
-  for (const cmd of NOT_YET) {
-    const r = await call([cmd, "--test"]);
-    assert.equal(r.code, EXIT.usage, cmd);
-    assert.match(r.err, new RegExp(`sdrr ${cmd}: not implemented yet in this build`));
-    assert.equal(r.out, "");
+test("every machine command is wired (nothing says \"not implemented\" any more)", async () => {
+  assert.deepEqual(Object.keys(MACHINE_COMMANDS), ["enroll", "status", "pause", "resume", "remove", "isolate", "cache"]);
+  for (const cmd of Object.keys(MACHINE_COMMANDS)) {
+    assert.match(HELP, new RegExp(`^  ${cmd} `, "m"), `${cmd} is in --help`);
+    assert.doesNotMatch(HELP, /not in this build/);
   }
 });
 
@@ -125,8 +123,26 @@ test("real binary: scan refuses without a TTY, and in CI (exit 3)", () => {
   assert.match(ci.stderr, /refuses to run in CI/);
 });
 
-test("real binary: not-yet commands exit 2", () => {
+test("real binary: enroll refuses without a TTY (exit 3), and --yes doesn't exist (exit 2)", () => {
   const r = sdrr(["enroll"]);
-  assert.equal(r.status, 2);
-  assert.match(r.stderr, /not implemented yet/);
+  assert.equal(r.status, 3);
+  assert.match(r.stderr, /not running in a terminal/);
+  const ci = sdrr(["enroll"], { CI: "true" });
+  assert.equal(ci.status, 3);
+  assert.match(ci.stderr, /CI is set/);
+  const yes = sdrr(["enroll", "--yes"]);
+  assert.equal(yes.status, 2);
+  assert.match(yes.stderr, /a person confirms enrollment at the terminal/);
+});
+
+test("real binary: the root-only commands refuse without root (exit 3); status runs without root", () => {
+  if (process.getuid?.() === 0) return; // only meaningful as a normal user
+  for (const args of [["pause"], ["resume"], ["remove"], ["isolate", "--test"], ["cache", "purge"]]) {
+    const r = sdrr(args);
+    assert.equal(r.status, 3, args.join(" "));
+    assert.match(r.stderr, /run it as root/);
+  }
+  const st = sdrr(["status", "--json"]);
+  assert.ok(st.status === 0 || st.status === 1, st.stderr);
+  assert.equal(typeof JSON.parse(st.stdout).enrolled, "boolean");
 });

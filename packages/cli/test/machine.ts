@@ -1,0 +1,120 @@
+/**
+ * A fake machine for the machine commands (enroll, status, pause, resume,
+ * remove, isolate --test, cache purge): a temp dir as the filesystem root,
+ * the agent's fake rack host for nft/docker (real verifier, real probe logic
+ * on an isolated fake network: packages/agent/test/fakehost.ts), and
+ * scripted answers for everything else. Nothing touches the real system.
+ *
+ * The install steps are the REAL dirs, probe and agent steps plus a small
+ * engine step that writes the rack engine's daemon.json, so remove has real
+ * undo actions to replay; the heavy apt/runtime steps are covered by the
+ * agent's install.test.ts.
+ */
+
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { ENGINE_CONFIG_FILE, rackDaemonConfig, type HostFacts } from "@sdrr/isolation";
+import { agentStep, dirsStep, pathsUnder, probeStep, type EnrollProbes, type Exec, type FetchLike, type Step } from "@sdrr/agent";
+import { PROBE_DIR } from "@sdrr/isolation";
+import { BASE_IMAGE, NODE_IMAGE, fakeHost, type HostKnobs } from "../../agent/test/fakehost.ts";
+import type { Call } from "../../agent/test/helpers.ts";
+import type { Machine } from "../src/machine.ts";
+import { MIRRORS } from "../../isolation/test/fixtures.ts";
+
+/** A person at a terminal, as root, outside CI. */
+export const PERSON: EnrollProbes = { stdinIsTTY: true, stdoutIsTTY: true, env: { HOME: "/root" }, uid: 0 };
+
+export const BROKER = "https://broker.test";
+
+/** config/rack.json for tests: the isolation fixtures' networks (so the captured nft listing verifies). */
+export function rackSettings(over: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    broker_url: BROKER, runtime: "gvisor", images: { base: BASE_IMAGE, node: NODE_IMAGE },
+    runner_version: "2.338.2", runner_deadline: null, probe_node: "/usr/local/bin/node",
+    network: { job_subnet: "10.213.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9", "1.1.1.2"], wan4: ["203.0.113.99"] },
+    mirrors: MIRRORS, limits: { memory: "auto", cpus: "auto", pids: 4096, reserve_gib: 1.5 }, disk_floor_gib: 10, job_max_hours: 6,
+    ...over,
+  });
+}
+
+export const HOST_FACTS: HostFacts = {
+  gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: "192.168.77.20", lanHosts: [], sweep: [], hostMacs: [],
+  hostIps: ["192.168.77.20"], hostKernel: "6.18.0-host", lanNames: ["s5"], wan4: ["203.0.113.99"],
+};
+
+/** The rack engine step, cut down: its daemon.json (what preflight's engine check reads), undone by remove. */
+export const engineStep: Step = {
+  id: "engine", title: "Start the rack's own Docker Engine (test: daemon.json only)",
+  async apply(ctx) {
+    const p = join(ctx.root, ENGINE_CONFIG_FILE);
+    mkdirSync(join(p, ".."), { recursive: true });
+    writeFileSync(p, JSON.stringify(rackDaemonConfig({ runtime: "gvisor", paths: { runsc: "/opt/sdrr/runtimes/gvisor/runsc" } })));
+    return [{ op: "rm", path: ENGINE_CONFIG_FILE }, { op: "cmd", cmd: "systemctl", args: ["disable", "--now", "sdrr-docker.service"], tolerate: true }];
+  },
+};
+
+export const TEST_STEPS: readonly Step[] = [dirsStep, engineStep, probeStep, agentStep];
+
+/**
+ * The fake rack host (nft + docker, from the agent's tests) plus systemctl,
+ * which always succeeds. Every call is recorded in `calls`.
+ */
+export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: number; stdout?: string; stderr?: string } | undefined = () => undefined) {
+  const host = fakeHost(k);
+  const inner = host.exec.run.bind(host.exec);
+  const exec: Exec & { calls: Call[] } = {
+    calls: host.exec.calls,
+    async run(cmd, args, opts) {
+      const x = extra({ cmd, args: [...args], opts });
+      if (x) { host.exec.calls.push({ cmd, args: [...args], opts }); return { code: x.code ?? 0, stdout: x.stdout ?? "", stderr: x.stderr ?? "" }; }
+      if (cmd === "systemctl") { host.exec.calls.push({ cmd, args: [...args], opts }); return { code: 0, stdout: "", stderr: "" }; }
+      return inner(cmd, args, opts);
+    },
+  };
+  return { exec, host };
+}
+
+/** A scripted broker + GitHub device flow, for command tests that don't need the real broker (the e2e test does). */
+export function scriptedWeb(over: { finish?: { status: number; body: unknown }; revoke?: { status: number; body: unknown } } = {}) {
+  const seen: Array<{ url: string; headers: Record<string, string>; body: string | undefined }> = [];
+  const tokens: Array<Record<string, unknown>> = [{ error: "authorization_pending" }, { access_token: "gho_scripted_user_token" }];
+  const fetch: FetchLike = async (url, init) => {
+    seen.push({ url, headers: init.headers, body: init.body });
+    const reply = (status: number, b: unknown) => ({ status, text: async () => JSON.stringify(b) });
+    if (url === "https://github.com/login/device/code") return reply(200, { device_code: "dc", user_code: "WDJB-MJHT", verification_uri: "https://github.com/login/device", interval: 5, expires_in: 900 });
+    if (url === "https://github.com/login/oauth/access_token") return reply(200, tokens.shift() ?? { error: "expired_token" });
+    if (url === `${BROKER}/enroll/start`) return reply(201, { enrollment_id: "enroll-id-0123456789", machine_id: "abcdefghij", github_client_id: "Iv1.abc123", expires_at: "2026-11-19T11:00:00Z" });
+    if (url === `${BROKER}/enroll/finish`) return over.finish ? reply(over.finish.status, over.finish.body) : reply(201, { machine_id: "abcdefghij", owner: "nico", status: "pending" });
+    if (url === `${BROKER}/machines/abcdefghij/revoke`) return over.revoke ? reply(over.revoke.status, over.revoke.body) : reply(200, { machine_id: "abcdefghij", status: "revoked", runners_deleted: 1 });
+    return reply(404, { error: "not_found", message: url });
+  };
+  return { fetch, seen };
+}
+
+export interface FakeMachineOptions extends Partial<Machine> {
+  knobs?: HostKnobs;
+  extraExec?: Parameters<typeof machineExec>[1];
+  answers?: Array<string | null>;
+}
+
+/** A Machine under `root`, root user, a person at the terminal who answers `answers` in turn. */
+export function fakeMachine(root: string, o: FakeMachineOptions = {}): Machine & { asked: string[]; logs: string[]; exec: Exec & { calls: Call[] } } {
+  const { knobs, extraExec, answers = ["yes"], ...over } = o;
+  const { exec } = machineExec(knobs, extraExec);
+  const asked: string[] = [];
+  const logs: string[] = [];
+  const queue = [...answers];
+  const m = {
+    root, paths: pathsUnder(root), exec, fetch: scriptedWeb().fetch,
+    uid: () => 0, enrollProbes: PERSON,
+    ask: async (q: string) => { asked.push(q); return queue.length ? queue.shift()! : null; },
+    sleep: async () => undefined, now: () => new Date("2026-11-19T10:00:00Z"), log: (s: string) => { logs.push(s); },
+    rackSettings: () => rackSettings(), readable: () => true, keyStat: () => ({ mode: 0o100600, uid: 0 }),
+    controls: async (_ip: string, ports?: readonly number[]) => (ports ? [...ports].slice(0, 1) : [22]),
+    hostFacts: async () => HOST_FACTS, chown: null, memTotalGib: 7.1, cpuCount: 4,
+    probeSource: PROBE_DIR, agentExecStart: "/usr/bin/node /opt/sdrr/agent/main.ts", steps: TEST_STEPS,
+    asked, logs,
+    ...over,
+  };
+  return m as Machine & { asked: string[]; logs: string[]; exec: Exec & { calls: Call[] } };
+}
