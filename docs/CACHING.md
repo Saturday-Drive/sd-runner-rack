@@ -32,7 +32,7 @@ This repo's CI builds, signs and publishes a few **image flavors**:
 |--------|-------------------|-------|
 | `base` | git, curl, jq, build-essential, Node LTS, Python 3 | (default) |
 | `node` | base + pnpm, yarn, Playwright browsers | `img-node` |
-| `php` | base + PHP 8.x, Composer, common extensions | `img-php` |
+| `php` | node + PHP 8.0, 8.1, 8.2, 8.3 (default), 8.4 and 8.5 side by side at `/opt/php/<ver>/bin/php`, each with mbstring, xml/dom, curl, zip, gd, intl, sodium, mysqli, pdo_mysql, bcmath, sqlite3, plus Xdebug and pcov installed but off; Composer 2, wp-cli, zip, rsync, svn. Details in [WP-TESTING.md](WP-TESTING.md#23-the-image-a-php-flavor-that-already-has-every-version) | `img-php` |
 | `android` | base + JDK 17/21, Android SDK command-line tools, Gradle | `img-android` |
 
 Images are pinned by digest, and every machine pre-pulls them. A machine advertises a flavor label only when it has that image locally. Images are rebuilt weekly for security patches, **and immediately when GitHub releases a new runner version**: runners more than 63 days behind stop receiving jobs (see [ARCHITECTURE.md](ARCHITECTURE.md#runner-version-lifecycle)).

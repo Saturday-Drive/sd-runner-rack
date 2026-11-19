@@ -99,6 +99,66 @@ expect_fail "composer: tampered phar" "BAD or unverifiable signature" comp_run "
 CSUM="$(mk_composer release)"
 expect_fail "composer: pin mismatch" "sha256 mismatch" comp_run "$T/cdist-release" "$(printf 'd%.0s' {1..64})" "$T/release.asc"
 
+# --- a fake wp-cli release laid out like github.com/wp-cli/wp-cli/releases/download/v<v>/
+WV=9.9.9
+mk_wpcli() { # <signing key> -> prints the phar's sha256
+	local dist="$T/wdist-$1" f="wp-cli-$WV.phar"; rm -rf "$dist"; mkdir -p "$dist/v$WV"
+	printf '<?php echo "fake wp-cli";\n' > "$dist/v$WV/$f"
+	sign_armor "$1" "$dist/v$WV/$f" "$dist/v$WV/$f.asc"
+	sha512sum "$dist/v$WV/$f" | awk '{print $1}' > "$dist/v$WV/$f.sha512"
+	sha256sum "$dist/v$WV/$f" | awk '{print $1}'
+}
+wp_run() { SDRR_WPCLI_DIST="file://$1" bash "$SCRIPT" wpcli "$WV" "$2" "$3" "$T/release.fpr" "$T/out-wp"; }
+WSUM="$(mk_wpcli release)"
+expect_ok   "wpcli: good release" wp_run "$T/wdist-release" "$WSUM" "$T/release.asc"
+[ -x "$T/out-wp" ] && grep -q 'fake wp-cli' "$T/out-wp" && ok || bad "wpcli: not installed executable"
+RWSUM="$(mk_wpcli rogue)"
+expect_fail "wpcli: signer not pinned" "is not in the pinned list" wp_run "$T/wdist-rogue" "$RWSUM" "$T/both.asc"
+expect_fail "wpcli: unknown signer" "BAD or unverifiable signature" wp_run "$T/wdist-rogue" "$RWSUM" "$T/release.asc"
+WSUM="$(mk_wpcli release)"
+printf 'tampered' >> "$T/wdist-release/v$WV/wp-cli-$WV.phar"
+expect_fail "wpcli: tampered phar" "BAD or unverifiable signature" wp_run "$T/wdist-release" "$WSUM" "$T/release.asc"
+# The signature is fine but the published .sha512 disagrees (or isn't a digest).
+WSUM="$(mk_wpcli release)"
+printf '%s\n' "$(printf 'e%.0s' {1..128})" > "$T/wdist-release/v$WV/wp-cli-$WV.phar.sha512"
+expect_fail "wpcli: published sha512 mismatch" "sha512 mismatch" wp_run "$T/wdist-release" "$WSUM" "$T/release.asc"
+printf 'not-a-digest\n' > "$T/wdist-release/v$WV/wp-cli-$WV.phar.sha512"
+expect_fail "wpcli: published sha512 malformed" "not a SHA-512 digest" wp_run "$T/wdist-release" "$WSUM" "$T/release.asc"
+rm "$T/wdist-release/v$WV/wp-cli-$WV.phar.sha512"
+expect_fail "wpcli: no published sha512" "" wp_run "$T/wdist-release" "$WSUM" "$T/release.asc"
+WSUM="$(mk_wpcli release)"
+expect_fail "wpcli: pin mismatch" "sha256 mismatch" wp_run "$T/wdist-release" "$(printf 'f%.0s' {1..64})" "$T/release.asc"
+expect_fail "wpcli: bad version" "bad wp-cli version" bash "$SCRIPT" wpcli v2.12.0 "$WSUM" "$T/release.asc" "$T/release.fpr" "$T/o"
+expect_fail "wpcli: short sha" "64 hex" bash "$SCRIPT" wpcli "$WV" abc "$T/release.asc" "$T/release.fpr" "$T/o"
+expect_fail "wpcli: plain http refused" "refusing non-HTTPS" \
+	env SDRR_WPCLI_DIST="http://wp.example" bash "$SCRIPT" wpcli "$WV" "$WSUM" "$T/release.asc" "$T/release.fpr" "$T/o"
+
+# --- apt keys: only the exact pinned key becomes a keyring.
+akey() { bash "$SCRIPT" aptkey "$1" "$2" "$T/apt/out.gpg"; }
+rm -rf "$T/apt"
+expect_ok   "aptkey: pinned key" akey "$T/release.asc" "$T/release.fpr"
+# The keyring written is binary, holds the pinned key and nothing else.
+if [ -s "$T/apt/out.gpg" ] && ! grep -q 'BEGIN PGP' "$T/apt/out.gpg" \
+	&& [ "$(gpg --show-keys --with-colons "$T/apt/out.gpg" 2>/dev/null | awk -F: '/^pub:/{p=1;next} /^fpr:/&&p{print $10;p=0}')" = "$(cat "$T/release.fpr")" ]; then ok
+else bad "aptkey: keyring isn't exactly the pinned key"; fi
+rm -rf "$T/apt"
+expect_fail "aptkey: other key" "is not the pinned" akey "$T/rogue.asc" "$T/release.fpr"
+[ ! -e "$T/apt/out.gpg" ] && ok || bad "aptkey: wrote a keyring for the wrong key"
+expect_fail "aptkey: extra key in the file" "exactly one primary key, found 2" akey "$T/both.asc" "$T/release.fpr"
+printf 'not a key\n' > "$T/junk.asc"
+expect_fail "aptkey: not a key" "apt key" akey "$T/junk.asc" "$T/release.fpr"
+expect_fail "aptkey: missing key file" "missing" akey "$T/nope.asc" "$T/release.fpr"
+printf 'abc\n' > "$T/short.fpr"
+expect_fail "aptkey: malformed pin" "40 upper-case hex" akey "$T/release.asc" "$T/short.fpr"
+# An expired key with the right fingerprint is still refused.
+EXP_HOME="$T/gpg-expired"; mkdir -m 700 "$EXP_HOME"
+gpg --homedir "$EXP_HOME" --batch --quiet --passphrase '' --faked-system-time 20200101T000000 \
+	--quick-gen-key "expired <expired@test.invalid>" ed25519 sign 2020-01-02 2>/dev/null
+gpg --homedir "$EXP_HOME" --batch --armor --export > "$T/expired.asc"
+gpg --homedir "$EXP_HOME" --with-colons --list-keys 2>/dev/null | awk -F: '/^fpr/{print $10; exit}' > "$T/expired.fpr"
+expect_fail "aptkey: expired key" "expired or revoked" akey "$T/expired.asc" "$T/expired.fpr"
+expect_fail "aptkey: usage" "usage" bash "$SCRIPT" aptkey "$T/release.asc"
+
 # --- the committed keyrings: every pinned fingerprint is in its keyring, valid, not expired.
 check_keyring() { # <asc> <fingerprint list>
 	local home="$T/kr-$(basename "$1")"; mkdir -m 700 "$home"
@@ -114,6 +174,11 @@ check_keyring() { # <asc> <fingerprint list>
 }
 check_keyring "$HERE/keys/nodejs-release-keys.asc" "$HERE/keys/nodejs-release-keys.fingerprints"
 check_keyring "$HERE/keys/composer-release-key.asc" "$HERE/keys/composer-release-key.fingerprint"
+check_keyring "$HERE/keys/wp-cli-release-key.asc" "$HERE/keys/wp-cli-release-key.fingerprint"
+check_keyring "$HERE/keys/ondrej-php-ppa-key.asc" "$HERE/keys/ondrej-php-ppa-key.fingerprint"
+# The committed PPA key passes the same check the build runs.
+rm -rf "$T/apt"
+expect_ok "aptkey: committed PPA key" akey "$HERE/keys/ondrej-php-ppa-key.asc" "$HERE/keys/ondrej-php-ppa-key.fingerprint"
 
 echo "passed $pass, failed $fail"
 [ "$fail" = 0 ]
