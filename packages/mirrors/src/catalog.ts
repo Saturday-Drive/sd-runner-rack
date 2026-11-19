@@ -85,13 +85,10 @@ export interface MirrorSpec {
 const GiB = 1024 ** 3;
 
 export const VERDACCIO_IMAGE = {
-  ref: "verdaccio/verdaccio:7.1.2",
-  // 7.1.2 released 2026-11-18 (github.com/verdaccio/verdaccio/releases); index
-  // digest from the Docker Hub registry manifest for verdaccio/verdaccio:7.1.2
-  // (checked 2026-11-19). 7.1 only adds opt-in keys (flags.signatures,
-  // flags.tarballMetadata, tarball_metadata), all off by default; configs.ts
-  // sets none of them, and every key it does set is unchanged.
-  digest: "sha256:4addf64c2fd5f86e963444e8a482d7cd20cd2243e01470d548bdb23d0cd609de",
+  ref: "verdaccio/verdaccio:7.0.2",
+  // 7.0.2 released 2026-10-26 (github.com/verdaccio/verdaccio/releases); index
+  // digest from `docker buildx imagetools inspect verdaccio/verdaccio:7.0.2`.
+  digest: "sha256:5623458a61100ff2c89526752e8ea2db58ae2d494fa202c18bf4a508ec46892c",
 };
 export const PROXPI_IMAGE = {
   ref: "epicwink/proxpi:1.3.1",

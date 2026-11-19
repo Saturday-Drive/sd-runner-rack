@@ -4,7 +4,7 @@ import { daemonConfigProblems, engineInfoProblems, networkCreateArgs, networkPro
 import { RACK_RUNTIMES, RuntimeRefused, assertRackRuntime, isRuncName } from "../src/runtime.ts";
 import { printable } from "../src/printable.ts";
 
-const PATHS = { runsc: "/opt/sdrr/runtimes/gvisor-20261116/runsc", kataShim: "/opt/sdrr/runtimes/kata-3.32.0/bin/containerd-shim-kata-v2", kataConfigDir: "/opt/sdrr/runtimes/kata-3.32.0/share/defaults/kata-containers" };
+const PATHS = { runsc: "/opt/sdrr/runtimes/gvisor-20261102/runsc", kataShim: "/opt/sdrr/runtimes/kata-3.32.0/bin/containerd-shim-kata-v2", kataConfigDir: "/opt/sdrr/runtimes/kata-3.32.0/share/defaults/kata-containers" };
 
 test("runtimes: only gvisor / kata-qemu / kata-clh; runc refused in every spelling", () => {
   assert.deepEqual([...RACK_RUNTIMES], ["gvisor", "kata-qemu", "kata-clh"]);

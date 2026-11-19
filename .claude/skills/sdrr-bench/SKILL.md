@@ -12,7 +12,7 @@ Spec: `docs/TEST-PLAN-M2.md`. Code: `bench/` — TypeScript run directly by Node
 - `container/runsteps.ts` (runs workload steps inside the job container), `container/selftest.ts` (W6 discovery self-test, inside the container). Run as `/opt/node22/bin/node /bench/<name>.ts`; only `container/` is mounted (read-only), so they're standalone.
 - `isolation/sdrr-bench.nft` — layer-1 rules (v2) for bridge `sdrr-bench`, table `inet sdrr_bench`. Idempotent load.
 - `images/base.Dockerfile` — one image for every workload (Node 20/22, pnpm, yarn, PHP 8.2, fio, ping). Job user uid/gid **61000**. Base pinned by digest; Node by SHA-256 (no GPG yet; M5 must add it). `python3` there is a workload toolchain package (node-gyp), not project code.
-- `setup/install-runtimes.sh` — pinned gVisor 20261116 (`runsc`, `runsc-tuned`) and Kata 3.32.0 (`kata-qemu`, `kata-clh`) registered as Docker runtimes; `install` / `status` / `uninstall`. Needs jq. Tests: `bash bench/setup/test-install-runtimes.sh`.
+- `setup/install-runtimes.sh` — pinned gVisor 20261102 (`runsc`, `runsc-tuned`) and Kata 3.32.0 (`kata-qemu`, `kata-clh`) registered as Docker runtimes; `install` / `status` / `uninstall`. Needs jq. Tests: `bash bench/setup/test-install-runtimes.sh`.
 - `config.example.json` (committed) → copy to `config.json` (gitignored; set `lan_hosts` / `lan_names` for that network). Job user `61000:61000`, W5 `61001:61001` (never a possible host account; `tests/config.test.ts` enforces it).
 - `tests/*.test.ts` — `node --test bench/tests/*.test.ts` (fixtures in `tests/fixtures/`, including the Python-era summary output kept as a parity oracle).
 - Workdir `~/sdrr-bench` (profile, bare mirrors of the pinned repos, scratch, logs).
