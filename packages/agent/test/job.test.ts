@@ -58,8 +58,8 @@ test("happy path: rules + self-test pass, one JIT, hardened container, diag spoo
   assert.deepEqual(r, { kind: "done", runner: JIT.runner_name, exit: 0, disk: false, spooled: true });
   assert.deepEqual(jitCalls, [0]);
   const job = [...host.containers].find(([n]) => !n.startsWith("sdrr-job-st-"))!;
-  assert.deepEqual(containerArgsProblems(job[1], { scratchRoot: join(dir, "scratch") }), []);
-  assert.ok(job[1].includes(BASE_IMAGE) && job[1].includes("SDRR_JIT_CONFIG=eyJqaXQiOjF9"));
+  assert.deepEqual(containerArgsProblems(job[1], { scratchRoot: join(dir, "scratch"), dnsIp: CONFIG.dnsIp }), []);
+  assert.ok(job[1].includes(BASE_IMAGE) && job[1].includes("SDRR_JIT_CONFIG"));
   // The self-test ran BEFORE the job, in its own container, with the probe mounted read-only.
   const names = [...host.containers.keys()];
   assert.ok(names[0]!.startsWith("sdrr-job-st-") && names[1] === job[0]);
@@ -153,3 +153,28 @@ test("a docker run that fails half-way still removes the container name and the 
   assert.ok(!existsSync(join(dir, "scratch")) || readdirSync(join(dir, "scratch")).length === 0);
   assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
 }));
+
+test("B1: the JIT config is never in any argv; it reaches only the docker CLI child's environment", () => withTmp(async (dir) => {
+  const secret = "eyJqaXQiOiJzZWNyZXQtdmFsdWUtMTIzNDU2In0";
+  const { d, host } = await setup(dir, {}, { jit: async () => ({ ...JIT, encoded_jit_config: secret }) });
+  assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");
+  // No argument of ANY command the agent ran contains the value (or a recognisable part of it).
+  for (const c of host.exec.calls) {
+    for (const a of [c.cmd, ...c.args]) assert.ok(!a.includes(secret) && !a.includes(secret.slice(5, 25)), `${c.cmd} argv leaks it: ${a}`);
+  }
+  // The job's docker run names it with a bare -e, and the value is in that child's env only.
+  const run = host.exec.calls.find((c) => c.cmd === "docker" && c.args[2] === "run" && !c.args.includes("sdrr-job-st-id1x"))!;
+  assert.equal(run.args[run.args.indexOf("SDRR_JIT_CONFIG") - 1], "-e");
+  assert.equal(run.opts?.env?.SDRR_JIT_CONFIG, secret);
+  // No other command's environment gets it.
+  assert.equal(host.exec.calls.filter((c) => c.opts?.env?.SDRR_JIT_CONFIG !== undefined).length, 1);
+  // Nothing logged carries it.
+  assert.ok(!(d.log as ReturnType<typeof quietLog>).lines.some((l) => l.includes(secret)));
+}));
+
+test("B1: Docker.raw refuses to start if a secret value would land on the command line", async () => {
+  const exec = (await import("./helpers.ts")).fakeExec();
+  const docker = new Docker(exec);
+  await assert.rejects(docker.run(["run", "-e", "SDRR_JIT_CONFIG=abc123secret", "img"], { SDRR_JIT_CONFIG: "abc123secret" }), /secret env value is on the command line/);
+  assert.equal(exec.calls.length, 0, "nothing ran");
+});

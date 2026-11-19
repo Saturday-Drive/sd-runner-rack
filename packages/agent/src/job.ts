@@ -9,7 +9,9 @@
  *      container. Any failure: unhealthy, and /jit is never called.
  *   3. POST /jit (signed). The broker decides group, name and labels.
  *   4. A fresh scratch dir and a fresh hardened container (checked flag by
- *      flag before it starts), JIT config as an env var, `run.sh --jitconfig`.
+ *      flag before it starts), `run.sh --jitconfig`. The JIT config reaches
+ *      the container through the docker CLI's environment (`-e SDRR_JIT_CONFIG`
+ *      by name), never the host command line (see RUNNER_CMD).
  *      The runner registers and waits idle: the warm runner.
  *   5. Wait for it to exit (one job), with a hard time limit and the disk
  *      watchdog (below the floor: stop the job, report "disk").
@@ -74,8 +76,28 @@ export type JobOutcome =
 
 const RUNNER = (() => { const [u, g] = RUNNER_USER.split(":").map(Number); return { uid: u!, gid: g! }; })();
 
-/** The command the runner container runs: the JIT config comes from the env, never argv. */
-export const RUNNER_CMD = ["/bin/sh", "-c", 'exec /home/runner/run.sh --jitconfig "$SDRR_JIT_CONFIG"'];
+/**
+ * The command the runner container runs.
+ *
+ * On the HOST, the JIT config is never in any argv: the agent hands it to the
+ * docker CLI as an environment variable (root-only /proc/<pid>/environ) and
+ * the run args say only `-e SDRR_JIT_CONFIG`. The `sh -c` text below is a
+ * fixed string with no secret in it.
+ *
+ * INSIDE the sandbox, precisely what stays visible: the shell copies the
+ * value into an unexported variable and unsets SDRR_JIT_CONFIG before exec,
+ * so run.sh, the runner and every job step start WITHOUT it in their
+ * environment. But run.sh and Runner.Listener do receive it as
+ * `--jitconfig <value>`, so their /proc/<pid>/cmdline inside the container
+ * shows it to processes of the same sandbox (the job runs as the same uid,
+ * and can read the runner's own files and memory anyway). That is the
+ * runner's own design: a JIT config is single-use and bound to this one
+ * ephemeral runner, which the job already controls. Host processes don't
+ * see the sandbox's /proc: gVisor's sentry and Kata's guest kernel keep the
+ * sandboxed argv out of the host's process table (🔶 checked on s5,
+ * docs/manual-checklist/m4.md).
+ */
+export const RUNNER_CMD = ["/bin/sh", "-c", 'jit="$SDRR_JIT_CONFIG"; unset SDRR_JIT_CONFIG; exec /home/runner/run.sh --jitconfig "$jit"'];
 
 /**
  * The image for a JIT runner: the flavor its labels advertise. More than one
@@ -130,13 +152,14 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
     scratch = makeScratch(d.scratch.root, id, RUNNER, d.scratch);
     d.registry.scratch.add(scratch);
     const args = jobContainerArgs({
-      name, runtime: c.runtime, image, scratch, scratchRoot: d.scratch.root,
+      name, runtime: c.runtime, image, scratchRoot: d.scratch.root,
       memory: c.limits.memory, cpus: c.limits.cpus, pidsLimit: c.limits.pids, dnsIp: c.dnsIp,
-      env: { SDRR_JIT_CONFIG: jit.encoded_jit_config }, cmd: RUNNER_CMD,
+      passEnv: ["SDRR_JIT_CONFIG"], cmd: RUNNER_CMD,
     });
-    const problems = containerArgsProblems(args, { scratchRoot: d.scratch.root });
+    const problems = containerArgsProblems(args, { scratchRoot: d.scratch.root, dnsIp: c.dnsIp });
     if (problems.length) return { kind: "refused", problems: problems.map((p) => `container args: ${p}`) };
-    await d.docker.run(args);
+    // The value travels only in the docker CLI's environment (B1).
+    await d.docker.run(args, { SDRR_JIT_CONFIG: jit.encoded_jit_config });
     d.log(`slot ${slot}: warm runner ${jit.runner_name} (${flavor}) started`);
 
     // Wait for the one job, with the disk watchdog alongside.

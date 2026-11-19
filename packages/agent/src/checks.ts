@@ -94,11 +94,11 @@ export async function runSelftest(d: SelftestDeps, o: SelftestOptions): Promise<
     writeFileSync(join(scratch, "tmp", "sdrr-selftest", "input.json"), JSON.stringify(input), { mode: 0o644 });
     const probeDir = o.probeDir ?? PROBE_DIR;
     const args = jobContainerArgs({
-      name, runtime: o.runtime, image: o.image, scratch, scratchRoot: d.scratch.root,
+      name, runtime: o.runtime, image: o.image, scratchRoot: d.scratch.root,
       memory: o.limits.memory, cpus: o.limits.cpus, pidsLimit: o.limits.pids, dnsIp: o.dnsIp, probeDir,
       cmd: [o.probeNode, `${PROBE_MOUNT}/selftest.ts`, `${IO_DIR}/input.json`, `${IO_DIR}/output.json`],
     });
-    const argProblems = containerArgsProblems(args, { scratchRoot: d.scratch.root, probeDir });
+    const argProblems = containerArgsProblems(args, { scratchRoot: d.scratch.root, dnsIp: o.dnsIp, probeDir });
     if (argProblems.length) return { ok: false, problems: argProblems.map((p) => `container args: ${p}`), output: null };
     await d.docker.run(args);
     const code = await d.docker.wait(name, o.mode === "full" ? 900_000 : 180_000);

@@ -28,23 +28,38 @@ export class Docker {
   readonly exec: Exec;
   constructor(exec: Exec) { this.exec = exec; }
 
-  /** Run `docker --host <rack socket> <args>`. */
-  async raw(args: readonly string[], timeoutMs = 120_000) {
+  /**
+   * Run `docker --host <rack socket> <args>`. `secretEnv` goes ONLY into the
+   * docker CLI child's environment (/proc/<pid>/environ is readable by root
+   * alone), never into argv (/proc/<pid>/cmdline is world-readable). Pair it
+   * with a bare `-e NAME` in the args. Neither it nor the args are logged
+   * here; CommandFailed carries only the command's own output.
+   */
+  async raw(args: readonly string[], timeoutMs = 120_000, secretEnv: Readonly<Record<string, string>> = {}) {
+    for (const a of args) {
+      for (const v of Object.values(secretEnv)) {
+        if (v && a.includes(v)) throw new Error("refusing to run docker: a secret env value is on the command line");
+      }
+    }
     return this.exec.run("docker", ["--host", DOCKER_HOST, ...args], {
-      timeoutMs, env: { DOCKER_HOST: undefined, DOCKER_CONTEXT: undefined, DOCKER_CONFIG: DOCKER_CLI_CONFIG },
+      timeoutMs, env: { ...secretEnv, DOCKER_HOST: undefined, DOCKER_CONTEXT: undefined, DOCKER_CONFIG: DOCKER_CLI_CONFIG },
     });
   }
 
-  private async must(args: readonly string[], timeoutMs?: number): Promise<string> {
-    const r = await this.raw(args, timeoutMs);
+  private async must(args: readonly string[], timeoutMs?: number, secretEnv?: Readonly<Record<string, string>>): Promise<string> {
+    const r = await this.raw(args, timeoutMs, secretEnv);
     if (r.code !== 0) throw new CommandFailed(`docker ${args[0]}`, r);
     return r.stdout;
   }
 
-  /** Start a container from `docker run` args (from jobContainerArgs); returns its id. */
-  async run(runArgs: readonly string[]): Promise<string> {
+  /**
+   * Start a container from `docker run` args (from jobContainerArgs); returns
+   * its id. Secrets named by `-e NAME` in the args get their values from
+   * `secretEnv`, through the CLI's environment only.
+   */
+  async run(runArgs: readonly string[], secretEnv: Readonly<Record<string, string>> = {}): Promise<string> {
     if (runArgs[0] !== "run") throw new Error("Docker.run expects `run ...` arguments");
-    return (await this.must(runArgs, 300_000)).trim();
+    return (await this.must(runArgs, 300_000, secretEnv)).trim();
   }
 
   /** Wait for a container to stop: its exit code, or "timeout". */

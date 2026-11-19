@@ -38,21 +38,30 @@ export const RUNNER_HOME = "/home/runner";
 export const PROBE_MOUNT = "/sdrr-probe";
 
 export interface JobContainerSpec {
-  /** `sdrr-job-<slot>-<id>`: lowercase letters, digits and dashes. */
+  /** `sdrr-job-<id>`: lowercase letters, digits and dashes. */
   name: string;
   runtime: RackRuntime;
   /** Must be pinned by digest: `repo@sha256:<64 hex>` (supply chain). */
   image: string;
-  /** This job's scratch directory on the host (fresh, on the SSD). */
-  scratch: string;
-  /** Root of all scratch directories (/var/lib/sdrr/scratch); scratch must be inside it. */
+  /**
+   * Root of all scratch directories (/var/lib/sdrr/scratch). This job's
+   * scratch is ALWAYS `<scratchRoot>/<id>` (see scratchFor), so the checker
+   * can require the exact mount sources from the container name alone.
+   */
   scratchRoot: string;
   memory: string;
   cpus: string;
   pidsLimit: number;
   /** The rack DNS cache address on sdrr-svc. */
   dnsIp: string;
-  env?: Record<string, string>;
+  /**
+   * Secret env vars passed BY NAME ONLY (`-e NAME`, no value): the docker CLI
+   * copies the value from its own environment, which the agent sets on the
+   * child process. The value is never in argv, so it never shows up in
+   * /proc/<pid>/cmdline, which every local user can read. Only names in
+   * PASS_ENV_ALLOWED are accepted.
+   */
+  passEnv?: readonly string[];
   cmd: string[];
   /** Read-only dir with the self-test probe (only for self-test containers). */
   probeDir?: string;
@@ -66,23 +75,41 @@ export const SCRATCH_MOUNTS: ReadonlyArray<readonly [string, string]> = [
   ["tmp", "/tmp"],
 ];
 
+/** Env vars whose values travel only through the docker CLI's environment (never argv). */
+export const PASS_ENV_ALLOWED: readonly string[] = ["SDRR_JIT_CONFIG"];
+
 const NAME_RE = /^sdrr-job-[a-z0-9][a-z0-9-]{2,60}$/;
 const DIGEST_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$/;
 const MEM_RE = /^\d+(?:\.\d+)?[mg]$/;
 const CPUS_RE = /^\d+(?:\.\d+)?$/;
-const ENV_KEY_RE = /^[A-Z_][A-Z0-9_]*$/;
+const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
 export class ContainerSpecError extends Error {}
+
+/** The fixed, non-secret environment of every job container (tool caches and HOME in scratch). */
+export const FIXED_ENV: Readonly<Record<string, string>> = {
+  HOME: `${RUNNER_HOME}/_work/_home`,
+  TMPDIR: "/tmp",
+  RUNNER_TOOL_CACHE: `${RUNNER_HOME}/_work/_tool`,
+};
+
+/** This container's scratch directory: `<scratchRoot>/<id>` for `sdrr-job-<id>`. */
+export function scratchFor(name: string, scratchRoot: string): string {
+  return posix.join(posix.normalize(scratchRoot).replace(/\/+$/, ""), name.slice(JOB_CONTAINER_PREFIX.length));
+}
 
 /** `docker run` arguments (without the leading `docker`) for one job container. */
 export function jobContainerArgs(s: JobContainerSpec): string[] {
   const runtime = assertRackRuntime(s.runtime);
   if (!NAME_RE.test(s.name)) throw new ContainerSpecError(`container name ${JSON.stringify(s.name)} must match ${NAME_RE}`);
   if (!DIGEST_IMAGE_RE.test(s.image)) throw new ContainerSpecError(`image ${JSON.stringify(s.image)} must be pinned by digest (repo@sha256:...)`);
-  if (!isInside(s.scratch, s.scratchRoot)) throw new ContainerSpecError(`scratch ${s.scratch} must be inside ${s.scratchRoot}`);
+  if (!posix.isAbsolute(s.scratchRoot)) throw new ContainerSpecError(`scratch root ${s.scratchRoot} must be absolute`);
   if (!MEM_RE.test(s.memory)) throw new ContainerSpecError(`bad memory limit ${s.memory}`);
   if (!CPUS_RE.test(s.cpus)) throw new ContainerSpecError(`bad cpu limit ${s.cpus}`);
   if (!Number.isInteger(s.pidsLimit) || s.pidsLimit < 64 || s.pidsLimit > 65536) throw new ContainerSpecError(`bad pids limit ${s.pidsLimit}`);
+  if (!IPV4_RE.test(s.dnsIp)) throw new ContainerSpecError(`bad DNS address ${s.dnsIp}`);
+  for (const k of s.passEnv ?? []) if (!PASS_ENV_ALLOWED.includes(k)) throw new ContainerSpecError(`env ${k} can't be passed by name (allowed: ${PASS_ENV_ALLOWED.join(", ")})`);
+  const scratch = scratchFor(s.name, s.scratchRoot);
   const args = [
     "run", "-d", "--rm", "--name", s.name,
     "--runtime", DOCKER_RUNTIME_NAME[runtime],
@@ -94,101 +121,143 @@ export function jobContainerArgs(s: JobContainerSpec): string[] {
     "--user", s.user ?? RUNNER_USER,
     "--log-driver", "none",
   ];
-  for (const [sub, dst] of SCRATCH_MOUNTS) args.push("-v", `${posix.join(s.scratch, sub)}:${dst}`);
+  for (const [sub, dst] of SCRATCH_MOUNTS) args.push("-v", `${posix.join(scratch, sub)}:${dst}`);
   if (s.probeDir) args.push("-v", `${s.probeDir}:${PROBE_MOUNT}:ro`);
-  // Tool caches and HOME live in the job's own scratch, never the image's read-only root.
-  const env: Record<string, string> = {
-    HOME: `${RUNNER_HOME}/_work/_home`,
-    TMPDIR: "/tmp",
-    RUNNER_TOOL_CACHE: `${RUNNER_HOME}/_work/_tool`,
-    ...s.env,
-  };
-  for (const [k, v] of Object.entries(env)) {
-    if (!ENV_KEY_RE.test(k)) throw new ContainerSpecError(`bad env name ${k}`);
-    args.push("-e", `${k}=${v}`);
-  }
+  for (const [k, v] of Object.entries(FIXED_ENV)) args.push("-e", `${k}=${v}`);
+  // Secrets by name only: `-e NAME` (the value comes from the CLI's environment).
+  for (const k of s.passEnv ?? []) args.push("-e", k);
   return [...args, s.image, ...s.cmd];
 }
 
-function isInside(path: string, root: string): boolean {
-  const p = posix.normalize(path), r = posix.normalize(root).replace(/\/+$/, "");
-  return posix.isAbsolute(p) && p.startsWith(`${r}/`) && !p.split("/").includes("..");
-}
+/**
+ * Every flag jobContainerArgs emits, and NOTHING else. `true` = takes one
+ * value (always the next argument, never `--flag=value`); `false` = boolean
+ * (never with `=value`). Any other argument starting with `-` before the
+ * image is refused, so an unknown flag can never swallow the one after it.
+ */
+const ALLOWED_FLAGS: ReadonlyMap<string, boolean> = new Map([
+  ["-d", false], ["--rm", false], ["--read-only", false],
+  ["--name", true], ["--runtime", true], ["--network", true], ["--hostname", true], ["--dns", true], ["--dns-search", true],
+  ["--cap-drop", true], ["--security-opt", true], ["--ipc", true], ["--cgroupns", true], ["--pids-limit", true],
+  ["--memory", true], ["--memory-swap", true], ["--cpus", true], ["--user", true], ["--log-driver", true],
+  ["-v", true], ["-e", true],
+]);
+/** Flags that may appear more than once. Every other allowed flag must appear EXACTLY once. */
+const REPEATABLE = new Set(["-v", "-e"]);
+
+/** Flags with a specific reason (all unknown flags are refused anyway; these get a clearer message). */
+const FORBIDDEN_REASON: ReadonlyMap<string, string> = new Map([
+  ["--privileged", "full host device and capability access"],
+  ["--use-api-socket", "hands the job the Docker API socket"],
+  ["--cgroup-parent", "moves the job out of the engine's cgroup limits"],
+  ["--oom-kill-disable", "lets a job exhaust host memory"],
+  ["--env-file", "env files could carry secrets or unchecked variables"],
+  ["--volume", "mounts are checked only in the -v spelling jobContainerArgs uses"],
+  ["--mount", "host mounts"], ["--tmpfs", "RAM-backed scratch (scratch must be on the SSD)"], ["--volumes-from", "another container's mounts"],
+  ["--cap-add", "adds capabilities"], ["--device", "host devices"], ["--device-cgroup-rule", "host devices"], ["--gpus", "host devices"],
+  ["-p", "published ports"], ["--publish", "published ports"], ["-P", "published ports"], ["--publish-all", "published ports"],
+  ["--add-host", "custom host entries"], ["--link", "container links"], ["--sysctl", "kernel parameters"], ["--group-add", "extra groups"],
+  ["--userns", "host user namespace"], ["--uts", "host UTS namespace"], ["--pid", "host PID namespace"], ["--net", "network alias spelling"],
+  ["--env", "env is checked only in the -e spelling jobContainerArgs uses"],
+]);
 
 /**
- * Everything wrong with a `docker run` argument list for a rack job
- * ([] = it's a properly hardened job container). Checks presence of every
- * hardening flag with its exact value, and absence of every flag that
- * weakens the sandbox, in any spelling (`--x v`, `--x=v`).
+ * Everything wrong with a `docker run` argument list for a rack job ([] =
+ * it's a properly hardened job container). An ALLOWLIST: exactly the flags
+ * jobContainerArgs emits, each with its exact value, each single-value flag
+ * exactly once, the mounts exactly this job's own scratch subdirectories
+ * (plus the read-only probe for a self-test), the DNS exactly the rack
+ * cache, and secrets never as `-e KEY=value`.
  */
-export function containerArgsProblems(args: readonly string[], opts: { scratchRoot: string; probeDir?: string }): string[] {
+export function containerArgsProblems(args: readonly string[], opts: { scratchRoot: string; dnsIp: string; probeDir?: string }): string[] {
   const p: string[] = [];
   if (args[0] !== "run") return ["not a `docker run` argument list"];
-  // Split into [flag, value] pairs up to the image (the first non-flag word).
-  const flags: Array<[string, string | null]> = [];
-  const BOOL = new Set(["-d", "--detach", "--rm", "--read-only", "--privileged", "--init", "-i", "-t", "--interactive", "--tty"]);
+  const seen = new Map<string, string[]>();
   let i = 1;
   for (; i < args.length; i++) {
     const a = args[i]!;
-    if (!a.startsWith("-")) break;
-    const eq = a.indexOf("=");
-    if (a.startsWith("--") && eq > 0) { flags.push([a.slice(0, eq), a.slice(eq + 1)]); continue; }
-    if (BOOL.has(a)) { flags.push([a, null]); continue; }
-    flags.push([a, args[i + 1] ?? ""]);
-    i++;
-  }
-  const values = (f: string[]) => flags.filter(([k]) => f.includes(k)).map(([, v]) => v ?? "");
-  const has = (f: string) => flags.some(([k]) => k === f);
-  const one = (f: string[], what: string, ok: (v: string) => boolean) => {
-    const vs = values(f);
-    if (vs.length !== 1) p.push(`${what}: expected exactly one ${f[0]}, got ${vs.length}`);
-    else if (!ok(vs[0]!)) p.push(`${what}: bad value ${JSON.stringify(vs[0])}`);
-  };
-
-  // Required, with exact values.
-  for (const f of ["--rm", "--read-only"]) if (!has(f)) p.push(`missing ${f}`);
-  if (!has("-d") && !has("--detach")) p.push("missing -d");
-  one(["--name"], "name", (v) => v.startsWith(JOB_CONTAINER_PREFIX));
-  one(["--runtime"], "runtime", (v) => !isRuncName(v) && Object.values(DOCKER_RUNTIME_NAME).includes(v));
-  one(["--network", "--net"], "network", (v) => v === NETWORK.jobBridge);
-  one(["--hostname", "-h"], "hostname", (v) => v === "sdrr-job");
-  one(["--cap-drop"], "cap-drop", (v) => v.toUpperCase() === "ALL");
-  one(["--ipc"], "ipc", (v) => v === "private");
-  one(["--cgroupns"], "cgroupns", (v) => v === "private");
-  one(["--pids-limit"], "pids-limit", (v) => /^\d+$/.test(v) && Number(v) >= 64);
-  one(["--memory", "-m"], "memory", (v) => MEM_RE.test(v));
-  one(["--cpus"], "cpus", (v) => CPUS_RE.test(v));
-  one(["--user", "-u"], "user", (v) => /^(\d+):(\d+)$/.test(v) && Number(v.split(":")[0]) > 60000 && Number(v.split(":")[1]) > 60000);
-  one(["--log-driver"], "log-driver", (v) => v === "none");
-  one(["--dns"], "dns", (v) => /^\d+\.\d+\.\d+\.\d+$/.test(v));
-  const mem = values(["--memory", "-m"])[0];
-  if (values(["--memory-swap"])[0] !== mem) p.push("memory-swap must equal memory (no swap)");
-  const so = values(["--security-opt"]);
-  if (!so.includes("no-new-privileges") && !so.includes("no-new-privileges:true")) p.push("missing --security-opt no-new-privileges");
-
-  // Forbidden.
-  if (has("--privileged")) p.push("--privileged is forbidden");
-  for (const f of ["--cap-add", "--device", "--device-cgroup-rule", "--tmpfs", "--mount", "--volumes-from", "-p", "--publish", "-P", "--publish-all", "--add-host", "--link", "--gpus", "--sysctl", "--group-add", "--userns", "--uts", "--pid"]) {
-    if (has(f)) p.push(`${f} is forbidden`);
-  }
-  for (const v of so) {
-    if (/unconfined/.test(v) || /^(seccomp|apparmor|systempaths|label)[=:]/.test(v) && !/^no-new-privileges/.test(v)) p.push(`--security-opt ${v} is forbidden`);
-  }
-  for (const v of values(["--network", "--net"])) if (/^(host|container:|none$)/.test(v)) p.push(`--network ${v} is forbidden`);
-  for (const v of values(["--ipc", "--cgroupns"])) if (/^(host|container:)/.test(v)) p.push(`namespace sharing ${v} is forbidden`);
-
-  // Mounts: only this job's scratch subdirs (rw) and the probe (ro).
-  for (const v of values(["-v", "--volume"])) {
-    const [src = "", dst = "", mode = ""] = v.split(":");
-    if (/docker\.sock/.test(v)) { p.push(`mount ${v}: the docker socket is forbidden`); continue; }
-    if (opts.probeDir && src === opts.probeDir && dst === PROBE_MOUNT) {
-      if (mode !== "ro") p.push(`mount ${v}: the probe must be read-only`);
+    if (!a.startsWith("-")) break; // the image
+    const takesValue = ALLOWED_FLAGS.get(a);
+    if (takesValue === undefined) {
+      const base = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+      const why = FORBIDDEN_REASON.get(base);
+      if (why) p.push(`${base} is forbidden (${why})`);
+      else if (ALLOWED_FLAGS.has(base)) p.push(`${a}: the --flag=value spelling is refused (use the exact form jobContainerArgs emits)`);
+      else p.push(`flag ${a} is not allowed (unknown flags are refused)`);
+      // Don't guess whether it takes a value: the next argument is parsed as
+      // a flag of its own, so `--unknown --privileged` reports both.
       continue;
     }
-    if (!isInside(src, opts.scratchRoot)) p.push(`mount ${v}: source must be inside ${opts.scratchRoot}`);
-    if (!SCRATCH_MOUNTS.some(([sub, d]) => d === dst && src.endsWith(`/${sub}`))) p.push(`mount ${v}: not one of the scratch mounts`);
-    if (mode && mode !== "rw") p.push(`mount ${v}: unexpected mode ${mode}`);
+    if (!takesValue) { seen.set(a, [...(seen.get(a) ?? []), ""]); continue; }
+    const v = args[i + 1];
+    if (v === undefined || v.startsWith("-")) { p.push(`${a} needs a value, got ${v === undefined ? "nothing" : JSON.stringify(v)}`); continue; }
+    seen.set(a, [...(seen.get(a) ?? []), v]);
+    i++;
   }
+  for (const [f] of ALLOWED_FLAGS) {
+    const n = seen.get(f)?.length ?? 0;
+    if (!REPEATABLE.has(f) && n !== 1) p.push(n === 0 ? `missing ${f}` : `${f} given ${n} times (exactly once allowed)`);
+  }
+  const one = (f: string, what: string, ok: (v: string) => boolean) => {
+    const vs = seen.get(f) ?? [];
+    if (vs.length === 1 && !ok(vs[0]!)) p.push(`${what}: bad value ${JSON.stringify(vs[0])}`);
+  };
+  const name = seen.get("--name")?.[0] ?? "";
+  one("--name", "name", (v) => NAME_RE.test(v));
+  one("--runtime", "runtime", (v) => !isRuncName(v) && Object.values(DOCKER_RUNTIME_NAME).includes(v));
+  one("--network", "network", (v) => v === NETWORK.jobBridge);
+  one("--hostname", "hostname", (v) => v === "sdrr-job");
+  one("--dns", "dns (must be the rack DNS cache)", (v) => v === opts.dnsIp);
+  one("--dns-search", "dns-search", (v) => v === ".");
+  one("--cap-drop", "cap-drop", (v) => v === "ALL");
+  one("--security-opt", "security-opt (must be exactly no-new-privileges)", (v) => v === "no-new-privileges");
+  one("--ipc", "ipc", (v) => v === "private");
+  one("--cgroupns", "cgroupns", (v) => v === "private");
+  one("--pids-limit", "pids-limit", (v) => /^\d+$/.test(v) && Number(v) >= 64 && Number(v) <= 65536);
+  one("--memory", "memory", (v) => MEM_RE.test(v));
+  one("--memory-swap", "memory-swap must equal memory (no swap)", (v) => v === seen.get("--memory")?.[0]);
+  one("--cpus", "cpus", (v) => CPUS_RE.test(v));
+  one("--user", "user", (v) => /^(\d+):(\d+)$/.test(v) && Number(v.split(":")[0]) > 60000 && Number(v.split(":")[1]) > 60000);
+  one("--log-driver", "log-driver", (v) => v === "none");
+
+  // Mounts: EXACTLY this job's own scratch subdirectories (rw), plus the probe (ro) when expected.
+  const want = new Set<string>();
+  if (NAME_RE.test(name)) {
+    const scratch = scratchFor(name, opts.scratchRoot);
+    if (!posix.isAbsolute(scratch) || !scratch.startsWith(`${posix.normalize(opts.scratchRoot).replace(/\/+$/, "")}/`)) p.push(`scratch ${scratch} is outside ${opts.scratchRoot}`);
+    for (const [sub, dst] of SCRATCH_MOUNTS) want.add(`${posix.join(scratch, sub)}:${dst}`);
+  }
+  if (opts.probeDir) want.add(`${opts.probeDir}:${PROBE_MOUNT}:ro`);
+  const mounts = seen.get("-v") ?? [];
+  for (const v of mounts) {
+    if (/docker\.sock/.test(v)) p.push(`mount ${v}: the docker socket is forbidden`);
+    else if (opts.probeDir && v === `${opts.probeDir}:${PROBE_MOUNT}`) p.push(`mount ${v}: the probe must be read-only`);
+    else if (!want.has(v)) p.push(`mount ${v}: not one of this job's own scratch mounts`);
+  }
+  for (const w of want) {
+    const n = mounts.filter((m) => m === w).length;
+    if (n !== 1) p.push(`mount ${w}: expected exactly once, got ${n}`);
+  }
+
+  // Env: the fixed values inline; secrets ONLY by name (never KEY=value in argv).
+  const envSeen = new Set<string>();
+  for (const e of seen.get("-e") ?? []) {
+    const eq = e.indexOf("=");
+    const k = eq < 0 ? e : e.slice(0, eq);
+    if (envSeen.has(k)) p.push(`env ${k} given twice`);
+    envSeen.add(k);
+    if (eq < 0) {
+      if (!PASS_ENV_ALLOWED.includes(k)) p.push(`env ${k} passed by name isn't allowed (it would copy the agent's own environment)`);
+    } else if (PASS_ENV_ALLOWED.includes(k)) {
+      p.push(`env ${k} must never be KEY=value: its value would be on the docker command line (/proc/<pid>/cmdline is world-readable)`);
+    } else if (FIXED_ENV[k] === undefined) {
+      p.push(`env ${k} isn't one of the job's fixed variables`);
+    } else if (e.slice(eq + 1) !== FIXED_ENV[k]) {
+      p.push(`env ${k} must be ${FIXED_ENV[k]}`);
+    }
+  }
+  for (const k of Object.keys(FIXED_ENV)) if (!envSeen.has(k)) p.push(`missing env ${k}`);
+
   if (i >= args.length) p.push("no image");
   else if (!DIGEST_IMAGE_RE.test(args[i]!)) p.push(`image ${args[i]} is not pinned by digest`);
   return p;
