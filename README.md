@@ -2,7 +2,7 @@
 
 Pool spare computers across the Saturday Drive team into one rack of **self-hosted GitHub Actions runners**. Any Saturday Drive private repo that opts in can send jobs to the rack.
 
-> **Status: design phase, docs only.** No code exists yet, and nothing described here has been run. Commands shown below are the *planned* interface. Each doc marks what is decided, what is still open, and what still needs testing.
+> **Status: v1 (M1–M5) is built and tested in CI, but has not run on a real rack host yet.** The steps that need a person (the GitHub App, the runner group, the Cloudflare deploy, root on s5, the pilot repos) are in [docs/MANUAL-CHECKLIST.md](docs/MANUAL-CHECKLIST.md), and none of them is done. Each doc marks what is decided, what is still open, and what still needs testing; nothing is ✅ on s5 yet.
 
 ## How it works
 
@@ -65,9 +65,10 @@ A job only ever sees its own container: no host processes, files, Wi-Fi, ARP tab
 | [docs/TEST-PLAN-M2.md](docs/TEST-PLAN-M2.md) | Contributors | How the job runtime is chosen: workloads, cache states, method, decision rule |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Contributors | Speed knowledge by hardware tier (old machines → servers), tunables, findings log |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Contributors | Milestones and open decisions |
+| [docs/MANUAL-CHECKLIST.md](docs/MANUAL-CHECKLIST.md) | Admins, Nico | Every step that needs a person, root on s5, the GitHub org or Cloudflare, in order |
 | [SECURITY.md](SECURITY.md) | Everyone | How to report a security problem |
 
-## Quickstart (planned interface, not yet implemented)
+## Quickstart (not yet run on a rack host)
 
 ```bash
 git clone https://github.com/Saturday-Drive/sd-runner-rack.git
@@ -76,7 +77,7 @@ npm ci --ignore-scripts   # exact pinned versions; no build step (Node runs the 
 
 npx sdrr doctor          # checks this machine can host a runner
 npx sdrr scan            # optional: list candidate computers on your network
-sudo npx sdrr enroll     # on the spare Ubuntu machine itself
+sudo npx sdrr enroll     # on the spare Ubuntu machine itself (needs the v1 CLI wiring)
 npx sdrr status
 ```
 

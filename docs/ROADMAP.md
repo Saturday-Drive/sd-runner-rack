@@ -6,14 +6,16 @@
 
 ## v1: Ubuntu hosts, Linux jobs, hardened runtime, warm caches
 
-| Milestone | Scope | Done when |
-|-----------|-------|-----------|
-| M1 CLI base | TS monorepo; `doctor` (hardware, OS support status, VT-x, wired vs Wi-Fi, benchmark); `scan` (ported from deviceRack); unit tests | `doctor` and `scan` work on Ubuntu (and read-only on macOS/Windows, to recommend Ubuntu) |
-| M2 Sandbox spike | A separate rack Docker Engine; gVisor vs micro-VM (Kata/Firecracker) on s5; SSD scratch volumes and disk limits; nftables for `sdrr0` and `sdrr-svc`; the rack DNS cache; the discovery self-test; the [M2 test plan](TEST-PLAN-M2.md) | The self-test passes under the chosen runtime; the runtime is chosen by the plan's decision rule; results committed in `bench/results/` and summarized in [PERFORMANCE.md](PERFORMANCE.md); ✅/🔶 markers updated |
-| M3 GitHub App + broker | App created and installed; runner group; prototype **option B (Runner Scale Set Client)** next to option A and pick one; broker: enroll (admin-approved), JIT, revoke, `/capacity`, `/logs`; group-drift watchdog; runner end-of-life alerts | One JIT runner on s5 runs a job from a test repo; its `_diag` logs reach the broker; changing the group triggers the alert and pauses JIT minting |
-| M4 Ubuntu agent | Enroll installer, warm runner, container per job, `remove` | 50 jobs in a row with nothing left behind; `remove` leaves a clean machine |
-| M5 Caching | Image flavors built and signed in CI, with automatic rebuild PRs on each `actions/runner` release; package mirrors; GitHub cache mirror spike, then build | Second-run times measured on a pilot repo; the caching rules C1–C9 checked by tests |
-| M6 Pilot | 2–3 teammates, 1–2 repos, hosted fallback pattern | Two weeks of use, then a security review |
+**Status (2026-11-19):** M1, M3, M4 and M5 are built and tested in CI (unit tests, the Worker in workerd, real nftables packets in namespaces, the image and mirror containers under Docker on a dev box). The M2 harness exists, with dev-box results only. **Nothing has run on s5 or against the real GitHub org yet:** every "done when" below still waits on the [manual checklist](MANUAL-CHECKLIST.md), and no 🔶 has become ✅ on s5.
+
+| Milestone | Scope | Done when | Status |
+|-----------|-------|-----------|--------|
+| M1 CLI base | TS monorepo; `doctor` (hardware, OS support status, VT-x, wired vs Wi-Fi, benchmark); `scan` (ported from deviceRack); unit tests | `doctor` and `scan` work on Ubuntu (and read-only on macOS/Windows, to recommend Ubuntu) | Built, tested in CI. Manual: [checklist](MANUAL-CHECKLIST.md#step-7-prepare-s5) 7.2–7.5 |
+| M2 Sandbox spike | A separate rack Docker Engine; gVisor vs micro-VM (Kata/Firecracker) on s5; SSD scratch volumes and disk limits; nftables for `sdrr0` and `sdrr-svc`; the rack DNS cache; the discovery self-test; the [M2 test plan](TEST-PLAN-M2.md) | The self-test passes under the chosen runtime; the runtime is chosen by the plan's decision rule; results committed in `bench/results/` and summarized in [PERFORMANCE.md](PERFORMANCE.md); ✅/🔶 markers updated | Harness built; WSL dev results only, no s5 session yet ([TEST-PLAN-M2](TEST-PLAN-M2.md)) |
+| M3 GitHub App + broker | App created and installed; runner group; prototype **option B (Runner Scale Set Client)** next to option A and pick one; broker: enroll (admin-approved), JIT, revoke, `/capacity`, `/logs`; group-drift watchdog; runner end-of-life alerts | One JIT runner on s5 runs a job from a test repo; its `_diag` logs reach the broker; changing the group triggers the alert and pauses JIT minting | Broker built, tested in CI. Manual: App, group, Cloudflare and real-GitHub checks, [checklist](MANUAL-CHECKLIST.md) steps 1–5, 12 |
+| M4 Ubuntu agent | Enroll installer, warm runner, container per job, `remove` | 50 jobs in a row with nothing left behind; `remove` leaves a clean machine | Built, tested in CI (no root). Manual: enroll, isolation, remove on s5, [checklist](MANUAL-CHECKLIST.md) steps 7–9, 12–13 |
+| M5 Caching | Image flavors built and signed in CI, with automatic rebuild PRs on each `actions/runner` release; package mirrors; GitHub cache mirror spike, then build | Second-run times measured on a pilot repo; the caching rules C1–C9 checked by tests | Built, tested in CI; images not yet published, the GitHub cache mirror is off behind a flag. Manual: [checklist](MANUAL-CHECKLIST.md) steps 6, 10–11 |
+| M6 Pilot | 2–3 teammates, 1–2 repos, hosted fallback pattern | Two weeks of use, then a security review | Not started: [checklist](MANUAL-CHECKLIST.md#127-pilot-repos-nf-four-and-ninja-forms) 12.7 first |
 
 ## v1.1
 - **macOS and Windows hosts** through the rack VM (Lima / Hyper-V), still running Linux jobs
