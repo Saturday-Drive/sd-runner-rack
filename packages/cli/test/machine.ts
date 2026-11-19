@@ -14,10 +14,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ENGINE_CONFIG_FILE, rackDaemonConfig, type HostFacts } from "@sdrr/isolation";
-import { agentCodeStep, agentStep, dirsStep, nftStep, pathsUnder, probeStep, sysctlStep, type EnrollProbes, type Exec, type FetchLike, type Step } from "@sdrr/agent";
+import { agentCodeStep, agentStep, dirsStep, nftStep, pathsUnder, probeStep, sysctlStep, userStep, type EnrollProbes, type Exec, type FetchLike, type Step } from "@sdrr/agent";
 import { PROBE_DIR } from "@sdrr/isolation";
 import { BASE_IMAGE, NODE_IMAGE, fakeHost, type HostKnobs } from "../../agent/test/fakehost.ts";
-import type { Call } from "../../agent/test/helpers.ts";
+import { fakeAccounts, type Call } from "../../agent/test/helpers.ts";
 import { REPO_ROOT, type Machine } from "../src/machine.ts";
 import { MIRRORS } from "../../isolation/test/fixtures.ts";
 
@@ -29,6 +29,7 @@ export const BROKER = "https://broker.test";
 /** config/rack.json for tests: the isolation fixtures' networks (so the captured nft listing verifies). */
 export function rackSettings(over: Record<string, unknown> = {}): string {
   return JSON.stringify({
+    rack_config_version: 3, min_agent_version: "0.0.0",
     broker_url: BROKER, runtime: "gvisor", images: { base: BASE_IMAGE, node: NODE_IMAGE },
     runner_version: "2.338.2", runner_deadline: null, probe_node: "/usr/local/bin/node",
     network: { job_subnet: "10.213.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9", "1.1.1.2"], wan4: ["203.0.113.99"] },
@@ -53,9 +54,9 @@ export const engineStep: Step = {
   },
 };
 
-export const TEST_STEPS: readonly Step[] = [dirsStep, engineStep, probeStep, agentCodeStep, agentStep];
+export const TEST_STEPS: readonly Step[] = [userStep, dirsStep, engineStep, probeStep, agentCodeStep, agentStep];
 /** The same with the REAL sysctl and nft steps in their install order (fake sysctl/nft/systemctl). */
-export const TEST_STEPS_WITH_NFT: readonly Step[] = [dirsStep, sysctlStep, nftStep, engineStep, probeStep, agentCodeStep, agentStep];
+export const TEST_STEPS_WITH_NFT: readonly Step[] = [userStep, dirsStep, sysctlStep, nftStep, engineStep, probeStep, agentCodeStep, agentStep];
 
 /** The machine as the sysctl and nft install steps see it (only with those steps in the plan). */
 export interface MachineState {
@@ -85,6 +86,9 @@ export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: numb
     async run(cmd, args, opts) {
       const x = extra({ cmd, args: [...args], opts });
       if (x) { host.exec.calls.push({ cmd, args: [...args], opts }); return { code: x.code ?? 0, stdout: x.stdout ?? "", stderr: x.stderr ?? "" }; }
+      // The locked sdrr-agent user (useradd/usermod/userdel/groupdel edit <root>/etc/{passwd,group,shadow}), chown, chmod.
+      const acct = st.root !== undefined ? fakeAccounts(st.root, { cmd, args: [...args] }) : undefined;
+      if (acct) { host.exec.calls.push({ cmd, args: [...args], opts }); return { code: acct.code ?? 0, stdout: acct.stdout ?? "", stderr: acct.stderr ?? "" }; }
       if (cmd === "systemctl") {
         host.exec.calls.push({ cmd, args: [...args], opts });
         if (args.join(" ") === "enable --now sdrr-nft.service" && st.root !== undefined) {
@@ -123,7 +127,7 @@ export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: numb
 }
 
 /** A scripted broker + GitHub device flow, for command tests that don't need the real broker (the e2e test does). */
-export function scriptedWeb(over: { finish?: { status: number; body: unknown }; revoke?: { status: number; body: unknown } } = {}) {
+export function scriptedWeb(over: { finish?: { status: number; body: unknown }; revoke?: { status: number; body: unknown }; machines?: { status: number; body: unknown } } = {}) {
   const seen: Array<{ url: string; headers: Record<string, string>; body: string | undefined }> = [];
   const tokens: Array<Record<string, unknown>> = [{ error: "authorization_pending" }, { access_token: "gho_scripted_user_token" }];
   const fetch: FetchLike = async (url, init) => {
@@ -134,6 +138,8 @@ export function scriptedWeb(over: { finish?: { status: number; body: unknown }; 
     if (url === `${BROKER}/enroll/start`) return reply(201, { enrollment_id: "enroll-id-0123456789", machine_id: "abcdefghij", github_client_id: "Iv1.abc123", expires_at: "2026-11-19T11:00:00Z" });
     if (url === `${BROKER}/enroll/finish`) return over.finish ? reply(over.finish.status, over.finish.body) : reply(201, { machine_id: "abcdefghij", owner: "nico", status: "pending" });
     if (url === `${BROKER}/machines/abcdefghij/revoke`) return over.revoke ? reply(over.revoke.status, over.revoke.body) : reply(200, { machine_id: "abcdefghij", status: "revoked", runners_deleted: 1 });
+    if (url === `${BROKER}/client-id` && init.method === "GET") return reply(200, { github_client_id: "Iv1.abc123" });
+    if (url === `${BROKER}/machines` && init.method === "GET") return over.machines ? reply(over.machines.status, over.machines.body) : reply(200, { machines: [] });
     return reply(404, { error: "not_found", message: url });
   };
   return { fetch, seen };

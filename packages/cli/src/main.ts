@@ -13,7 +13,7 @@
 import { EnrollRefused } from "@sdrr/agent";
 import { printable as clean } from "@sdrr/isolation";
 import { formatReport, RefusedError, scan } from "@sdrr/scanner";
-import { cacheCmd, enrollCmd, isolateCmd, pauseCmd, removeCmd, resumeCmd, statusCmd } from "./commands.ts";
+import { cacheCmd, enrollCmd, isolateCmd, pauseCmd, rackCmd, removeCmd, resumeCmd, statusCmd, updateCmd } from "./commands.ts";
 import { formatDoctor, profileOf, runDoctor } from "./doctor/index.ts";
 import { GuardRefused, UsageError, parseFlags } from "./flags.ts";
 import type { Sys } from "./sys.ts";
@@ -32,6 +32,7 @@ export interface Io {
 /** The commands that act on this machine through @sdrr/agent (commands.ts). */
 export const MACHINE_COMMANDS = {
   enroll: enrollCmd, status: statusCmd, pause: pauseCmd, resume: resumeCmd, remove: removeCmd, isolate: isolateCmd, cache: cacheCmd,
+  update: updateCmd, rack: rackCmd,
 } as const;
 
 export const HELP = `sdrr ${VERSION}: pool spare machines into the sd-runner-rack.
@@ -68,6 +69,16 @@ Commands:
             self-test in a job container (sudo; changes nothing).
   cache purge
             Wipe every mirror's cached data and restart it empty (sudo).
+  update    After ./setup.sh update fast-forwarded this checkout to main:
+            refresh the agent's root-owned copy and rack.json, re-apply
+            and verify the rules, run the full self-test, restart both
+            services, print the versions before and after (sudo).
+  rack      Every machine in the rack: owner, status, labels, versions,
+            current/outdated, last seen (read-only; you sign in to
+            GitHub, org members only).
+              --json      machine-readable
+
+  Most people never type these: ./setup.sh runs them (./setup.sh help).
 
   --help, -h     this help
   --version, -v  print the version
