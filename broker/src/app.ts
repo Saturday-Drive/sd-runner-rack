@@ -393,6 +393,11 @@ export class Broker {
     if (!runnerGroupConfigured(cfg)) stop(503, "rack_paused", "the runner group isn't configured yet");
     const gate = mintingAllowed(await this.watchdogVerdict(), now.getTime());
     if (!gate.allowed) stop(503, "rack_paused", gate.reason);
+    // Counted BEFORE the rack-config/outdated checks: an approved machine that is
+    // outdated (or keeps asking) can never call /jit more often than the limit.
+    // A pending/revoked machine is answered above without counting, as before:
+    // its agent polls every PAUSED_POLL_MS and must see `forbidden`, not 429.
+    await this.rate(`jit:${machine.id}`, LIMITS.jitPerMachinePerHour);
     // One rack configuration (rack-config.ts): no published config/rack.json,
     // or an invalid one, means no JIT configs at all; a machine on another
     // config hash or an older agent gets none until it updates. Decided from
@@ -403,7 +408,6 @@ export class Broker {
     if (!rack.value) return stop(503, "rack_paused", "config/rack.json isn't published yet (rack_config_version 0)");
     const standing = rackStanding(machine, rack.value);
     if (standing.standing === "outdated") stop(409, "outdated", `this machine is outdated: ${standing.reason}; ${OUTDATED_FIX}`);
-    await this.rate(`jit:${machine.id}`, LIMITS.jitPerMachinePerHour);
     let ownerOk: boolean;
     try { ownerOk = await this.ownerStillMember(machine); } catch { return stop(502, "github_error", "couldn't confirm the owner's org membership"); }
     if (!ownerOk) stop(403, "forbidden", "the machine's owner is no longer in the org");

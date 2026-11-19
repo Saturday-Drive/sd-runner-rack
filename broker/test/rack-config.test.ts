@@ -118,6 +118,17 @@ test("/client-id: the App's public client id, GET only, rate-limited per IP", as
   assert.equal((await w.req("GET", "/client-id")).status, 429);
 });
 
+test("outdated: the per-machine /jit rate limit counts outdated answers too (an outdated machine can't call /jit in a loop)", async () => {
+  const w = await World.create();
+  await w.tick();
+  const m = await w.approved();
+  assert.equal((await w.signed(m, "POST", "/heartbeat", w.hb({ agent_version: "0.9.9" }))).status, 200);
+  const codes: number[] = [];
+  for (let i = 0; i <= LIMITS.jitPerMachinePerHour; i++) codes.push((await jit(w, m)).status);
+  assert.ok(codes.slice(0, -1).every((c) => c === ERROR_HTTP_STATUS.outdated), `outdated until the limit: ${codes.join(",")}`);
+  assert.equal(codes.at(-1), 429, "then rate-limited");
+});
+
 test("the test rack config is a published one (otherwise every JIT test above would be vacuous)", () => {
   assert.ok(TEST_RACK.rack_config_version > 0);
 });
