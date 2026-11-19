@@ -27,6 +27,16 @@ export interface HostKnobs {
   probeIO?: IO;
   jobExit?: number;
   dockerRunFails?: boolean;
+  /** Only the JOB container's `docker run` fails (after /jit); the self-test's works. */
+  jobRunFails?: boolean;
+  /** `docker rm -f <name>` fails (the container stays listed by `ps`) while this says so. */
+  rmFails?: (name: string) => boolean;
+  /** Called on every `docker rm -f` (before it takes effect). */
+  onRm?: (name: string) => void;
+  /** `docker ps` itself fails (engine unreachable). */
+  psFails?: boolean;
+  /** The job container's `docker wait` hits the agent's time limit. */
+  jobTimesOut?: boolean;
   /** Called while the job container "runs" (e.g. to fill the disk). */
   duringJob?: () => void | Promise<void>;
   diag?: Record<string, string>;
@@ -78,6 +88,7 @@ function mountSource(runArgs: string[], dst: string): string | null {
 export function fakeHost(k: HostKnobs = {}) {
   const containers = new Map<string, string[]>(); // name -> run args
   const killed: string[] = [];
+  const alive = new Set<string>(); // containers `docker ps -a` would list
   const present = new Set(k.presentImages ?? [BASE_IMAGE, NODE_IMAGE]);
   const exec = fakeExec((c: Call) => {
     if (c.cmd === "nft") {
@@ -92,6 +103,8 @@ export function fakeHost(k: HostKnobs = {}) {
       if (k.dockerRunFails) return { code: 125, stderr: "docker: Error response from daemon: unknown runtime" };
       const name = a[a.indexOf("--name") + 1]!;
       containers.set(name, a);
+      alive.add(name); // created even if starting it fails, like the real CLI
+      if (k.jobRunFails && !name.startsWith("sdrr-job-st-")) return { code: 125, stderr: "docker: Error response from daemon: failed to create task" };
       return { stdout: "cid\n" };
     }
     if (a[0] === "info") return { stdout: k.engineInfo ?? GOOD_ENGINE_INFO };
@@ -103,7 +116,21 @@ export function fakeHost(k: HostKnobs = {}) {
       const ref = a[a.length - 1]!;
       return present.has(ref) ? { stdout: JSON.stringify([`${ref.split("@")[0]}@${ref.split("@")[1]}`]) } : { code: 1 };
     }
-    if (a[0] === "rm" || a[0] === "kill" || a[0] === "pull" || a[0] === "ps") {
+    if (a[0] === "rm") {
+      const name = a[2]!;
+      k.onRm?.(name);
+      if (k.rmFails?.(name)) return { code: 1, stderr: `Error response from daemon: cannot remove container "${name}": could not kill: device or resource busy` };
+      alive.delete(name);
+      return {};
+    }
+    if (a[0] === "ps") {
+      if (k.psFails) return { code: 1, stderr: "Cannot connect to the Docker daemon at unix:///run/sdrr/docker.sock" };
+      const f = a[a.indexOf("--filter") + 1] ?? "";
+      const exact = /^name=\^(.+)\$$/.exec(f)?.[1];
+      const names = [...alive].filter((n) => (exact ? n === exact : n.startsWith("sdrr-job-")));
+      return { stdout: names.map((n) => `${n}\n`).join("") };
+    }
+    if (a[0] === "kill" || a[0] === "pull") {
       if (a[0] === "kill") killed.push(a[1]!);
       return {};
     }
@@ -130,9 +157,10 @@ export function fakeHost(k: HostKnobs = {}) {
       for (const [f, text] of Object.entries(k.diag ?? { "Runner_20261119-000000.log": "runner ok\n" })) writeFileSync(join(diag, f), text);
       await k.duringJob?.();
       if (killed.includes(name)) return { code: 0, stdout: "137\n", stderr: "" };
+      if (k.jobTimesOut) return { code: 124, stdout: "", stderr: "" };
       return { code: 0, stdout: `${k.jobExit ?? 0}\n`, stderr: "" };
     }
     return r;
   };
-  return { exec, containers, killed, present };
+  return { exec, containers, killed, present, alive };
 }

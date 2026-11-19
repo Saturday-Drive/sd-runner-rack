@@ -7,6 +7,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { statfsSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { printable } from "@sdrr/isolation";
 import { Agent, type AgentDeps } from "./agent.ts";
@@ -48,7 +49,7 @@ export function buildAgent(c: AgentConfig, key: MachineKey, paths: AgentPaths,
     paths: { rulesFile: paths.rulesFile, spoolDir: paths.spoolDir, probeDir: paths.probeDir, engineConfig: paths.engineConfig },
     host: () => collectHostFacts(exec, gatewayIp, c.lan, { wan4: c.network.wan4 }),
     controls: (ip, ports) => hostControlPorts(ip, ports),
-    freeBytes, isPaused: () => isPaused(paths), now: Date.now, newId: () => randomBytes(5).toString("hex"), log,
+    freeBytes, fsType: (p) => statfsSync(p).type, isPaused: () => isPaused(paths), now: Date.now, newId: () => randomBytes(5).toString("hex"), log,
     preflightLock: mutex(),
     heartbeat: (r) => broker.heartbeat(r), logs: (r) => broker.logs(r),
     writeStatus: (s) => writeStatus(paths.statusFile, s),

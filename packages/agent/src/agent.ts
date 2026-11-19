@@ -11,7 +11,16 @@
  *   images      every 10 minutes: background pulls of wanted image digests
  *
  * At start-up, leftovers of an earlier run are swept; on SIGINT/SIGTERM/
- * SIGHUP everything live is removed before exit (registry.ts).
+ * SIGHUP everything live is removed before exit (registry.ts). No slot
+ * starts until that sweep succeeded: if the engine can't be listed, or a
+ * leftover can't be removed, the machine stays unhealthy and retries.
+ *
+ * An unexpected exception inside a slot (S3) is caught and becomes an
+ * "unhealthy" outcome with the reason: the slot backs off and tries again,
+ * the status file and heartbeat say why, and runOneJob has already removed
+ * whatever it started. We catch rather than exit: a crash-looping service
+ * (systemd Restart=always) would hide the reason behind restarts, while the
+ * agent can always reach the same safe state itself (no container, no job).
  */
 
 import { mayRequestJit, type HeartbeatRequest, type HeartbeatResponse } from "@sdrr/shared";
@@ -117,7 +126,12 @@ export class Agent {
       return { waitMs: PAUSED_POLL_MS, backoff: 0, outcome: { kind: "paused" } };
     }
     this.setSlot(slot, "checking");
-    const outcome = await runOneJob(this.d, this.o.config, slot);
+    let outcome: JobOutcome;
+    try {
+      outcome = await runOneJob(this.d, this.o.config, slot);
+    } catch (e) {
+      outcome = { kind: "unhealthy", problems: [`internal error: ${printable(String((e as Error).message ?? e), 300)}`] };
+    }
     if (outcome.kind === "unhealthy" || outcome.kind === "refused") {
       this.lastProblems = outcome.problems;
       this.isolation = outcome.problems.some((p) => p.startsWith("rules:") || p.startsWith("self-test:")) ? "failed" : this.isolation;
@@ -143,14 +157,32 @@ export class Agent {
     }
   }
 
+  /**
+   * Sweep leftovers of an earlier run until it succeeds (S2): until then the
+   * machine is unhealthy and no slot starts. Returns false if stopped first.
+   */
+  async sweepUntilClean(): Promise<boolean> {
+    let backoff = 0;
+    while (!this.stopped) {
+      const r = await sweepLeftovers(this.d.docker, this.d.scratch.root, this.d.log);
+      if (r.ok) { this.lastProblems = []; return true; }
+      this.lastProblems = [`start-up sweep failed: ${r.problems.join("; ")}`];
+      for (const s of this.slots) this.setSlot(s.slot, "unhealthy");
+      backoff = nextBackoff(backoff);
+      await this.d.sleep(backoff);
+    }
+    return false;
+  }
+
   /** Run until stop(). */
   async run(): Promise<void> {
-    await sweepLeftovers(this.d.docker, this.d.scratch.root, this.d.log);
     const background = [
       this.loop(60_000, () => this.heartbeatOnce()),
       this.loop(60_000, () => uploadSpool(this.d.paths.spoolDir, { logs: (r) => this.d.logs(r) }, this.d.log)),
       this.loop(600_000, () => this.d.images.refresh()),
     ];
+    // Heartbeats already run (they report the sweep's problems); slots wait for a clean sweep.
+    if (!(await this.sweepUntilClean())) { await Promise.all(background); return; }
     const slots = this.slots.map(async ({ slot }) => {
       let backoff = 0;
       while (!this.stopped) {

@@ -43,14 +43,14 @@ test("docker: every call targets the rack socket with a credential-free CLI conf
   const d = new Docker(exec);
   assert.deepEqual(await d.jobContainers(), ["sdrr-job-0-aaa", "sdrr-job-1-bbb"], "exact prefix only");
   assert.equal(await d.wait("sdrr-job-0-aaa", 1000), 0);
-  await d.remove("sdrr-job-0-aaa");
+  assert.equal(await d.remove("sdrr-job-0-aaa"), false, "ps still lists it: not gone");
   await d.pull("ghcr.io/x/y@sha256:" + "a".repeat(64));
   for (const c of exec.calls) {
     assert.deepEqual(c.args.slice(0, 2), ["--host", DOCKER_HOST]);
     assert.equal(c.opts?.env?.DOCKER_CONFIG, DOCKER_CLI_CONFIG);
     assert.ok("DOCKER_HOST" in (c.opts?.env ?? {}) && c.opts?.env?.DOCKER_HOST === undefined, "DOCKER_HOST is cleared");
   }
-  assert.deepEqual(dockerCalls(exec.calls).map((a) => a[0]), ["ps", "wait", "rm", "pull"]);
+  assert.deepEqual(dockerCalls(exec.calls).map((a) => a[0]), ["ps", "wait", "rm", "ps", "pull"]);
   await assert.rejects(d.run(["exec", "x"]), /expects `run/);
   await assert.rejects(d.networkCreate(["network", "rm", "x"]), /network create/);
 });

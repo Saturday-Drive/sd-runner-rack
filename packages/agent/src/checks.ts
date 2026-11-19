@@ -22,9 +22,9 @@ import {
   selftestProblems, verifyLoaded, type HostFacts, type Mirror, type RackRuntime, type RulesetSpec,
 } from "@sdrr/isolation";
 import type { Docker } from "./docker.ts";
-import { makeScratch, readScratchJson, removeScratch, type ScratchDeps } from "./scratch.ts";
+import { makeScratch, readScratchJson, type ScratchDeps } from "./scratch.ts";
 import type { Exec } from "./sys.ts";
-import type { Registry } from "./registry.ts";
+import { removeJob, type Registry } from "./registry.ts";
 
 export interface CheckResult { ok: boolean; problems: string[] }
 
@@ -109,13 +109,17 @@ export async function runSelftest(d: SelftestDeps, o: SelftestOptions): Promise<
   const name = `sdrr-job-${id}`;
   // G8: its own name, and every live job's, must not resolve inside the sandbox.
   const input = await buildSelftestInput(o.mode, o.host, o.mirrors, o.resolvers, d.controls, [name, ...d.registry.containers]);
-  const scratch = makeScratch(d.scratch.root, id, RUNNER, d.scratch);
-  d.registry.scratch.add(scratch);
+  let scratch: string | null = null;
+  let gone = false;
   d.registry.containers.add(name);
   try {
-    mkdirSync(join(scratch, "tmp", "sdrr-selftest"), { mode: 0o700 });
-    d.scratch.chown?.(join(scratch, "tmp", "sdrr-selftest"), RUNNER.uid, RUNNER.gid);
-    writeFileSync(join(scratch, "tmp", "sdrr-selftest", "input.json"), JSON.stringify(input), { mode: 0o644 });
+    // Inside the try (S3): a scratch that can't be made is a failed self-test, not a crash.
+    const dir = makeScratch(d.scratch.root, id, RUNNER, d.scratch);
+    scratch = dir;
+    d.registry.scratch.add(dir);
+    mkdirSync(join(dir, "tmp", "sdrr-selftest"), { mode: 0o700 });
+    d.scratch.chown?.(join(dir, "tmp", "sdrr-selftest"), RUNNER.uid, RUNNER.gid);
+    writeFileSync(join(dir, "tmp", "sdrr-selftest", "input.json"), JSON.stringify(input), { mode: 0o644 });
     const probeDir = o.probeDir ?? PROBE_DIR;
     const args = jobContainerArgs({
       name, runtime: o.runtime, image: o.image, scratchRoot: d.scratch.root,
@@ -127,17 +131,19 @@ export async function runSelftest(d: SelftestDeps, o: SelftestOptions): Promise<
     await d.docker.run(args);
     const code = await d.docker.wait(name, o.mode === "full" ? 900_000 : 180_000);
     if (code === "timeout") return { ok: false, problems: ["self-test timed out"], output: null };
-    // Gone from the container's view now; read through the safe path checks anyway.
-    const output = readScratchJson(scratch, "tmp/sdrr-selftest/output.json", d.scratch.log);
+    // Read its output only once the container is verifiably gone (S2), and
+    // through the safe path checks anyway.
+    gone = await d.docker.remove(name);
+    if (!gone) return { ok: false, problems: [`self-test container ${name} couldn't be removed`], output: null };
+    const output = readScratchJson(dir, "tmp/sdrr-selftest/output.json", d.scratch.log);
     const problems = selftestProblems(output, input);
     if (code !== 0 && !problems.length) problems.push(`probe exited ${code}`);
     return { ok: problems.length === 0, problems, output };
   } catch (e) {
     return { ok: false, problems: [`self-test couldn't run: ${String((e as Error).message ?? e)}`], output: null };
   } finally {
-    await d.docker.remove(name);
-    d.registry.containers.delete(name);
-    removeScratch(scratch, d.scratch.log); // nothing of the probe run survives (rule 1)
-    d.registry.scratch.delete(scratch);
+    // Nothing of the probe run survives (rule 1); the scratch goes only once the
+    // container is verifiably gone (S2), else it's stuck and blocks jobs.
+    await removeJob(d.registry, d.docker, name, scratch, d.scratch.log, gone);
   }
 }

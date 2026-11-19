@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { JitResponse } from "@sdrr/shared";
 import { containerArgsProblems, rackDaemonConfig } from "@sdrr/isolation";
@@ -12,7 +12,7 @@ import { listSpool } from "../src/spool.ts";
 import { spec } from "../../isolation/test/fixtures.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
 import { BASE_IMAGE, NODE_IMAGE, RACK_NETWORKS, fakeHost, isolatedIO, rackNet, type HostKnobs } from "./fakehost.ts";
-import { quietLog, withTmp } from "./helpers.ts";
+import { dockerCalls, fakeExec, quietLog, withTmp } from "./helpers.ts";
 
 const GIB = 2 ** 30;
 const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-7", labels: ["self-hosted", "sd-rack", "linux", "x64"], encoded_jit_config: "eyJqaXQiOjF9", expires_at: "2026-11-19T12:00:00Z" };
@@ -48,6 +48,7 @@ async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { 
     host: async () => ({ gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: "192.168.77.20", lanHosts: [], sweep: [], hostMacs: [], hostIps: ["192.168.77.20"], hostKernel: "6.18.0-host", lanNames: ["s5"], wan4: [] }),
     controls: async (_ip, ports) => (ports ? [...ports].slice(0, 1) : [22]),
     freeBytes: over.free ?? (() => 100 * GIB),
+    fsType: () => 0xef53, // ext4
     isPaused: () => false,
     now: () => Date.parse("2026-11-19T10:00:00Z"),
     newId: () => `id${++n}x`,
@@ -239,4 +240,130 @@ test("G8: the self-test tries to resolve its own name AND every live job's; a re
   assert.ok(seen.flat().includes("sdrr-job-st-id1x") && seen.flat().includes("sdrr-job-1-livejob1"), JSON.stringify(seen));
   assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /dns_container_name:sdrr-job-1-livejob1 failed/.test(p)), JSON.stringify(r));
   assert.deepEqual(jitCalls, []);
+}));
+
+// ---------------------------------------------------------------- S2: removal is verified; scratch only after
+
+test("S2: a container that can't be removed stays registered, keeps its scratch, and blocks jobs until a retry succeeds", () => withTmp(async (dir) => {
+  let busy = true;
+  const { d, host, jitCalls } = await setup(dir, { rmFails: (n) => busy && !n.startsWith("sdrr-job-st-") });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /container sdrr-job-0-id2x couldn't be removed/.test(p)), JSON.stringify(r));
+  assert.ok(d.registry.containers.has("sdrr-job-0-id2x") && d.registry.stuck.has("sdrr-job-0-id2x"), "still registered, and stuck");
+  assert.ok(existsSync(join(dir, "scratch", "0-id2x")), "the scratch of a possibly live container is NOT deleted");
+  assert.equal(listSpool(join(dir, "spool")).length, 0, "its logs aren't read either");
+  // Next round: preflight retries, still busy: no JIT request at all.
+  const again = await runOneJob(d, CONFIG, 0);
+  assert.ok(again.kind === "unhealthy" && /couldn't be removed/.test(again.problems[0]!), JSON.stringify(again));
+  assert.deepEqual(jitCalls, [0], "no second /jit while a container is stuck");
+  // Once it goes away, its scratch goes too and jobs resume.
+  busy = false;
+  assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");
+  assert.ok(!existsSync(join(dir, "scratch", "0-id2x")));
+  assert.equal(d.registry.stuck.size + d.registry.containers.size + d.registry.scratch.size, 0);
+  assert.deepEqual(jitCalls, [0, 0]);
+  assert.equal(host.alive.size, 0);
+}));
+
+test("S2: Docker.remove is true only when rm worked AND ps no longer lists the exact name", async () => {
+  const mk = (h: (a: string[]) => { code?: number; stdout?: string; stderr?: string } | undefined) => new Docker(fakeExec((c) => h(c.args.slice(2))));
+  assert.equal(await mk(() => undefined).remove("sdrr-job-0-a1b"), true);
+  assert.equal(await mk((a) => (a[0] === "rm" ? { code: 1, stderr: "Error: No such container: sdrr-job-0-a1b" } : undefined)).remove("sdrr-job-0-a1b"), true, "already gone (--rm) is gone");
+  assert.equal(await mk((a) => (a[0] === "rm" ? { code: 1, stderr: "device or resource busy" } : undefined)).remove("sdrr-job-0-a1b"), false);
+  assert.equal(await mk((a) => (a[0] === "ps" ? { stdout: "sdrr-job-0-a1b\n" } : undefined)).remove("sdrr-job-0-a1b"), false, "still listed");
+  assert.equal(await mk((a) => (a[0] === "ps" ? { stdout: "sdrr-job-0-a1bc\n" } : undefined)).remove("sdrr-job-0-a1b"), true, "another name isn't this one");
+  assert.equal(await mk((a) => (a[0] === "ps" ? { code: 1, stderr: "Cannot connect" } : undefined)).remove("sdrr-job-0-a1b"), false, "can't list: not gone (fail closed)");
+  const ex = fakeExec();
+  await new Docker(ex).remove("sdrr-job-0-a1b");
+  assert.deepEqual(dockerCalls(ex.calls)[1], ["ps", "-a", "--filter", "name=^sdrr-job-0-a1b$", "--format", "{{.Names}}"]);
+});
+
+test("S2: on the time limit the container is removed BEFORE its _diag is read (no symlink swap while it lives)", () => withTmp(async (dir) => {
+  const spoolAtRm: number[] = [];
+  const { d } = await setup(dir, {
+    jobTimesOut: true,
+    onRm: (n) => { if (!n.startsWith("sdrr-job-st-")) spoolAtRm.push(listSpool(join(dir, "spool")).length); },
+  });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "done" && r.exit === "timeout" && r.spooled, JSON.stringify(r));
+  assert.equal(spoolAtRm[0], 0, "nothing was spooled while the timed-out container still existed");
+  assert.equal(listSpool(join(dir, "spool")).length, 1, "then the logs were spooled");
+}));
+
+// ---------------------------------------------------------------- S3: a throw never kills a slot
+
+test("S3: `docker run` failing after /jit is an unhealthy outcome (not a throw); nothing is left behind", () => withTmp(async (dir) => {
+  const { d, host, jitCalls } = await setup(dir, { jobRunFails: true });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && /job sdrr-job-0-id2x couldn't run: docker run failed/.test(r.problems[0]!), JSON.stringify(r));
+  assert.deepEqual(jitCalls, [0]);
+  assert.equal(host.alive.size, 0, "the created container was removed");
+  assert.deepEqual(readdirSync(join(dir, "scratch")), []);
+  assert.equal(d.registry.containers.size + d.registry.scratch.size + d.registry.stuck.size, 0);
+}));
+
+test("S3: makeScratch throwing (job or self-test) is an unhealthy outcome, not a throw", () => withTmp(async (dir) => {
+  // The job's scratch dir already exists (makeScratch refuses to reuse one: EEXIST).
+  const job = await setup(dir, {}, { newId: () => "dup1" });
+  mkdirSync(join(dir, "scratch", "0-dup1"), { recursive: true });
+  const r = await runOneJob(job.d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && /couldn't run: EEXIST/.test(r.problems[0]!), JSON.stringify(r));
+  assert.ok(existsSync(join(dir, "scratch", "0-dup1")), "a dir we didn't create isn't deleted");
+  // The self-test's scratch can't be made: a failed self-test, no /jit.
+  rmSync(join(dir, "scratch"), { recursive: true, force: true });
+  const st = await setup(dir, {}, { newId: () => "dup2" });
+  mkdirSync(join(dir, "scratch", "st-dup2"), { recursive: true });
+  const r2 = await runOneJob(st.d, CONFIG, 0);
+  assert.ok(r2.kind === "unhealthy" && r2.problems.some((p) => /self-test: self-test couldn't run: EEXIST/.test(p)), JSON.stringify(r2));
+  assert.deepEqual(st.jitCalls, []);
+}));
+
+// ---------------------------------------------------------------- S4: rules re-checked during jobs
+
+test("S4: the table disappears mid-job: every job container is killed, the outcome is unhealthy, no job until rules verify again", () => withTmp(async (dir) => {
+  const knobs: HostKnobs = {};
+  knobs.duringJob = async () => { knobs.listing = { inet: "", bridge: FIXTURE_BRIDGE }; await new Promise((r) => setTimeout(r, 60)); };
+  const { d, host, jitCalls } = await setup(dir, knobs, { rulesPollMs: 5 });
+  d.registry.containers.add("sdrr-job-1-otherjob"); // another slot's job
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /^rules: table inet sdrr is missing/.test(p)), JSON.stringify(r));
+  assert.ok(host.killed.includes("sdrr-job-0-id2x") && host.killed.includes("sdrr-job-1-otherjob"), `every job killed: ${host.killed}`);
+  assert.ok(d.registry.halt);
+  // The rules are still broken: preflight refuses, no /jit.
+  knobs.duringJob = undefined;
+  const again = await runOneJob(d, CONFIG, 0);
+  assert.ok(again.kind === "unhealthy" && again.problems.some((p) => /^rules:/.test(p)));
+  assert.deepEqual(jitCalls, [0]);
+  // Restored (nft -f worked and the listing verifies): jobs resume, the halt is cleared.
+  knobs.listing = undefined;
+  d.registry.containers.delete("sdrr-job-1-otherjob");
+  assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");
+  assert.equal(d.registry.halt, null);
+}));
+
+test("S4: a weakened (not missing) table mid-job also stops the job", () => withTmp(async (dir) => {
+  const knobs: HostKnobs = {};
+  knobs.duringJob = async () => { knobs.listing = { inet: FIXTURE_INET.replace("1.1.1.2, 9.9.9.9", "1.1.1.2, 8.8.8.8, 9.9.9.9"), bridge: FIXTURE_BRIDGE }; await new Promise((r) => setTimeout(r, 60)); };
+  const { d, host } = await setup(dir, knobs, { rulesPollMs: 5 });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /rules: set resolvers4 differs/.test(p)), JSON.stringify(r));
+  assert.ok(host.killed.includes("sdrr-job-0-id2x"));
+}));
+
+// ---------------------------------------------------------------- preflight odds and ends
+
+test("preflight: 0 bytes free is below the floor (not 'unknown'); a RAM-backed scratch is refused", () => withTmp(async (dir) => {
+  const zero = await setup(dir, {}, { free: () => 0 });
+  const r = await runOneJob(zero.d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /free disk 0 GiB is below twice/.test(p)), JSON.stringify(r));
+  assert.deepEqual(zero.jitCalls, []);
+  for (const magic of [0x01021994, 0x858458f6]) {
+    const ram = await setup(dir, {}, { fsType: () => magic });
+    const r2 = await runOneJob(ram.d, CONFIG, 0);
+    assert.ok(r2.kind === "unhealthy" && r2.problems.some((p) => /RAM filesystem/.test(p)), JSON.stringify(r2));
+    assert.deepEqual(ram.jitCalls, []);
+  }
+  const unreadable = await setup(dir, {}, { fsType: () => { throw new Error("ENOENT"); } });
+  const r3 = await runOneJob(unreadable.d, CONFIG, 0);
+  assert.ok(r3.kind === "unhealthy" && r3.problems.some((p) => /can't read the scratch filesystem type/.test(p)));
 }));

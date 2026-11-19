@@ -25,11 +25,11 @@ import {
   containerArgsProblems, jobContainerArgs, printable, type HostFacts, type Mirror, type RackRuntime, type RulesetSpec,
 } from "@sdrr/isolation";
 import { RUNNER_USER } from "@sdrr/shared";
-import { checkEngine, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
+import { checkEngine, checkRules, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
 import type { Docker } from "./docker.ts";
 import { runnerExpired, type ImageManager } from "./images.ts";
-import type { Registry } from "./registry.ts";
-import { makeScratch, removeScratch, type ScratchDeps } from "./scratch.ts";
+import { removeJob, retryStuck, type Registry } from "./registry.ts";
+import { makeScratch, type ScratchDeps } from "./scratch.ts";
 import { spoolDiag } from "./spool.ts";
 import type { Exec } from "./sys.ts";
 
@@ -65,6 +65,10 @@ export interface JobDeps {
   preflightLock: <T>(fn: () => Promise<T>) => Promise<T>;
   /** Disk watchdog poll interval (ms). */
   diskPollMs?: number;
+  /** Rules re-check interval while a job runs (ms, S4). */
+  rulesPollMs?: number;
+  /** The statfs magic of the filesystem holding a path (scratch must not be RAM-backed). */
+  fsType: (path: string) => number;
 }
 
 export type JobOutcome =
@@ -73,6 +77,9 @@ export type JobOutcome =
   | { kind: "broker_error"; error: string }
   | { kind: "refused"; problems: string[] }
   | { kind: "done"; runner: string; exit: number | "timeout"; disk: boolean; spooled: boolean };
+
+/** statfs f_type magics of RAM-backed filesystems (linux/magic.h): TMPFS_MAGIC, RAMFS_MAGIC. */
+export const RAM_FS: ReadonlySet<number> = new Set([0x01021994, 0x858458f6]);
 
 const RUNNER = (() => { const [u, g] = RUNNER_USER.split(":").map(Number); return { uid: u!, gid: g! }; })();
 
@@ -116,11 +123,23 @@ export async function preflight(d: JobDeps, c: JobConfig): Promise<CheckResult> 
   if (runnerExpired(c.runnerDeadline, new Date(d.now()))) problems.push(`runner version is past GitHub's deadline (${c.runnerDeadline}): update the image`);
   const base = d.images.ready("base");
   if (!base) problems.push("the base image isn't pulled and verified yet");
-  let free = 0;
+  // S2: a container we couldn't remove blocks everything until it's gone.
+  if (d.registry.stuck.size) {
+    const left = await retryStuck(d.registry, d.docker, d.log);
+    if (left.length) return { ok: false, problems: left };
+  }
+  let free: number | null = null;
   try { free = d.freeBytes(d.scratch.root); } catch (e) { problems.push(`can't read free disk space: ${String((e as Error).message)}`); }
-  if (free && free < c.diskFloorBytes * 2) problems.push(`free disk ${Math.floor(free / 2 ** 30)} GiB is below twice the ${Math.floor(c.diskFloorBytes / 2 ** 30)} GiB floor`);
+  // null = unreadable (reported above); 0 free is simply below the floor.
+  if (free !== null && free < c.diskFloorBytes * 2) problems.push(`free disk ${Math.floor(free / 2 ** 30)} GiB is below twice the ${Math.floor(c.diskFloorBytes / 2 ** 30)} GiB floor`);
+  // Scratch must be on the SSD, never RAM (SANDBOX: "never tmpfs").
+  try {
+    const t = d.fsType(d.scratch.root);
+    if (RAM_FS.has(t)) problems.push(`scratch ${d.scratch.root} is on a RAM filesystem (tmpfs/ramfs): job scratch must be on the SSD`);
+  } catch (e) { problems.push(`can't read the scratch filesystem type: ${String((e as Error).message)}`); }
   const rules = await ensureRules(d.exec, c.spec, d.paths.rulesFile);
   if (!rules.ok) problems.push(...rules.problems.map((p) => `rules: ${p}`));
+  else d.registry.halt = null; // re-applied and verified: jobs may run again
   // The engine as configured and as running (S6): a default of runc, a lost
   // runtime or a changed network would weaken every job started next.
   const engine = await checkEngine(d.docker, d.paths.engineConfig, c.runtime, c.spec);
@@ -151,8 +170,10 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
   const id = `${slot}-${d.newId()}`;
   const name = `sdrr-job-${id}`;
   let scratch: string | null = null;
+  let gone = false;
   d.registry.containers.add(name); // registered BEFORE docker run: a half-started run is still removed
-  try {
+
+  const body = async (): Promise<JobOutcome> => {
     scratch = makeScratch(d.scratch.root, id, RUNNER, d.scratch);
     d.registry.scratch.add(scratch);
     const args = jobContainerArgs({
@@ -166,9 +187,9 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
     await d.docker.run(args, { SDRR_JIT_CONFIG: jit.encoded_jit_config });
     d.log(`slot ${slot}: warm runner ${jit.runner_name} (${flavor}) started`);
 
-    // Wait for the one job, with the disk watchdog alongside.
+    // Wait for the one job, with two watchdogs alongside.
     let disk = false;
-    const timer = setInterval(() => {
+    const diskTimer = setInterval(() => {
       let free = Infinity;
       try { free = d.freeBytes(d.scratch.root); } catch { free = 0; } // can't read: treat as full (fail closed)
       if (free < c.diskFloorBytes && !disk) {
@@ -177,16 +198,55 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
         void d.docker.kill(name);
       }
     }, d.diskPollMs ?? 15_000);
+    // S4: the rules are re-verified while jobs run, not only before. If they're
+    // gone or changed, EVERY job container (any slot) is stopped at once.
+    let checking = false;
+    const rulesTimer = setInterval(() => {
+      if (checking) return;
+      checking = true;
+      void checkRules(d.exec, c.spec).then((r) => {
+        if (!r.ok) haltAll(d, r.problems.map((p) => `rules: ${p}`), `slot ${slot}`);
+      }, (e) => haltAll(d, [`rules: couldn't check them: ${String((e as Error).message ?? e)}`], `slot ${slot}`))
+        .finally(() => { checking = false; });
+    }, d.rulesPollMs ?? 15_000);
     let exit: number | "timeout";
-    try { exit = await d.docker.wait(name, c.jobMaxMs); } finally { clearInterval(timer); }
+    try { exit = await d.docker.wait(name, c.jobMaxMs); } finally { clearInterval(diskTimer); clearInterval(rulesTimer); }
     if (exit === "timeout") d.log(`slot ${slot}: ${jit.runner_name} hit the ${Math.round(c.jobMaxMs / 3_600_000)} h limit`);
 
+    // S2: the container must be verifiably gone BEFORE its scratch is read:
+    // scratch.ts's no-symlink-swap guarantee assumes nothing in the job can
+    // still change it (on timeout the container is still running here).
+    gone = await d.docker.remove(name);
     let spooled = false;
-    try { spooled = spoolDiag(scratch, d.paths.spoolDir, jit.runner_name, d.now(), d.log) !== null; } catch (e) { d.log(`slot ${slot}: couldn't spool logs: ${String((e as Error).message)}`); }
+    if (!gone) d.log(`slot ${slot}: ${name} couldn't be removed: its logs aren't read and its scratch is kept`);
+    else {
+      try { spooled = spoolDiag(scratch, d.paths.spoolDir, jit.runner_name, d.now(), d.log) !== null; } catch (e) { d.log(`slot ${slot}: couldn't spool logs: ${String((e as Error).message)}`); }
+    }
+    if (d.registry.halt) return { kind: "unhealthy", problems: [...d.registry.halt, `(${jit.runner_name} was stopped: the rules changed while it ran)`] };
     return { kind: "done", runner: jit.runner_name, exit, disk, spooled };
-  } finally {
-    await d.docker.remove(name);
-    d.registry.containers.delete(name);
-    if (scratch) { removeScratch(scratch, d.log); d.registry.scratch.delete(scratch); }
+  };
+
+  let outcome: JobOutcome;
+  try {
+    outcome = await body();
+  } catch (e) {
+    // S3: `docker run` failing after /jit, a scratch that can't be made, ...
+    // An unhealthy outcome, never an exception that kills the slot.
+    outcome = { kind: "unhealthy", problems: [`job ${name} couldn't run: ${printable(String((e as Error).message ?? e), 300)}`] };
   }
+  // Always: remove the container (verified), and its scratch only once it's gone.
+  gone = await removeJob(d.registry, d.docker, name, scratch, d.log, gone);
+  if (!gone) {
+    const stuck = `container ${name} couldn't be removed: no job until it's gone`;
+    outcome = outcome.kind === "unhealthy" ? { ...outcome, problems: [...outcome.problems, stuck] } : { kind: "unhealthy", problems: [stuck] };
+  }
+  return outcome;
+}
+
+/** Rules lost or changed mid-job: kill every job container on the machine and hold until preflight re-applies them. */
+function haltAll(d: JobDeps, problems: string[], who: string): void {
+  if (d.registry.halt) return;
+  d.registry.halt = problems;
+  d.log(`${who}: ${problems.join("; ")}: stopping every job`);
+  for (const n of d.registry.containers) void d.docker.kill(n);
 }

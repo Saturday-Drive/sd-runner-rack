@@ -80,7 +80,8 @@ test("a held machine never runs checks or asks for a job; the status file says p
 
 test("cleanup: registered containers and scratch are removed; leftovers swept at start", () => withTmp(async (dir) => {
   const log = quietLog();
-  const exec = fakeExec((c) => (c.args[2] === "ps" ? { stdout: "sdrr-job-0-old\nsdrr-job-st-x\nsdrr-jobber\n" } : undefined));
+  // Only the prefix listing shows leftovers; the per-name check after rm -f finds each one gone.
+  const exec = fakeExec((c) => (c.args[2] === "ps" && c.args.includes("name=^sdrr-job-") ? { stdout: "sdrr-job-0-old\nsdrr-job-st-x\nsdrr-jobber\n" } : undefined));
   const docker = new Docker(exec);
   const reg = newRegistry();
   mkdirSync(join(dir, "s1"));
@@ -236,4 +237,69 @@ test("G2: host facts fall back to `ip route get` when the main table has no usab
   assert.equal((await collectHostFacts(normal, "10.213.0.1", { hosts: [], names: [] }, { hostname: "s5" })).hostLanIp, "192.168.77.20");
   assert.ok(!normal.calls.some((c) => c.args.includes("get")));
   assert.deepEqual(lanNamesFor([], ""), []);
+});
+
+// ---------------------------------------------------------------- S2 / S3 at the agent level
+
+test("S2: a start-up sweep that can't list containers keeps scratch and leaves the machine unhealthy until it can", () => withTmp(async (dir) => {
+  const log = quietLog();
+  let psDown = true;
+  const exec = fakeExec((c) => (c.args[2] === "ps" && psDown ? { code: 1, stderr: "Cannot connect to the Docker daemon" } : undefined));
+  const docker = new Docker(exec);
+  mkdirSync(join(dir, "scratch", "0-live"), { recursive: true });
+  const r = await sweepLeftovers(docker, join(dir, "scratch"), log);
+  assert.equal(r.ok, false);
+  assert.match(r.problems[0]!, /couldn't list leftover containers/);
+  assert.ok(existsSync(join(dir, "scratch", "0-live")), "never delete scratch a live container may still use");
+  // A leftover that can't be removed keeps ITS scratch; the others go.
+  psDown = false;
+  mkdirSync(join(dir, "scratch", "1-dead"), { recursive: true });
+  const stuck = fakeExec((c) => {
+    const a = c.args.slice(2);
+    if (a[0] === "ps" && a.includes("name=^sdrr-job-")) return { stdout: "sdrr-job-0-live\nsdrr-job-1-dead\n" };
+    if (a[0] === "rm" && a[2] === "sdrr-job-0-live") return { code: 1, stderr: "device or resource busy" };
+    if (a[0] === "ps" && a.includes("name=^sdrr-job-0-live$")) return { stdout: "sdrr-job-0-live\n" };
+    return undefined;
+  });
+  const r2 = await sweepLeftovers(new Docker(stuck), join(dir, "scratch"), log);
+  assert.equal(r2.ok, false);
+  assert.deepEqual(r2.problems, ["leftover container sdrr-job-0-live couldn't be removed"]);
+  assert.ok(existsSync(join(dir, "scratch", "0-live")) && !existsSync(join(dir, "scratch", "1-dead")));
+}));
+
+test("S2: Agent.run starts no slot (no /jit) until the start-up sweep succeeds; the status says why", async () => {
+  const statuses: Array<{ health: string; problems: string[] }> = [];
+  const { agent, jit } = agentWith(async () => ({ status: "approved", paused_by_watchdog: false }), statuses);
+  let tries = 0;
+  (agent.d.docker as unknown as { jobContainers: () => Promise<string[]> }).jobContainers = async () => {
+    if (++tries < 3) throw new Error("Cannot connect to the Docker daemon");
+    agent.stopped = true; // the third try works; stop before any slot runs a job
+    return [];
+  };
+  const sleeps: number[] = [];
+  agent.d.sleep = async (ms) => { sleeps.push(ms); };
+  assert.equal(await agent.sweepUntilClean(), true);
+  assert.equal(tries, 3);
+  assert.deepEqual(sleeps, [BACKOFF_MIN_MS, 2 * BACKOFF_MIN_MS], "backs off between tries");
+  assert.ok(statuses.some((s) => s.health === "unhealthy" && /start-up sweep failed: couldn't list leftover containers/.test(s.problems[0] ?? "")), JSON.stringify(statuses.at(-1)));
+  assert.deepEqual(jit, []);
+  assert.deepEqual(agent.lastProblems, [], "cleared once the sweep worked");
+});
+
+test("S3: an exception inside a slot becomes an unhealthy outcome with the reason; the slot lives on", async () => {
+  const statuses: Array<{ health: string; problems: string[]; slots: Array<{ state: string }> }> = [];
+  const { agent } = agentWith(async () => ({ status: "approved", paused_by_watchdog: false }), statuses);
+  await agent.heartbeatOnce();
+  agent.d.preflightLock = async () => { throw new TypeError("boom: something unexpected"); };
+  const r = await agent.slotOnce(0, 0);
+  assert.deepEqual(r.outcome, { kind: "unhealthy", problems: ["internal error: boom: something unexpected"] });
+  assert.equal(r.waitMs, BACKOFF_MIN_MS);
+  const s = statuses.at(-1)!;
+  assert.equal(s.health, "unhealthy");
+  assert.equal(s.slots[0]!.state, "unhealthy");
+  // And it reports unhealthy to the broker.
+  let sent: { healthy: boolean } | null = null;
+  agent.d.heartbeat = async (req) => { sent = req; return { status: "approved", paused_by_watchdog: false } as never; };
+  await agent.heartbeatOnce();
+  assert.equal(sent!.healthy, false);
 });

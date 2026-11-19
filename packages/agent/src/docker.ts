@@ -70,9 +70,23 @@ export class Docker {
     return r.code === 0 ? parseExitCode(r.stdout) : 1;
   }
 
-  /** Remove a container by name, whether running or not. Never throws (used in finally blocks). */
-  async remove(name: string): Promise<void> {
-    try { await this.raw(["rm", "-f", name], 60_000); } catch { /* best effort */ }
+  /**
+   * Remove a container by name, whether running or not, and VERIFY it's gone
+   * (S2): true only when `rm -f` succeeded and `ps -a` with an exact name
+   * filter no longer lists it. A failed or unreadable `ps` is "not gone"
+   * (fail closed). Never throws.
+   */
+  async remove(name: string): Promise<boolean> {
+    try {
+      const rm = await this.raw(["rm", "-f", name], 60_000);
+      // "No such container" is fine (already gone, e.g. --rm); the ps below decides.
+      if (rm.code !== 0 && !/No such container/i.test(rm.stderr)) return false;
+      const ps = await this.raw(["ps", "-a", "--filter", `name=^${name}$`, "--format", "{{.Names}}"], 30_000);
+      if (ps.code !== 0) return false;
+      return !ps.stdout.split("\n").map((x) => x.trim().replace(/^\//, "")).includes(name);
+    } catch {
+      return false;
+    }
   }
 
   async kill(name: string): Promise<void> {
