@@ -5,15 +5,16 @@
  * config/runner-group.json (bundled at deploy from `main`, which only
  * reviewed PRs change). On ANY difference — visibility, public repos
  * allowed, the repository list, a repository that isn't private, the group
- * name — the broker stops minting JIT configs and alerts. It never fixes the
+ * name, a workflow-only repository (workflow_repositories) that is gone,
+ * public or outside the org — the broker stops minting JIT configs and alerts. It never fixes the
  * group itself (it has no code path that could).
  *
  * Fail closed in time, too: /jit trusts a verdict only while it's fresh
  * (STALE_AFTER_S). If the cron stops running, minting stops on its own.
  */
 
-import { RUNNER_GROUP_NAME, runnerGroupConfigured, type RunnerGroupConfig } from "@sdrr/shared";
-import type { GroupRepo, RunnerGroup } from "./github.ts";
+import { ORG, RUNNER_GROUP_NAME, runnerGroupConfigured, type RunnerGroupConfig } from "@sdrr/shared";
+import type { GroupRepo, OrgRepo, RunnerGroup } from "./github.ts";
 
 /** A verdict older than this is not trusted (3 missed 5-minute runs). */
 export const STALE_AFTER_S = 15 * 60;
@@ -54,10 +55,29 @@ export function compareGroup(cfg: RunnerGroupConfig, group: RunnerGroup, repos: 
   return problems;
 }
 
+/**
+ * Check one workflow-only repository (config/runner-group.json
+ * workflow_repositories, docs/WP-TESTING.md 2.2) as GitHub answers it now.
+ * `live` null = GitHub said 404: the repo is gone, renamed away, or the App
+ * can't see it. Pure; every failure is named.
+ */
+export function compareWorkflowRepo(expected: string, live: OrgRepo | null): string[] {
+  const want = expected.toLowerCase();
+  if (live === null) return [`workflow repository missing or not visible to the App: ${want}`];
+  const problems: string[] = [];
+  if (live.full_name.toLowerCase() !== want) problems.push(`workflow repository answered as another repo: ${want}`);
+  if (live.owner_login !== ORG) problems.push(`workflow repository is not owned by ${ORG}: ${want}`);
+  // `private: true` covers "internal" too on Enterprise; require visibility
+  // "private" when GitHub reports it (it always does today).
+  if (live.private !== true || (live.visibility !== "" && live.visibility !== "private")) problems.push(`workflow repository is not private: ${want}`);
+  return problems;
+}
+
 /** Run one check. Any error (GitHub down, bad config) is a failed verdict, never a pass. */
 export async function checkGroup(cfg: RunnerGroupConfig, gh: {
   getRunnerGroup(id: number): Promise<RunnerGroup>;
   listRunnerGroupRepos(id: number): Promise<GroupRepo[]>;
+  getOrgRepo?(name: string): Promise<OrgRepo | null>;
 }, nowIso: string, workflows: string[] | null = null): Promise<Verdict> {
   if (!runnerGroupConfigured(cfg)) return { ok: false, problems: ["runner group id not configured (config/runner-group.json group_id is null)"], checked_at: nowIso };
   try {
@@ -65,6 +85,13 @@ export async function checkGroup(cfg: RunnerGroupConfig, gh: {
     if (group.id !== cfg.group_id) return { ok: false, problems: ["GitHub returned a different group id"], checked_at: nowIso };
     const repos = await gh.listRunnerGroupRepos(cfg.group_id);
     const problems = compareGroup(cfg, group, repos, workflows);
+    // Workflow-only repos are checked live on every run, never trusted from
+    // the config alone. No way to look them up: a failed verdict.
+    for (const full of cfg.workflow_repositories ?? []) {
+      if (!gh.getOrgRepo) { problems.push("workflow repositories can't be checked (no repository lookup)"); break; }
+      const name = full.slice(full.indexOf("/") + 1);
+      problems.push(...compareWorkflowRepo(full, await gh.getOrgRepo(name)));
+    }
     return { ok: problems.length === 0, problems, checked_at: nowIso };
   } catch (e) {
     return { ok: false, problems: [`could not read the runner group (${e instanceof Error ? e.message : "error"})`], checked_at: nowIso };

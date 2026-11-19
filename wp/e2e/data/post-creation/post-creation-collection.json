@@ -1,0 +1,13 @@
+{
+  "id": "post-creation",
+  "label": "Post Creation",
+  "tests": {
+    "multiple-csv-headers": {
+      "id": "97-post-creation",
+      "label": "Categories names including comas creates new different categories instead of assigning one category",
+      "description": "Using a single category name like 'Thing1, Thing2, Thing3' as an option of a Term list field in a Post Creation action will cteate three new terms instead of assigning the Term",
+      "form-import-filename": "97-post-creation",
+      "submissions-import-filename": ""
+    }
+  }
+}

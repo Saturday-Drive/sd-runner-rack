@@ -67,6 +67,20 @@ jobs:
       - name: Setup script tests (setup.sh)
         run: bash test-setup.sh
 
+      # pick-runner against a fake broker over HTTPS on 127.0.0.1 (throwaway
+      # cert), plus its secrets guard. No network beyond loopback.
+      - name: pick-runner action tests
+        run: bash actions/pick-runner/test-pick-runner.sh
+
+      # The E2E snapshot sync script against file:// fixture repos (no network).
+      - name: E2E snapshot sync tests (wp/e2e/sync.sh)
+        run: bash wp/e2e/test-sync.sh
+
+      # The committed snapshots still match their lock files and pass the scan.
+      # (npm test runs wp/e2e/snapshot.test.ts too; this is the plain bash check.)
+      - name: E2E snapshots match their lock files
+        run: bash wp/e2e/sync.sh verify
+
       - name: Shell syntax
         run: |
           git ls-files -z '*.sh' | xargs -0 -r -n1 bash -n

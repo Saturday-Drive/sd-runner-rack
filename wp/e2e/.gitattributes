@@ -1,0 +1,4 @@
+# Snapshots are byte-exact copies of one source commit (tree_sha256 in the lock files):
+# git must never convert their line endings on commit or checkout.
+toolkit/** -text
+data/** -text

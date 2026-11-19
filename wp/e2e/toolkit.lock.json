@@ -1,0 +1,27 @@
+{
+  "$comment": "Pinned snapshot of Saturday-Drive/nf-e2e-testing-toolkit at one exact commit (docs/WP-TESTING.md 2.5). Written by wp/e2e/sync.sh import; never edit by hand: CI (wp/e2e/sync.sh verify, wp/e2e/snapshot.test.ts) checks the directory against tree_sha256.",
+  "name": "toolkit",
+  "source_repository": "Saturday-Drive/nf-e2e-testing-toolkit",
+  "source_commit": "7144d7f30d7885d0952fa6cfc9f12e38513a9b05",
+  "imported_at": "2026-11-19",
+  "files": 63,
+  "bytes": 2519966,
+  "excluded_top_level": [
+    ".github",
+    ".claude",
+    "coverage",
+    "__tests__",
+    "jest.config.js",
+    ".vscode",
+    ".idea"
+  ],
+  "excluded_any_depth": [
+    "node_modules",
+    ".gitignore",
+    ".gitattributes",
+    ".gitmodules",
+    ".DS_Store"
+  ],
+  "tree_hash_format": "sha256 of one line per regular file, sorted by path bytes: \"<100644|100755> <sha256 of the file> <path relative to the snapshot dir>\\n\"",
+  "tree_sha256": "4d4bca08d2612f179f6081587d1a11973408e531178beaa853d1faa09bb569e8"
+}

@@ -46,6 +46,8 @@ Adding a repo: only add **private** repos that pass the [onboarding checklist](U
 
 The broker never changes the group itself (see [ARCHITECTURE.md](ARCHITECTURE.md#broker-hardening)). Until both steps match, the watchdog keeps the rack paused.
 
+**Restricting the group to workflows** (optional, `restricted_to_workflows` in GitHub): list the exact refs in `config/runner-group.json` as `restricted_workflows`, in the same PR as the UI change. A reusable workflow that lives in an org repo **outside** the group's repositories (for example `Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@refs/heads/main`, [WP-TESTING.md](WP-TESTING.md#22-no-secrets-on-the-rack-rule-3)) is allowed only when that repo is listed in **`workflow_repositories`**, never added to `repositories` (that would give its own workflows the rack), and only at `@refs/heads/main` or a full commit SHA. The watchdog then checks every workflow repository live on each run (it must exist, be private and belong to Saturday-Drive), so **the App's installation must include that repo** (Metadata: read is enough; it is never written). ⚠️ GitHub documents workflow access for groups in its Enterprise Cloud and Server docs only; check the group's settings page shows "Workflow access" on our Team plan before relying on it.
+
 The GitHub docs confirm that organizations on the **Team plan** can create custom runner groups, and that a group allows only private repos by default.
 
 ## 4. Org Actions settings *(owner)*: check these
@@ -53,6 +55,7 @@ The GitHub docs confirm that organizations on the **Team plan** can create custo
 - **Fork pull request workflows in private repos:** off, or at least "require approval".
 - Allowed actions: prefer "selected", or at least require SHA pinning.
 - The default `GITHUB_TOKEN` permission: **read**.
+- **This repo** (sd-runner-rack, private): Settings → Actions → General → Access → "Accessible from repositories in the Saturday-Drive organization", so other org repos can call `actions/pick-runner` (the [hosted fallback](USING-THE-RACK.md#hosted-fallback)). Callers pin it to a full commit SHA.
 
 ## 5. Deploy the broker
 

@@ -1,0 +1,35 @@
+{
+  "id": "uploads",
+  "label": "File Uploads",
+  "tests": {
+    "basic-file-upload": {
+      "id": "basic-file-upload",
+      "label": "basic-file-upload",
+      "description": "Default file upload behaviour",
+      "form-import-name": "basic-file-upload",
+      "submissions-import-filename": ""
+    },
+    "xss-display-on-fu-page": {
+      "id": "xss-display-on-fu-page",
+      "label": "XSS injection in file name executes on File Uploads page",
+      "description": "If a filename contains executable script, ensure this script does not execute when displayed on the File Upload page",
+      "form-import-filename": "617-xss-display-on-fu-page",
+      "submissions-import-filename": "617-xss-display-on-fu-page",
+      "file-uploads-filename": "617-xss-display-on-fu-page"
+    },
+    "676-repeater-file-upload": {
+      "id": "676-repeater-file-upload",
+      "label": "File uploads in Repeater fields save all instances",
+      "description": "Verify that file uploads within a Repeater field save correctly for multiple repeated sets, not just the first one",
+      "form-import-filename": "676-repeater-file-upload",
+      "submissions-import-filename": ""
+    },
+    "788-xss-file-upload-output": {
+      "id": "788-xss-file-upload-output",
+      "label": "XSS in file upload output paths is escaped",
+      "description": "Verify that malicious filenames are sanitized in AJAX response and escaped in admin submissions view and merge tag output",
+      "form-import-filename": "788-xss-file-upload",
+      "submissions-import-filename": ""
+    }
+  }
+}

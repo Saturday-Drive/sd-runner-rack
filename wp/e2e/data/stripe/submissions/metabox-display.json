@@ -1,0 +1,39 @@
+[
+    {
+        "test_description":"Stripe submission 1",
+        "test_notes":"This is a successful live test",
+        "stripe_live":"1",
+        "stripe_payment_status":"Success",
+        "stripe_token":"stripeToken1",
+        "stripe_customer_id":"stripeCustomerId1",
+        "stripe_charge_id":"stripeChargeId1",
+        "stripe_subscription_id":"stripeSubscriptionId1",
+        "stripe_last_four":"1234",
+        "stripe_brand":"visaxxx",
+        "stripe_error":""
+    },
+    {
+        "test_description":"Stripe submission 2",
+        "test_notes":"This is an unsuccessful live test",
+        "stripe_payment_status":"Failure",
+        "stripe_live":"1",
+        "stripe_error":"I had an error"
+    },
+    {
+        "test_description":"Stripe submission 3",
+        "test_notes":"This is a successful sandbox test",
+        "stripe_payment_status":"Success",
+        "stripe_token":"stripeToken1",
+        "stripe_customer_id":"stripeCustomerId1",
+        "stripe_charge_id":"stripeChargeId1",
+        "stripe_subscription_id":"stripeSubscriptionId1",
+        "stripe_last_four":"1234",
+        "stripe_brand":"visaxxx"
+    },
+    {
+        "test_description":"Stripe submission 4",
+        "test_notes":"This is an unsuccessful sandbox test",
+        "stripe_payment_status":"Failure",
+        "stripe_error":"I had an error - SAD"
+    }
+]

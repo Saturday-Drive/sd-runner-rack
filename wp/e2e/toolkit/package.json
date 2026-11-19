@@ -1,0 +1,84 @@
+{
+  "name": "@ninja-forms/e2e-testing-toolkit",
+  "version": "1.1.0",
+  "description": "Centralized E2E testing toolkit for Ninja Forms and add-ons with WP-env and Cypress",
+  "author": "Saturday Drive",
+  "license": "GPL-2.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Saturday-Drive/nf-e2e-testing-toolkit.git"
+  },
+  "main": "lib/index.js",
+  "bin": {
+    "nf-e2e": "./bin/cli.js",
+    "nf-e2e-cleanup": "./bin/cleanup.js",
+    "nf-e2e-setup": "./bin/setup.js",
+    "nf-e2e-start": "./bin/start.js",
+    "nf-e2e-test": "./bin/test.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "config/",
+    "scripts/",
+    "templates/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "postinstall": "node lib/postinstall.js",
+    "test": "jest",
+    "test:unit": "jest --coverage",
+    "test:watch": "jest --watch",
+    "setup": "node bin/setup.js",
+    "cleanup": "node bin/cleanup.js"
+  },
+  "dependencies": {
+    "@wordpress/env": "^10.9.0",
+    "canvas": "^2.11.2",
+    "pdfjs-dist": "^3.11.174",
+    "pixelmatch": "^5.3.0",
+    "pngjs": "^7.0.0",
+    "adm-zip": "^0.5.16",
+    "axe-core": "^4.10.0",
+    "chalk": "^4.1.2",
+    "commander": "^11.1.0",
+    "cypress": "^14.0.2",
+    "cypress-axe": "^1.5.0",
+    "cypress-fail-fast": "^7.1.0",
+    "cypress-iframe": "^1.0.1",
+    "cypress-plugin-tab": "^1.0.5",
+    "cypress-real-events": "^1.13.0",
+    "dotenv": "^16.3.1",
+    "execa": "^5.1.1",
+    "fs-extra": "^11.2.0",
+    "inquirer": "^8.2.5",
+    "ora": "^5.4.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "eslint": "^8.56.0",
+    "jest": "^29.7.0"
+  },
+  "resolutions": {
+    "simple-git": "3.31.1",
+    "fast-xml-parser": "5.4.2"
+  },
+  "peerDependencies": {
+    "node": ">=18.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=9.0.0"
+  },
+  "keywords": [
+    "ninja-forms",
+    "e2e",
+    "testing",
+    "cypress",
+    "wp-env",
+    "wordpress",
+    "automation",
+    "e2e-testing"
+  ]
+}

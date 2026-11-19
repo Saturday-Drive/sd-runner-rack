@@ -1,0 +1,9 @@
+[
+    {
+        "single_line_text":"submission number 1",
+        "anet_payment_status":"Ok",
+        "anet_transaction_id":"80099999572",
+        "anet_card_type":"Visa",
+        "anet_card_last_4":"4242"
+    }
+]
