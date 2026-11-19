@@ -7,7 +7,7 @@ Pool spare computers across the Saturday Drive team into one rack of **self-host
 ## How it works
 
 1. **Find machines (only when a person asks).** On your own network, you run `sdrr scan`. It lists the computers it finds and which ones could become runners. It only reports and never changes anything. Nothing else in the system scans the network.
-2. **Enroll a machine (also only when a person asks).** On the spare machine itself, you run `sdrr enroll`. It sets up a sandbox for jobs, a firewall that keeps that sandbox off your home network, and a background agent. You approve the enrollment with your GitHub login.
+2. **Set up a machine (also only when a person asks).** On the spare machine itself, you clone this repo and run `./setup.sh`, which installs a verified Node and runs `sdrr enroll` for you. It sets up a sandbox for jobs, a firewall that keeps that sandbox off your home network, and a background agent. You approve the enrollment with your GitHub login.
 3. **Run one job, then start fresh.** The agent asks the rack broker for a one-time GitHub runner config, runs **exactly one job** in a fresh sandbox, wipes the sandbox, and then asks again.
 4. **Repos opt in.** Workflows target `runs-on: [self-hosted, sd-rack, linux, x64]`. An admin must have added the repo to the `sd-runner-rack` runner group.
 
@@ -53,7 +53,7 @@ A job only ever sees its own container: no host processes, files, Wi-Fi, ARP tab
 
 | Doc | For | Contents |
 |-----|-----|----------|
-| [docs/INSTALL.md](docs/INSTALL.md) | Teammates adding a machine | Clone, scan, enroll, pause, remove |
+| [docs/INSTALL.md](docs/INSTALL.md) | Teammates adding a machine | Clone, `./setup.sh`, status, update, pause, remove |
 | [docs/USING-THE-RACK.md](docs/USING-THE-RACK.md) | Repo maintainers | Opting in, `runs-on`, what must not run on the rack |
 | [docs/ADMIN-SETUP.md](docs/ADMIN-SETUP.md) | Org admin / app manager | GitHub App, runner group, broker, org settings |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Contributors | Components, trust boundaries, job lifecycle |
@@ -70,16 +70,21 @@ A job only ever sees its own container: no host processes, files, Wi-Fi, ARP tab
 
 ## Quickstart (not yet run on a rack host)
 
-```bash
-git clone https://github.com/Saturday-Drive/sd-runner-rack.git
-cd sd-runner-rack
-npm ci --ignore-scripts   # exact pinned versions; no build step (Node runs the .ts directly)
+On the spare Ubuntu 24.04/26.04 machine itself, in a terminal:
 
-npx sdrr doctor          # checks this machine can host a runner
-npx sdrr scan            # optional: list candidate computers on your network
-sudo npx sdrr enroll     # on the spare Ubuntu machine itself (needs the v1 CLI wiring)
-npx sdrr status
+```bash
+git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && ./setup.sh
 ```
+
+`./setup.sh` checks the machine, installs a signature-verified Node 22 if needed, runs `sdrr doctor`, then guides you through `sdrr enroll` (one confirmation, a GitHub sign-in). A rack admin then approves the machine. Afterwards:
+
+```bash
+./setup.sh status     # health, approval, versions (no sudo)
+./setup.sh update     # when it says OUTDATED: fast-forward to main, refresh, self-test, restart
+sudo ./setup.sh remove
+```
+
+For development (tests, `sdrr scan` from your own computer): `npm ci --ignore-scripts`, then `npm test` and `npx sdrr <command>`. See [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Origins
 

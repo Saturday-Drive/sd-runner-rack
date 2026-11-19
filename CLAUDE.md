@@ -10,7 +10,8 @@ sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-l
 - `docs/CACHING.md`: warm starts, mirrors, the DNS cache and the M2 speed test plan. Rules C1–C9 are hard constraints. Above all: nothing a job writes is ever served to another job, except through GitHub's own cache authorization.
 - The broker never calls runner-group-changing endpoints. A watchdog stops JIT minting if the group drifts. Enrollment needs admin approval.
 - `docs/HARDWARE.md`: host requirements. A host OS without security updates is refused; Ubuntu is the answer for old machines.
-- `sdrr enroll` installs every dependency itself (pinned checksums, keys or digests), and `sdrr remove` must undo all of it.
+- `./setup.sh` (bash, on the machine itself) installs a verified Node and runs `sdrr enroll`, which installs every dependency itself (pinned checksums, keys or digests); `sdrr remove` and `./setup.sh remove` must undo all of it.
+- The agent is two processes: root `sdrr-agent` (nft, engine, containers; never talks to the broker) and `sdrr-agent-net` as the locked `sdrr-agent` user (machine key, broker client). `config/rack.json` is the only source of rack settings; `agent.json` holds only the machine's own values.
 
 ## Hard rules
 - Jobs are ephemeral: one JIT runner per job, and the sandbox is destroyed or wiped afterwards.

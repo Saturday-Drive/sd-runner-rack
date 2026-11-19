@@ -28,7 +28,18 @@ Out of scope: a compromised GitHub, an attacker with physical access, or a teamm
 | 3 | No secrets on the rack | Secret theft by threat 1 | Policy in [USING-THE-RACK.md](USING-THE-RACK.md). The runner group can be limited to specific workflow files (`restricted_to_workflows`). Repos without secrets are preferred. |
 | 4 | Network isolation and encapsulation | Pivoting into, or even discovering, home LANs and host details (threat 1) | Each job runs in a container or VM with its own network stack. The host filters the sandbox network in both directions. A discovery self-test runs before every job. See [SANDBOX.md](SANDBOX.md) and [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md). |
 | 5 | No admin tokens handed out | Credential sprawl (threat 3) | Only the broker holds the App key. Machines hold a per-machine Ed25519 key that can only ask for JIT configs and can be revoked. |
-| 6 | Opt-in only | Accidental or automatic takeover of devices; untrusted hosts receiving code | `scan` only reports. `enroll` runs locally, needs admin rights on the machine plus the owner's GitHub sign-in, and refuses to run inside CI. **A rack admin approves every machine** before it gets any job. |
+| 6 | Opt-in only | Accidental or automatic takeover of devices; untrusted hosts receiving code | `scan` only reports. Each machine is set up **from itself**: a person clones the repo on it and runs `./setup.sh` at its terminal; `setup.sh` and `enroll` refuse without a terminal or inside CI, need admin rights on the machine plus the owner's GitHub sign-in. Nothing provisions a machine from another computer. **A rack admin approves every machine** before it gets any job. |
+
+## What a compromise of each agent process gets
+
+The agent runs as two processes (ARCHITECTURE "Trust boundaries"), so neither half alone holds everything:
+
+| Compromised | Gets | Doesn't get |
+|---|---|---|
+| **`sdrr-agent-net`** (the locked `sdrr-agent` user) | The machine key: it can do what the key can (ask JIT configs for **this** machine's own slots, heartbeat, upload this machine's logs, revoke this machine), and read the redacted runner logs waiting in the spool. It can tell root lies (a fake heartbeat answer, a JIT config the shared contract accepts) | Root: no capabilities, no write access to the system (`ProtectSystem=strict`), no shell, no password. It can't touch nft, the rack engine, a job, scratch or the mirrors. A JIT config it hands root still runs only in a fresh hardened sandbox behind the firewall, like any job |
+| **`sdrr-agent`** (root) | The machine: root can read the key file too, and change the firewall | Nothing beyond what root on the host already had. What changes is the surface: the root process no longer parses anything from the network, so a malicious broker response (or a man in the middle) reaches only the unprivileged process, and only after the shared validators |
+
+**Accepted for v1:** the net side's answers are trusted after validation (root can't tell a real JIT config from a fake one that has the right shape); a fake one can only make root start a sandboxed runner that fails to register. 🔶 The unit hardening is checked on s5 ([MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md#86-the-two-agent-processes-and-the-locked-user)).
 
 ## Remaining risks we accept for v1
 
@@ -38,6 +49,7 @@ Out of scope: a compromised GitHub, an attacker with physical access, or a teamm
 - **Broker compromise** would expose the App key, which can edit the runner group (GitHub's "Self-hosted runners: write" permission covers runner groups too and can't be split). Mitigated by the minimal broker, the group watchdog that stops JIT minting on any drift, and key rotation. See [ARCHITECTURE.md](ARCHITECTURE.md#broker-hardening).
 - **Container escape on macOS and Windows hosts (v1.1)** lands in the rack VM, not on the host. The VM holds no machine key, is filtered again at the host boundary (layer 2), and is rebuilt weekly. That cuts persistence down to a week at most, and less once a health check fails.
 - **A host OS without security updates** would undermine every layer. `sdrr doctor` refuses to enroll one (see [HARDWARE.md](HARDWARE.md)).
+- **A machine on an old configuration.** Machines update themselves only when a person runs `./setup.sh update` (fast-forward to reviewed `main` only). Until then the broker refuses `/jit` to any machine whose rack config hash or agent version isn't the current one (`outdated`), so an old config never runs a job; it only idles.
 - **The job sees the teammate's public IP** through any server it contacts. See [SANDBOX.md](SANDBOX.md#what-the-job-can-still-see-accepted).
 - We rejected user-account sandboxes, the owner's Docker Desktop and Kubernetes. See [SANDBOX.md](SANDBOX.md#why-not-a-user-account-docker-desktop-or-kubernetes).
 - **Supply chain of what enroll installs** (Docker packages, Lima, Ubuntu images, the runner image): everything is checked against pinned keys, checksums or digests, and pins are updated only by reviewed PRs to this repo.
@@ -52,3 +64,4 @@ Out of scope: a compromised GitHub, an attacker with physical access, or a teamm
 - Machines in `pending`: approve or reject them; don't leave them waiting.
 - The broker's list of enrolled machines: remove stale ones.
 - `sdrr status` on each machine reports `isolation: ok`.
+- `sdrr rack`: every machine `current`; ask the owners of `outdated` ones to run `./setup.sh update`.

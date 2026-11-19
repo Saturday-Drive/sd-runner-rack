@@ -380,19 +380,19 @@ sudo nft -c -f /tmp/sdrr.nft && echo "syntax ok"
 **Expect:** `syntax ok` (`-c` checks without loading).
 **Proves:** both tables, as generated, are accepted by s5's kernel and nft.
 
-## Step 8: `sdrr enroll` on s5
+## Step 8: `./setup.sh` on s5
 
-*From: m4 §5, §9c; m3 §6 (enrollment row).*
+*From: m4 §5, §9c; m3 §6 (enrollment row); PR #8 (setup.sh, the two agent processes, one rack configuration).*
 
 ### 8.1 Enroll
 
-**Who:** Nico. **Where:** s5.
+**Who:** Nico. **Where:** s5, at its terminal (or `ssh -t s5`), in a fresh clone.
 
 ```bash
-sudo npx sdrr enroll
+git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && ./setup.sh
 ```
 
-**Expect, in order:** the plan is shown and needs confirmation; the Docker apt key fingerprint check passes (`9DC858229FC7DD38854AE2D88D81803C0EBFCD88`, exactly one key in the file); gVisor's SHA-512 passes; the engine check passes (`docker info` shows the rack runtime as default); the **full self-test passes before any broker call**; a device code appears; status becomes `pending approval`.
+**Expect, in order:** `Step 1/5` says s5 is Ubuntu 26.04 x86_64 and re-runs itself with sudo (your password); `Step 2/5` uses a system Node 22.18+ or installs the pinned one to `/opt/sdrr/node/v22.23.5` ("verified (signed by ...)"); `Step 3/5` doctor passes; `Step 4/5` enroll prints `Step 1/7` ... `Step 7/7`; the plan is shown once and needs `yes`; the Docker apt key fingerprint check passes (`9DC858229FC7DD38854AE2D88D81803C0EBFCD88`, exactly one key in the file); gVisor's SHA-512 passes; the engine check passes (`docker info` shows the rack runtime as default); the **full self-test passes before any broker call**, shown as a `PASS` list; the device code appears in a box; the summary shows the machine id, owner, labels, slots and "waiting for a runner-rack-admins approval"; `./setup.sh status` shows `pending approval`.
 
 ```bash
 sudo cat /etc/sd-runner-rack/install-manifest.json | jq '.entries[].step'
@@ -402,17 +402,20 @@ sudo cat /etc/sd-runner-rack/install-manifest.json | jq '.entries[].step'
 **Proves:** the real install against real apt, systemd and Docker.
 
 - [ ] **Agent code location.** Run enroll from a clone under `/home` on purpose. Then `systemctl cat sdrr-agent` shows `ExecStart=<node> /opt/sdrr/agent/<version>-<hash>/packages/agent/src/main.ts`, `ProtectHome=yes` is still set, `sudo find /opt/sdrr/agent ! -user root` prints nothing, and `systemctl status sdrr-agent` is active (the service runs from the root-owned copy, never the checkout). Record `which node` and `readlink -f "$(which node)"` on s5: if it's under `/home` (nvm), enroll must refuse with "Install Node 22.18+ system-wide". The `ExecStart` node is the `readlink -f` path, and `namei -l "$(readlink -f "$(which node)")"` shows every directory as `root root` without group/other write. On a scratch box, `sudo chown $USER /usr/local/bin` with node there: enroll refuses with "directory /usr/local/bin (on the way to node) isn't owned by root" (put it back with `sudo chown root /usr/local/bin`). After `sudo sdrr remove`, `/opt/sdrr` is gone.
-- [ ] **Agent code from a clean commit.** `command -v setpriv` exists on s5 (util-linux; enroll runs git as the clone's owner through it). `cat /opt/sdrr/agent/*/COMMIT` is `git rev-parse HEAD` of the clone. Touch a file in `packages/agent/src` and re-run `sudo npx sdrr enroll`: it refuses with "has uncommitted changes in the agent's packages". After `git pull` of a new commit, re-running enroll installs a new `/opt/sdrr/agent/<version>-<hash>/`, `systemctl cat sdrr-agent` points at it, and the agent restarted (`systemctl show -p ActiveEnterTimestamp sdrr-agent`).
+- [ ] **Agent code from a clean commit.** `command -v setpriv` exists on s5 (util-linux; enroll runs git as the clone's owner through it). `cat /opt/sdrr/agent/*/COMMIT` is `git rev-parse HEAD` of the clone. Touch a file in `packages/agent/src` and re-run `./setup.sh` on a half-enrolled box (or `sudo npx sdrr update`): it refuses with "has uncommitted changes in the agent's packages or config/rack.json". After `git pull` of a new commit, re-running enroll installs a new `/opt/sdrr/agent/<version>-<hash>/`, `systemctl cat sdrr-agent` points at it, and the agent restarted (`systemctl show -p ActiveEnterTimestamp sdrr-agent`).
+- [ ] **Run it again.** `./setup.sh` a second time says "Already set up" and shows the status, changing nothing. Interrupt a fresh setup during the install (Ctrl-C at `Step 3/7`), then `./setup.sh` again: it says `Enroll (resuming ...)` and finishes.
 - [ ] **No start-up flap.** Right after approval, `journalctl -u sdrr-agent` shows the start-up check before the first heartbeat, and the broker's audit log has no `machine.unhealthy` for this machine (the first preflight runs before the first heartbeat).
 
 ### 8.2 Enroll refuses without a person
 
 ```bash
+echo yes | ./setup.sh; echo "exit $?"
+CI=1 ./setup.sh; echo "exit $?"
 echo y | sudo npx sdrr enroll; echo "exit $?"
 sudo CI=1 npx sdrr enroll; echo "exit $?"
 ```
 
-**Expect:** both refuse **before** showing the plan.
+**Expect:** all four refuse (exit 3) **before** sudo is asked for (the setup.sh ones) and before any plan is shown.
 
 ### 8.3 Approval
 
@@ -435,6 +438,47 @@ curl -fsS -X POST -H "Authorization: Bearer $(gh auth token)" "$BROKER/machines/
 
 - [ ] With `/etc/apt/sources.list.d/docker.list` or `.sources` carrying `signed-by=/etc/apt/keyrings/docker.asc`: enroll uses it and leaves it alone.
 - [ ] With the `signed-by` removed (key in the global keyring): enroll stops **before installing anything**, says how to fix it, and leaves the file as it was.
+
+### 8.5 setup.sh's Node download is verified
+
+**Who:** Nico. **Where:** s5 (or any Ubuntu box without a system Node).
+
+- [ ] With no system-wide Node, `./setup.sh` installs `/opt/sdrr/node/v22.23.5`: `sudo find /opt/sdrr/node ! -user root` and `sudo find /opt/sdrr/node -perm /022` print nothing; `sudo cat /var/lib/sdrr-setup/manifest` lists it.
+- [ ] Tamper on purpose, on a scratch clone: change `ARG NODE22_SHA256_X64` in `images/flavors.Dockerfile` to 64 `0`s and run `./setup.sh`: it stops at `Step 2/5` with "didn't verify (signature or checksum), so nothing was installed", and `/opt/sdrr/node/v22.23.5` doesn't exist.
+- [ ] With an nvm Node first on `PATH` (as your user), setup.sh still uses or installs a root-owned one (`Using /usr/bin/node` or `/opt/sdrr/node/...`), never the one under `/home`.
+
+### 8.6 The two agent processes and the locked user
+
+**Who:** Nico. **Where:** s5, after 8.1.
+
+```bash
+getent passwd sdrr-agent; sudo passwd -S sdrr-agent; getent group sdrr-agent
+systemctl status sdrr-agent sdrr-agent-net --no-pager
+ps -o user,pid,cmd -C node
+sudo ls -ld /run/sdrr-agent /run/sdrr-agent/agent.sock /etc/sdrr-agent /etc/sdrr-agent/machine.key /var/lib/sdrr-spool /run/sdrr-status
+systemd-analyze security sdrr-agent-net.service | tail -1
+sudo ss -xp | grep agent.sock
+```
+
+**Expect:** `sdrr-agent` has a uid below 1000, home `/nonexistent`, shell `/usr/sbin/nologin`, status `L` (locked), a group with no other members. Both units active; `ps` shows `main.ts` as `root` and `net-main.ts` as `sdrr-agent`. `/run/sdrr-agent` is `drwxr-x--- root sdrr-agent`, the socket `srw-rw---- root sdrr-agent`, `/etc/sdrr-agent` `drwx------ sdrr-agent` and the key `-rw------- sdrr-agent`, the spool `drwxr-x--- root sdrr-agent`, `/run/sdrr-status` owned by `sdrr-agent`. `systemd-analyze security` rates the net unit well (record the score). One connection on the socket, from the net process.
+**Proves:** 🔶 → ✅ for the privilege split (ARCHITECTURE "Trust boundaries"): the hardening options start under Node (`SystemCallFilter=@system-service`, no capabilities, `ProtectSystem=strict`), the socket permissions hold.
+
+- [ ] **The root side never calls the broker:** `sudo ss -tnp | grep node` shows TLS connections only from the `net-main.ts` process.
+- [ ] **No net side, no jobs:** `sudo systemctl stop sdrr-agent-net`, wait a minute: `journalctl -u sdrr-agent` says "the net side (sdrr-agent-net) isn't connected: no broker calls, so no jobs", no job starts, `./setup.sh status` says the agent hasn't reported (the status file went with the net unit). `sudo systemctl start sdrr-agent-net`: the journal shows "the net side ... is connected", jobs resume.
+- [ ] **A wrong peer is refused:** `sudo -u sdrr-agent node -e 'require("net").connect("/run/sdrr-agent/agent.sock").on("data",d=>console.log(String(d))).write("hello\n")'` (with the system Node): the root journal says "connection refused: malformed hello" and the real net side stays connected. As your own user, the same command fails with `EACCES`.
+- [ ] **The JIT config only crosses the socket:** during a job, `sudo journalctl -u sdrr-agent -u sdrr-agent-net --since -10min -o cat | grep -c -e encoded_jit_config -e jitconfig` prints `0`, nothing under `/var/lib/sdrr-spool`, `/run/sdrr-status`, `/run/sdrr-agent` or `/etc/sdrr-agent` holds it, and the 9.6 checks (host `ps`, `/proc/*/cmdline`) still hold.
+- [ ] **Remove** (step 13) deletes the user, its group, both units, `/run/sdrr-agent`, `/etc/sdrr-agent` and `/var/lib/sdrr-spool`.
+
+### 8.7 One rack configuration: update and outdated
+
+**Who:** Nico, with a rack admin for the broker deploy. **Where:** s5 and WSL.
+
+- [ ] `./setup.sh status` shows `agent: <version> (commit ...)` and `rack: config version N (<hash>)`; the hash matches `sdrr rack`'s row for s5, which says `current`.
+- [ ] **Outdated:** merge a PR to `main` that bumps `rack_config_version` (any harmless change, e.g. `job_max_hours`), deploy the broker from it (ADMIN-SETUP §6). Within 5 minutes `./setup.sh status` on s5 shows `OUTDATED: ... run ./setup.sh update`, `sdrr rack` shows s5 `outdated`, no new job starts, s5 isn't reported unhealthy.
+- [ ] **Update:** `./setup.sh update` on s5: `git` runs as you (your credentials), fast-forwards to `origin/main`, then `Step 1/4` ... `Step 4/4` with the self-test `PASS` list and `before:`/`after:` versions; `systemctl cat sdrr-agent sdrr-agent-net` point at the new `/opt/sdrr/agent/<version>-<hash>/`; jobs resume and `sdrr rack` shows `current`.
+- [ ] **Update refuses:** with a modified tracked file in the clone, `./setup.sh update` refuses ("local changes") before fetching; on another branch it refuses; with a local commit not on `main` it refuses and leaves `HEAD` where it was.
+- [ ] **No local override:** `sudo jq '.runtime="runc"' /etc/sd-runner-rack/agent.json` written back: `sudo systemctl restart sdrr-agent` fails to start ("may hold only this machine's own values"), `./setup.sh test` refuses the same way. Put the file back.
+- [ ] **D1 migration 0002** applied before that broker deploy (`wrangler d1 migrations list sdrr-broker --remote` shows `0002_versions.sql`).
 
 ## Step 9: Isolation checks on s5
 
@@ -661,7 +705,7 @@ jobs:
       - run: id; uname -a; df -h /home/runner/_work /tmp
 ```
 
-**Expect:** a runner `sdrr-<id>-0-1` appears in the `sd-runner-rack` group with the broker's labels; the job runs as uid 61000; afterwards `$D ps -a` shows only the next warm runner, `/var/lib/sdrr/scratch` holds only its scratch, and `/var/lib/sdrr/spool` empties within a minute (logs uploaded).
+**Expect:** a runner `sdrr-<id>-0-1` appears in the `sd-runner-rack` group with the broker's labels; the job runs as uid 61000; afterwards `$D ps -a` shows only the next warm runner, `/var/lib/sdrr/scratch` holds only its scratch, and `/var/lib/sdrr-spool` empties within a minute (logs uploaded by the net side).
 🔶 Check whether GitHub also adds its default labels (`self-hosted`, `Linux`, `X64`) on top of ours: harmless either way, labels match case-insensitively.
 **Proves:** the runner works with a read-only root and `_work`/`_diag`/`/tmp` from scratch (until now only `Runner.Listener --version` was tested that way), the `jit=...; unset ...; exec run.sh` entrypoint, and the warm-runner turnover. M3's "one JIT runner on s5 runs a job from a test repo".
 
@@ -729,20 +773,23 @@ npx wrangler r2 object delete "sdrr-broker-logs/<audit/... key>" --remote
 **Who:** Nico. **Where:** s5. Run it **last**, or on a scratch box, or before re-enrolling s5.
 
 ```bash
-sudo npx sdrr remove
+sudo ./setup.sh remove
 dpkg -l docker-ce | tail -1
-ls /etc/sd-runner-rack /var/lib/sdrr /opt/sdrr /run/sdrr-status
+ls /etc/sd-runner-rack /etc/sdrr-agent /var/lib/sdrr /var/lib/sdrr-spool /var/lib/sdrr-setup /opt/sdrr /run/sdrr-status /run/sdrr-agent
+getent passwd sdrr-agent; getent group sdrr-agent
+systemctl list-unit-files 'sdrr-*'
 sysctl net.ipv4.ip_forward
 sudo nft list tables
 ```
 
-**Expect:** the broker revokes the machine and deletes its runners; every unit, file and package enroll added is gone: `docker-ce` removed only if enroll installed it; the `ls` fails for all four; `/etc/apt/keyrings` is gone only if enroll created it; `ip_forward` is back to its old value; no `sdrr` table. Then restart s5's own runners (`sudo systemctl start 'actions.runner.*'`).
+**Expect:** the broker revokes the machine and deletes its runners; every unit, file and package enroll added is gone: `docker-ce` removed only if enroll installed it; the `ls` fails for all eight (`/opt/sdrr` with the Node setup.sh installed, if it did); no `sdrr-agent` user or group; no `sdrr-*` unit; `/etc/apt/keyrings` is gone only if enroll created it; `ip_forward` is back to its old value; no `sdrr` table. Then restart s5's own runners (`sudo systemctl start 'actions.runner.*'`).
 **Proves:** `remove` undoes all of it on a real host (M4 "done when": *`remove` leaves a clean machine*).
 
 **Before that, on a box you can re-enroll:** remove must keep the rules while a job might still run.
 
 - [ ] `sudo ctr --namespace sdrr containers list --quiet` prints the rack's containers while a job runs, and nothing when idle (the check `remove` uses; the engine is already stopped when it runs).
 - [ ] Leave a container in the rack's namespace, then run `sudo npx sdrr remove` (`sudo ctr --namespace sdrr run -d docker.io/library/busybox:latest sdrr-leftover sleep 600` after `sudo ctr --namespace sdrr images pull docker.io/library/busybox:latest`). Expect exit 1, `the isolation rules were KEPT ...`, `sudo nft list tables` still shows `inet sdrr` and `bridge sdrr`, `sysctl net.ipv4.ip_forward` unchanged. Then `sudo ctr --namespace sdrr tasks kill -s KILL sdrr-leftover; sudo ctr --namespace sdrr containers rm sdrr-leftover; sudo ctr --namespace sdrr images rm docker.io/library/busybox:latest`, and `sudo npx sdrr remove` again finishes.
+- [ ] With `sdrr remove` failing like that, `sudo ./setup.sh remove` exits 1 and **keeps** `/opt/sdrr/node` (so remove can run again); once it finishes, the Node goes too.
 
 ## Not covered by this list
 
@@ -778,6 +825,7 @@ Where each check in the old per-milestone files went.
 | m4 §3b embedded DNS | [9.2](#92-jobs-cant-resolve-each-others-names-dockers-embedded-dns) |
 | m4 §4 engine beside system Docker, forward drop | [9.3](#93-the-rack-engine-beside-the-system-docker-and-the-forward-drop) |
 | m4 §5 enroll end to end | [8.1](#81-enroll), [8.2](#82-enroll-refuses-without-a-person) |
+| PR #8 setup.sh, the two processes, update/outdated | [8.1](#81-enroll), [8.5](#85-setupshs-node-download-is-verified), [8.6](#86-the-two-agent-processes-and-the-locked-user), [8.7](#87-one-rack-configuration-update-and-outdated) |
 | m4 §6 full self-test, hairpin | [9.4](#94-the-full-self-test-under-the-chosen-runtime), [9.5](#95-hairpin-nat) |
 | m4 §7 a real JIT job | [12.1](#121-the-first-jit-job) |
 | m4 §8 fail closed | [9.7](#97-fail-closed-for-real) |

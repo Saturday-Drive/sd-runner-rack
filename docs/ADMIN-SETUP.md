@@ -66,7 +66,7 @@ Decided: a Cloudflare Worker with D1, R2 and a cron trigger (see [ARCHITECTURE.m
 - An alert channel (Slack or email) for watchdog, runner-version and health alerts.
 - Object storage for **runner logs** (`_diag`), kept 14 days and readable by rack admins only.
 - If the scale-set option is chosen ([ARCHITECTURE.md](ARCHITECTURE.md#broker-implementation-two-options)): a small always-on VM or container service for the listener, since it holds a long-running connection.
-- **`config/rack.json`, by PR**, once the broker is deployed and the images are published: the rack-wide part of every machine's `agent.json` (`broker_url`, `runtime`, `runner_version`, `runner_deadline`, `probe_node`, digest-pinned `images`, `network`, `mirrors`, `limits`, `disk_floor_gib`, `job_max_hours`; the agent's own strict schema, `packages/agent/src/config.ts`). `slots` and `lan` are decided per machine by enroll and are refused here, and `network.resolvers` may only be `9.9.9.9` / `1.1.1.2`. Until the file exists, `sdrr enroll` stops before changing anything.
+- **`config/rack.json`, by PR**, once the broker is deployed and the images are published: **the one rack configuration** every machine enforces and the broker compares them with ([ARCHITECTURE.md](ARCHITECTURE.md#one-rack-configuration)). It holds `rack_config_version` (a positive integer: bump it in every PR that changes the file), `min_agent_version` (x.y.z: agents older than this get no jobs), and the rack settings (`broker_url`, `runtime`, `runner_version`, `runner_deadline`, `probe_node`, digest-pinned `images`, `network`, `mirrors`, `limits`, `disk_floor_gib`, `job_max_hours`; the agent's own strict schema, `packages/agent/src/config.ts`). A machine's own values (`slots`, `lan`, its id and key) are refused here, and `network.resolvers` may only be `9.9.9.9` / `1.1.1.2`. The committed file is `rack_config_version: 0` (not published): until it's published, `./setup.sh` stops at enroll before changing anything, and the broker mints nothing. **The broker bundles this file at deploy time**: after merging a change, deploy the broker from `main` (section 6), then every machine shows `OUTDATED` until its owner runs `./setup.sh update`; `sdrr rack` lists who is behind. Apply the D1 migrations before such a deploy (`wrangler d1 migrations apply sdrr-broker --remote`; `0002_versions.sql` adds the version columns).
 
 ## Recurring admin tasks
 
@@ -76,6 +76,7 @@ Decided: a Cloudflare Worker with D1, R2 and a cron trigger (see [ARCHITECTURE.m
 | Each new machine | Approve or reject it in the broker |
 | On alert | Watchdog drift: find out who changed the group in the org **audit log**. Runner-version deadline: merge the image rebuild PR |
 | Monthly | Review the org audit log for runner and runner-group events, remove stale machines, and check the org Actions settings (section 4) |
+| After a `config/rack.json` change is deployed | `sdrr rack`: ask the owners of `outdated` machines to run `./setup.sh update` |
 
 ## 6. Protect this repo *(owner or repo admin)*
 

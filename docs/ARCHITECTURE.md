@@ -6,8 +6,10 @@
 
 | Component | Runs where | Privilege | Job |
 |-----------|-----------|-----------|-----|
-| **`sdrr` CLI** | Any teammate machine | The person who runs it (enroll asks for elevation) | `doctor`, `scan`, `enroll`, `status`, `pause`, `resume`, `remove`, `isolate --test`, `cache purge` |
-| **`sdrr agent`** | Each enrolled machine | root (systemd); on v1.1 hosts, a LaunchDaemon or SYSTEM service | Keeps the firewall rules in place, asks the broker for JIT configs, starts one runner in a fresh sandbox, wipes it, repeats |
+| **`./setup.sh`** | The machine being set up, from a clone of this repo on it | The person at its terminal (re-runs itself with sudo) | The guided entry point: checks (terminal, not CI, Ubuntu 24.04/26.04 x86_64), a verified system-wide Node 22, `doctor`, `enroll`; then `status`, `pause`, `resume`, `test`, `update`, `remove`. Bash, because it runs before Node exists. See [INSTALL.md](INSTALL.md) |
+| **`sdrr` CLI** | Any teammate machine | The person who runs it (enroll asks for elevation) | `doctor`, `scan`, `enroll`, `status`, `pause`, `resume`, `remove`, `isolate --test`, `cache purge`, `update`, `rack` (the admin view of every machine) |
+| **`sdrr-agent`** (root side) | Each enrolled machine | root (systemd, `sdrr-agent.service`); on v1.1 hosts, a LaunchDaemon or SYSTEM service | Keeps the firewall rules in place, starts one runner in a fresh sandbox, wipes it, repeats; the mirrors and their quota watchdog. **Never talks to the broker** and doesn't hold the machine key |
+| **`sdrr-agent-net`** (network side) | Each enrolled machine | The locked system user `sdrr-agent` (no login, no password, no capabilities, read-only system) | Holds the machine key; the only process that calls the broker (`/jit`, `/heartbeat`, `/logs`); writes the status file. Answers the root side over a local socket |
 | **Rack Docker Engine** | The Ubuntu host, or inside the rack VM | A separate instance with a root-only socket | Runs the job containers on bridge `sdrr0` |
 | **Rack VM** (v1.1, macOS and Windows only) | Lima (macOS) or Hyper-V (Windows) | A Linux VM owned by the agent; no shared folders | Hosts the rack Docker Engine; rebuilt weekly |
 | **Job container** | Rack Docker Engine, under gVisor or a micro-VM (never plain runc) | Hardened, non-root, its own namespaces, created fresh for each job | Runs the GitHub `actions/runner` with one JIT config. See [SANDBOX.md](SANDBOX.md) |
@@ -26,11 +28,13 @@ npm workspaces, one per component. Dependencies are pinned exactly in `package-l
 |-----------|------|
 | `packages/shared` | **The contract** between all the others: broker API request/response types with strict validators, machine request signing (Ed25519), labels and runner names, machine status, shared constants (paths, bridges, blocked ranges, flavors, job uids), the `config/runner-group.json` schema. Runtime-neutral: it runs unchanged in Node and in a Cloudflare Worker, and CI type-checks it a second time with the Web Worker lib and no Node types. |
 | `packages/cli` | The `sdrr` command a person runs. |
-| `packages/agent` | The root `sdrr-agent` service: the JIT loop, one job per fresh container, log spool and upload. |
+| `packages/agent` | The agent's two services: the root `sdrr-agent` (the JIT loop, one job per fresh container, the log spool) and `sdrr-agent-net` (`net-main.ts`: the machine key and the broker client), and the socket between them (`ipc.ts`). |
 | `packages/isolation` | nftables rules, the hardened container spec, rack Docker Engine settings, the discovery self-test. Grows out of `bench/`. |
 | `packages/scanner` | `sdrr scan`, ported from deviceRack. |
 | `broker` | The Cloudflare Worker: enrollment, approval, JIT, revoke, `/capacity`, `/logs`, `/heartbeat`, the watchdog. The only place the GitHub App key exists. |
 | `config/runner-group.json` | The expected runner group the watchdog enforces. `group_id: null` until admin setup, which keeps the rack paused. |
+| `config/rack.json` | The one rack configuration (below). `rack_config_version: 0` until a rack admin publishes it, which keeps enroll stopped and the broker minting nothing. |
+| `setup.sh`, `test-setup.sh` | The per-machine guided setup (bash) and its offline tests. |
 
 **Machine request signing.** Every machine call is signed with the machine's Ed25519 key over `SDRR-SIG-V1`, the method, the path and query, an ISO timestamp, a nonce and the SHA-256 of the body, sent in `x-sdrr-machine`, `x-sdrr-timestamp`, `x-sdrr-nonce` and `x-sdrr-signature`. The broker accepts it within ±300 seconds of its clock, after the signature verifies, and only once per nonce. A captured request can't be replayed, or reused against another endpoint or body.
 
@@ -39,25 +43,49 @@ npm workspaces, one per component. Dependencies are pinned exactly in `package-l
 ## Trust boundaries
 
 ```
- [ job sandbox ]  ──x──  [ host LAN ]          firewall, enforced by the agent
+ [ job sandbox ]  ──x──  [ host LAN ]          firewall, enforced by the root agent
        │
        │ (can't read agent state, can't change the firewall)
        ▼
- [ sdrr agent (root/SYSTEM) ] ── machine key ──► [ broker ] ── App key ──► [ GitHub API ]
-       ▲
-       │ only through the local CLI, with admin rights
+ [ sdrr-agent (root) ] ◄── unix socket, key-checked ──► [ sdrr-agent-net (locked user) ] ── machine key ──► [ broker ] ── App key ──► [ GitHub API ]
+       ▲   nft, rack engine, containers,                    broker client, status file
+       │   scratch, mirrors; no network calls
+       │ only through the local CLI (./setup.sh), with sudo
  [ machine owner ]
 ```
 
-- The job can't reach the agent's files (`/etc/sd-runner-rack`, `/Library/Application Support/sd-runner-rack`, `%ProgramData%\sd-runner-rack`), which are readable by root/SYSTEM only.
+The agent is **two processes** (privilege separation, PR #8):
+
+| | `sdrr-agent` (root) | `sdrr-agent-net` (user `sdrr-agent`) |
+|---|---|---|
+| Does | nft rules, the rack engine, job and self-test containers, scratch, the mirrors and their watchdog | `/jit`, `/heartbeat` and `/logs` with the signed broker client; writes `/run/sdrr-status/status.json` |
+| Holds | `agent.json` (this machine's id, its key's **public** half, slots, LAN), the install manifest | the machine key `/etc/sdrr-agent/machine.key` (0600, its own) |
+| Never | talks to the broker, parses a broker response, holds the private key | touches nft, Docker, scratch or a job; runs as root |
+| systemd | `ProtectHome`, `PrivateTmp`, `NoNewPrivileges`, no kernel modules/logs/clock, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `SystemCallArchitectures=native` | `User=sdrr-agent`, `CapabilityBoundingSet=` (none), `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `SystemCallFilter=@system-service`. Not `MemoryDenyWriteExecute`: Node's JIT needs it off |
+
+- **The socket.** Root listens on `/run/sdrr-agent/agent.sock`, in a root-owned directory only the `sdrr-agent` group may enter (0750; socket 0660). Node can't read `SO_PEERCRED`, so the peer is also **challenged**: it must sign a fresh nonce with the machine key, checked against the public key in `agent.json`. Then root asks (`jit` for slot N, `heartbeat` with its payload, `logs` with a spool entry's name, `status`) and the net side answers. One JSON message per line, at most 64 KiB, every message validated strictly with the shared protocol (`packages/shared` `ipc.ts`); anything malformed, oversized or unexpected closes the connection and fails the requests in flight. **No authenticated net side: no JIT config, no job** (fail closed). 🔶 The unit hardening and the socket permissions are checked on s5 ([MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md#86-the-two-agent-processes-and-the-locked-user)).
+- **The JIT config** crosses only that socket, in memory: never argv, a file or a log line. Root hands it to the job container through the docker CLI's environment, as before.
+- **Logs.** Root redacts each finished job's `_diag` and writes it to `/var/lib/sdrr-spool` (root:sdrr-agent 0750, entries 0640): the net side can read an entry, never write one or reach a job's paths. Root hands over the entry's **name**; the net side opens it without following symlinks, uploads it, and root deletes it.
+- The job can't reach the agent's files (`/etc/sd-runner-rack`, `/etc/sdrr-agent`, `/Library/Application Support/sd-runner-rack`, `%ProgramData%\sd-runner-rack`), which are readable by root/SYSTEM (and the key by `sdrr-agent`) only.
 - The machine key can only do one thing: ask for a JIT config for **this** machine. It can't list repos, change groups or register other names.
 - The broker decides the runner group, the name prefix and the labels. A machine can't ask for a different group.
+
+## One rack configuration
+
+Every machine belongs to one org and one rack, and runs **one configuration**. Runners never talk to or trust each other (each has its own key, the LAN block covers the other rack machines, caches are per machine); what they share is what they enforce:
+
+- **`config/rack.json` is the only source** of the rack's settings: broker URL, runtime, runner version, digest-pinned images, networks, resolvers, mirrors, limits. It carries a `rack_config_version` (bumped by the PR that changes it) and a `min_agent_version`. Its identity is a **content hash**: SHA-256 of its canonical JSON (keys sorted, no whitespace), image digests included, one shared function (`packages/shared` `rack-config.ts`). `rack_config_version: 0` means not published yet.
+- **No local overrides.** `/etc/sd-runner-rack/agent.json` holds only this machine's own values (id, public key, slots from the hardware, LAN entries recorded at enroll). The agent and the CLI refuse it if it holds anything else.
+- **The installed copy.** Enroll and `sdrr update` copy `config/rack.json` next to the agent's code (`/opt/sdrr/agent/<version>-<hash>/config/rack.json`), from a clean commit; that copy is what both agent processes and the CLI read.
+- **Heartbeats report** the agent version (`packages/agent/package.json`), its commit and the rack config hash. The broker bundles the same `config/rack.json` at deploy time (like `runner-group.json`, from `main` only) and refuses `/jit` with **`outdated`** (409) to a machine on another hash, with an older agent, or that doesn't report them (an agent from before this check). That isn't a refusal of the machine: it stays approved, holds its slots, shows "run ./setup.sh update", and asks again every 5 minutes (the broker may be the one behind). No published or a broken `config/rack.json` at the broker: no JIT configs at all.
+- **`./setup.sh update`** brings a machine to the rack's current version: fast-forward only to `origin/main`, a fresh root-owned copy, rules re-applied and verified, the full self-test, both services restarted ([INSTALL.md](INSTALL.md#updating-a-machine)).
+- **`sdrr rack`** shows rack admins every machine's owner, status, labels, versions, current/outdated and last-seen time (`GET /machines`, org members only, read-only).
 
 ## Enrollment flow
 
 1. `sdrr enroll` (run locally with admin rights) runs `doctor`. It checks: a supported OS, enough disk and RAM, the container runtime (Linux), whether the machine sleeps, and whether auto-updates are on.
-2. It shows what it will install and asks for confirmation. Then it installs it: on Ubuntu, the rack Docker Engine + nftables; on macOS and Windows, the VM runtime, the rack VM (Ubuntu cloud image + cloud-init) and the host-boundary rules. See [INSTALL.md](INSTALL.md#what-sdrr-enroll-installs). Then it runs `isolate --test` inside a real job container. **It stops here if the test fails.**
-3. It generates an Ed25519 machine key; only root/SYSTEM can read the private half.
+2. It shows what it will install and asks for confirmation. Then it installs it: on Ubuntu, the rack Docker Engine + nftables; on macOS and Windows, the VM runtime, the rack VM (Ubuntu cloud image + cloud-init) and the host-boundary rules. See [INSTALL.md](INSTALL.md#what-setup-installs). Then it runs `isolate --test` inside a real job container. **It stops here if the test fails.**
+3. It generates an Ed25519 machine key; only the agent's network side (the locked `sdrr-agent` user) can read the private half. `agent.json` gets the public half.
 4. The owner signs in with GitHub's device flow (a code to enter on github.com). The broker checks that the person belongs to the `Saturday-Drive` org, then records `{machine_id, public key, owner, hardware facts}` with status **`pending`**.
 5. **A rack admin approves the machine** (`POST /machines/{id}/approve`). The approval is recorded in the audit log, and the broker mints no JIT configs for a machine until then. Enrolling means the owner's hardware will receive the code of every rack repo, so it's a trust decision, not a formality.
 6. It installs and starts the agent service, which waits for approval.
@@ -68,9 +96,9 @@ npm workspaces, one per component. Dependencies are pinned exactly in `package-l
 2. The agent sends `POST /jit` to the broker, signed with the machine key.
 3. The broker calls `POST /orgs/Saturday-Drive/actions/runners/generate-jitconfig` with `runner_group_id = <sd-runner-rack>`, the name `sdrr-<machine>-<slot>-<n>`, and labels derived from the hardware facts recorded at enrollment.
 4. The agent starts a fresh job container on the rack Docker Engine (directly on Ubuntu; through the rack VM's control channel on v1.1 hosts). It passes the JIT config as an environment variable and runs `run.sh --jitconfig`. The runner registers and waits idle: this is the **warm runner**. When GitHub assigns a job, the runner runs it and exits. The machine key never leaves the host.
-5. **Logs are copied out before the container goes.** The agent copies the runner's `_diag` directory (`Runner_*` and `Worker_*` logs) to a root-only spool folder on the host. GitHub states that ephemeral runners' logs "must be forwarded and preserved externally", since they're lost when the runner is removed.
+5. **Logs are copied out before the container goes.** The agent copies the runner's `_diag` directory (`Runner_*` and `Worker_*` logs), redacted, to a spool folder on the host (`/var/lib/sdrr-spool`: root writes, the net side may only read). GitHub states that ephemeral runners' logs "must be forwarded and preserved externally", since they're lost when the runner is removed.
 6. The container and its scratch volume are deleted, and the agent goes straight back to step 1, so the next warm runner is ready within seconds.
-7. **In the background**, while the next runner already waits, the agent removes token-like strings from the spooled logs, uploads them to the broker (`POST /logs`) and deletes them locally. Log upload never delays the next job. If the broker is unreachable, logs wait in the spool, which is capped at 500 MB, oldest dropped first.
+7. **In the background**, while the next runner already waits, the agent hands each spooled entry (token-like strings already removed) to its network side, which uploads it to the broker (`POST /logs`); then root deletes it locally. Log upload never delays the next job. If the broker is unreachable, logs wait in the spool, which is capped at 500 MB, oldest dropped first.
 
 On v1.1 hosts, the rack VM itself is rebuilt from the clean image weekly, after updates, and whenever a health check fails.
 
@@ -123,14 +151,15 @@ These guards are a courtesy to people using the CLI. The firewall is what actual
 | POST | `/machines/{id}/approve` | Rack admin (GitHub team `runner-rack-admins`) | Allow the machine to receive JIT configs |
 | POST | `/jit` | Machine signature (approved machines only) | Get one JIT config |
 | POST | `/machines/{id}/revoke` | Machine signature, owner, or admin | Remove a machine and delete its runners |
-| GET | `/machines` | Org member | List machines, owners and last-seen times |
+| GET | `/machines` | Org member | List machines: owner, status, labels, last seen, agent version and commit, rack config hash, runner version, and `rack_config` (`current`, `outdated` or `no_rack_config`). What `sdrr rack` shows |
+| GET | `/client-id` | none (rate-limited per IP) | The GitHub App's public client id, for `sdrr rack`'s device flow. Added in PR #8 |
 | GET | `/capacity?labels=…` | GitHub Actions OIDC token from a **hosted** job in an org repo | Number of idle rack runners matching the labels, for the hosted fallback pattern ([USING-THE-RACK.md](USING-THE-RACK.md#hosted-fallback)) |
 | POST | `/logs` | Machine signature | Upload one finished runner's `_diag` logs. Kept **14 days**, readable by rack admins only |
-| POST | `/heartbeat` | Machine signature | Report health (isolation result, runner version, flavors present). The source of `unhealthy` and last-seen times. Added to the draft during implementation |
+| POST | `/heartbeat` | Machine signature | Report health (isolation result, runner version, flavors present) and what the machine runs (agent version and commit, rack config hash; optional on the wire, so an older agent is understood, as outdated). The source of `unhealthy`, last-seen times and current/outdated. Added to the draft during implementation |
 | GET | `/logs/{runner}` | Rack admin | Read one runner's stored `_diag` logs (token-like strings already stripped, by the agent and again by the broker). Added during implementation |
 | GET | `/health` | Org member | The watchdog's last verdict, whether minting is allowed and why not, failed alert deliveries, pending machines, open runners. Added during implementation |
 
-The exact request and response shapes, the error codes and the signature scheme are in `packages/shared` (`api.ts`, `signing.ts`). Every error is `{ "error": <code>, "message": <text> }`. The agent decides with the shared `isRetryableBrokerError`. It backs off with jitter and stays healthy on `slot_busy` (409: the slot's previous runner is still registered), `rack_paused` (503: the watchdog stopped minting), `rack_full` (503: the rack-wide runner ceiling), `rate_limited` (429), the upstream errors (`github_error`, `storage_error`, `internal`) and when the broker can't be reached at all. On `unauthorized` or `forbidden` every slot stops asking for jobs and the machine reports it (status file and heartbeat) until the broker's status for it changes or the agent restarts. Any other error is reported as unhealthy and retried with back-off. The number of slot loops is the shared `slotsFor(facts)`, the same rule the broker checks `/jit` against. A JIT config must be used within 10 minutes of minting (`expires_at` in the `/jit` response).
+The exact request and response shapes, the error codes and the signature scheme are in `packages/shared` (`api.ts`, `signing.ts`). Every error is `{ "error": <code>, "message": <text> }`. The agent decides with the shared `isRetryableBrokerError`. It backs off with jitter and stays healthy on `slot_busy` (409: the slot's previous runner is still registered), `rack_paused` (503: the watchdog stopped minting), `rack_full` (503: the rack-wide runner ceiling), `rate_limited` (429), the upstream errors (`github_error`, `storage_error`, `internal`) and when the broker can't be reached at all. On `outdated` (409: the machine isn't on the rack's `config/rack.json` or agent minimum) the slot holds for 5 minutes and the status file says "run ./setup.sh update"; the machine isn't reported unhealthy. On `unauthorized` or `forbidden` every slot stops asking for jobs and the machine reports it (status file and heartbeat) until the broker's status for it changes or the agent restarts. Any other error is reported as unhealthy and retried with back-off. The number of slot loops is the shared `slotsFor(facts)`, the same rule the broker checks `/jit` against. A JIT config must be used within 10 minutes of minting (`expires_at` in the `/jit` response).
 
 ## Broker implementation: two options
 
@@ -162,5 +191,5 @@ The App's *Self-hosted runners: write* permission can't be narrowed. Besides cre
 
 ## State
 
-- **Broker:** the machines table (id, public key, owner, facts, status `pending`/`approved`/`revoked`, last seen), the audit log, and runner logs (14 days).
-- **Agent:** config, the machine key, the rules version and health. Nothing about jobs is kept on the machine after a job ends; its runner logs have already been sent to the broker.
+- **Broker:** the machines table (id, public key, owner, facts, status `pending`/`approved`/`revoked`, last seen, the agent version, commit and rack config hash it last reported), the audit log, and runner logs (14 days).
+- **Agent:** `agent.json` (this machine's values only), the installed `config/rack.json`, the machine key (the net side's), the rules version and health. Nothing about jobs is kept on the machine after a job ends; its runner logs have already been sent to the broker.
