@@ -1,0 +1,206 @@
+# sd-runner-rack image flavors (docs/CACHING.md "Toolchains baked into images").
+#
+# One file, three build targets, all on GitHub's official runner image:
+#   base   (default, no label)  git, curl, jq, build-essential, Python 3, Node 24 LTS
+#   node   (label img-node)     base + Node 22, Corepack with pnpm 10 and 9, yarn 1
+#   php    (label img-php)      base + PHP 8.3 with common extensions, Composer 2
+# Build:  docker build -f images/flavors.Dockerfile --target <flavor> -t sdrr/<flavor> images
+#
+# What every flavor guarantees (images/flavors.json is the machine-readable
+# version, and images/test/flavors.test.ts checks this file against it):
+#   - The job runs as uid/gid 61000, never a possible host account (CLAUDE.md).
+#   - No sudo and no setuid/setgid binaries. The upstream image gives `runner`
+#     passwordless sudo; jobs here have no way to become root, and run with
+#     --security-opt no-new-privileges anyway (SANDBOX.md).
+#   - No Docker tooling: v1 jobs can't use Docker (NETWORK-ISOLATION "Known gaps").
+#   - Works with a read-only root. The agent mounts a fresh scratch volume on
+#     each writable path: /home/runner/_work, /home/runner/_diag,
+#     /home/runner/_cfg and /tmp. HOME is /tmp/home.
+#   - The runner can't replace itself (SDRR_BLOCK_SELF_UPDATE, below).
+#   - Every download is pinned and verified before use: base images by digest,
+#     Node by a GPG-signed SHASUMS256.txt plus a pinned SHA-256, Composer by
+#     its GPG signature plus a pinned SHA-256, pnpm/yarn by sha512 through
+#     Corepack. Ubuntu packages come from the signed Ubuntu archive (their
+#     versions float with security updates, which the weekly rebuild picks up).
+#   - Package managers point at the rack's local mirrors (CACHING.md layer 3),
+#     resolved by the rack DNS cache. Lockfile integrity checks stay on (C9).
+#
+# Pins change only by reviewed PR (THREAT-MODEL "Supply chain"). The
+# images.yml workflow opens a PR when actions/runner releases a new version.
+
+# actions/runner v2.338.2 (released 2026-10-26), image index digest from
+# `docker buildx imagetools inspect ghcr.io/actions/actions-runner:2.338.2`.
+ARG RUNNER_IMAGE=ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
+# Ubuntu 24.04 build of 2026-10-24, only for the verify-and-fetch stage.
+ARG FETCH_IMAGE=ubuntu:noble-20261024.1@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
+
+# ---------------------------------------------------------------------------
+# fetch: download and verify toolchains. Nothing from this stage reaches a
+# job except the verified files copied out below.
+# ---------------------------------------------------------------------------
+FROM ${FETCH_IMAGE} AS fetch
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils; \
+    rm -rf /var/lib/apt/lists/*
+COPY fetch-toolchains.sh /fetch/fetch-toolchains.sh
+COPY keys/ /fetch/keys/
+
+ARG TARGETARCH
+# Node.js: SHA-256 values from each release's GPG-signed SHASUMS256.txt
+# (signed by 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356, an active releaser
+# listed in nodejs/node's README; checked again at build time).
+ARG NODE24_VERSION=v24.22.2
+ARG NODE24_SHA256_X64=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+ARG NODE24_SHA256_ARM64=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
+ARG NODE22_VERSION=v22.23.4
+ARG NODE22_SHA256_X64=1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce
+ARG NODE22_SHA256_ARM64=6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b
+# Composer 2.11.1 (released 2026-10-30), signed by the Packagist Conductors
+# key 161DFBE342889F01DDAC4E61CBB3D576F2A0946F, the key composer/composer's
+# own release workflow signs with (.github/workflows/release.yml).
+ARG COMPOSER_VERSION=2.11.1
+ARG COMPOSER_SHA256=6f1b891e1d4927d62740276c540fb490e47689e19e102c49e8da849794882f8c
+
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) arch=x64;   s24="$NODE24_SHA256_X64";   s22="$NODE22_SHA256_X64" ;; \
+      arm64) arch=arm64; s24="$NODE24_SHA256_ARM64"; s22="$NODE22_SHA256_ARM64" ;; \
+      *) echo "unsupported arch ${TARGETARCH}"; exit 1 ;; \
+    esac; \
+    bash /fetch/fetch-toolchains.sh node "$NODE24_VERSION" "$arch" "$s24" \
+      /fetch/keys/nodejs-release-keys.asc /fetch/keys/nodejs-release-keys.fingerprints /out/node24; \
+    bash /fetch/fetch-toolchains.sh node "$NODE22_VERSION" "$arch" "$s22" \
+      /fetch/keys/nodejs-release-keys.asc /fetch/keys/nodejs-release-keys.fingerprints /out/node22; \
+    bash /fetch/fetch-toolchains.sh composer "$COMPOSER_VERSION" "$COMPOSER_SHA256" \
+      /fetch/keys/composer-release-key.asc /fetch/keys/composer-release-key.fingerprint /out/composer
+
+# ---------------------------------------------------------------------------
+# base: the default flavor.
+# ---------------------------------------------------------------------------
+FROM ${RUNNER_IMAGE} AS base
+USER root
+# true: the runner's own files are root-owned and read-only for the job user,
+# so a self-update can't install even if GitHub asks for one. There's no
+# documented switch to turn self-update off for JIT runners:
+# generate-jitconfig takes no such setting, `config.sh --disableupdate` is
+# never run for them, and the listener starts SelfUpdater on every refresh
+# message (actions/runner v2.338.2 src/Runner.Listener/Runner.cs, the
+# AgentRefreshMessage / RunnerRefreshMessage branches). 🔶 What the runner
+# does after the failed update (exit, or keep listening) is checked in M4's
+# end-to-end run; the agent restarts a warm runner that exits either way.
+# Rebuilding on every actions/runner release keeps refreshes from being sent.
+ARG SDRR_BLOCK_SELF_UPDATE=true
+
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends build-essential python3 xz-utils zstd ca-certificates; \
+    # No way to root: drop sudo (and its NOPASSWD sudoers line) completely.
+    # The package refuses to uninstall without this confirmation.
+    SUDO_FORCE_REMOVE=yes apt-get purge -y --auto-remove sudo; \
+    rm -f /etc/sudoers /etc/sudoers.d/* ; \
+    rm -rf /var/lib/apt/lists/*; \
+    # No Docker tooling in v1 jobs (and no socket is ever mounted).
+    rm -f /usr/bin/docker /usr/bin/dockerd /usr/bin/docker-init /usr/bin/docker-proxy \
+          /usr/bin/containerd /usr/bin/containerd-shim-runc-v2 /usr/bin/ctr /usr/bin/runc; \
+    rm -rf /usr/local/lib/docker /home/runner/k8s /home/runner/k8s-novolume; \
+    # The job user: upstream's `runner` (uid 1001) moves to 61000, in no
+    # supplementary groups (upstream adds it to sudo and docker).
+    groupmod -g 61000 runner; \
+    usermod -u 61000 -g 61000 -G "" -d /home/runner -s /usr/sbin/nologin runner; \
+    groupdel docker || true; \
+    # Runner files: root-owned and not writable by the job (upstream: 777 home).
+    if [ "$SDRR_BLOCK_SELF_UPDATE" = true ]; then \
+      chown -R root:root /home/runner; chmod -R go-w /home/runner; \
+    else \
+      chown -R 61000:61000 /home/runner; \
+    fi; \
+    chmod 0755 /home/runner; \
+    # Mount points for the per-job scratch volumes (SANDBOX "Each job's container").
+    install -d -o 61000 -g 61000 -m 0700 /home/runner/_work /home/runner/_diag /home/runner/_cfg; \
+    # The runner reads its config files (.runner, .credentials,
+    # .credentials_rsaparams) from its root directory, and it reads them in
+    # HostContext's constructor, BEFORE it would handle `--jitconfig`. With a
+    # read-only root they live in the _cfg scratch mount behind these links.
+    # So the agent decodes the JIT config itself, writes every file into _cfg,
+    # and starts `run.sh` WITHOUT --jitconfig: the one-time config never
+    # appears on a command line or in the process list. A missing file makes
+    # the runner abort at start (tested), which fails closed. 🔶 That the JIT
+    # config holds exactly these three files is checked in M4's end-to-end run.
+    for f in .runner .credentials .credentials_rsaparams; do ln -s "_cfg/$f" "/home/runner/$f"; done
+
+COPY --from=fetch /out/node24 /opt/node24
+
+ENV PATH=/opt/node24/bin:$PATH \
+    HOME=/tmp/home \
+    TMPDIR=/tmp \
+    # Local mirrors on the sdrr-svc bridge, by name (the rack DNS cache serves
+    # *.mirror.sdrr.internal). Values must match packages/mirrors.
+    NPM_CONFIG_REGISTRY=http://npm.mirror.sdrr.internal:4873/ \
+    YARN_REGISTRY=http://npm.mirror.sdrr.internal:4873/ \
+    YARN_NPM_REGISTRY_SERVER=http://npm.mirror.sdrr.internal:4873/ \
+    COREPACK_NPM_REGISTRY=http://npm.mirror.sdrr.internal:4873/ \
+    PIP_INDEX_URL=http://pypi.mirror.sdrr.internal:5000/index/ \
+    PIP_TRUSTED_HOST=pypi.mirror.sdrr.internal \
+    # Integrity stays on (C9): npm checks lockfile hashes by default; make the
+    # audit/fund chatter quiet and never let npm update itself.
+    NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false
+
+# Last step of every flavor: strip setuid/setgid bits anything may have added.
+RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
+LABEL org.saturdaydrive.sdrr.flavor="base" \
+      org.saturdaydrive.sdrr.label=""
+USER 61000:61000
+WORKDIR /home/runner
+
+# ---------------------------------------------------------------------------
+# node: base + Node 22 and the JS package managers.
+# ---------------------------------------------------------------------------
+FROM base AS node
+USER root
+COPY --from=fetch /out/node22 /opt/node22
+# Corepack (bundled with Node 24) installs each package manager and checks it
+# against the sha512 given here (from the npm registry's dist.integrity for
+# that exact version) and npm's signing keys. Installs come from the public
+# registry at build time; at run time the mirror is used. COREPACK_HOME is
+# read-only at run time, so these baked versions are what's available
+# offline; the pilot repos pin pnpm 9.15.0 (nf-four) and yarn 1.22.22
+# (ninja-forms). 🔶 A repo pinning another version needs it added here.
+ENV COREPACK_HOME=/opt/corepack \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN set -eux; \
+    export COREPACK_NPM_REGISTRY=https://registry.npmjs.org; \
+    corepack enable --install-directory /usr/local/bin pnpm yarn; \
+    corepack install -g \
+      pnpm@10.34.9+sha512.f49b5a8ea0fdedb44bb3c0c1d6575092a53c2950d95b7ad15df11f17974877a2de3a01c07e934e9b28ce716e51c09a94962c7306d09be2e1e4b18a8c8762fd32 \
+      pnpm@9.15.0+sha512.76e2379760a4328ec4415815bcd6628dee727af3779aaa4c914e3944156c4299921a89f976381ee107d41f12cfa4b66681ca9c718f0668fa0831ed4c6d8ba56c \
+      yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e; \
+    chmod -R a+rX,go-w /opt/corepack /opt/node22
+RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
+LABEL org.saturdaydrive.sdrr.flavor="node" \
+      org.saturdaydrive.sdrr.label="img-node"
+USER 61000:61000
+
+# ---------------------------------------------------------------------------
+# php: base + PHP 8.3 (Ubuntu 24.04's version) and Composer.
+# ---------------------------------------------------------------------------
+FROM base AS php
+USER root
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      php8.3-cli php8.3-xml php8.3-mbstring php8.3-curl php8.3-zip php8.3-intl \
+      php8.3-gd php8.3-mysql php8.3-sqlite3 php8.3-bcmath php-xdebug unzip; \
+    rm -rf /var/lib/apt/lists/*; \
+    # Xdebug is installed for coverage runs but off unless a job sets XDEBUG_MODE.
+    phpdismod -v ALL -s ALL xdebug || true
+COPY --from=fetch /out/composer /usr/local/bin/composer
+ENV COMPOSER_HOME=/tmp/home/.composer \
+    COMPOSER_NO_INTERACTION=1
+RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
+LABEL org.saturdaydrive.sdrr.flavor="php" \
+      org.saturdaydrive.sdrr.label="img-php"
+USER 61000:61000

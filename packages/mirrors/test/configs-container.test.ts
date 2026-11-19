@@ -1,0 +1,152 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { BLOCKED_IPV4 } from "@sdrr/shared";
+import {
+  DEFAULT_NETWORK, ORG_NPM_SCOPE, SANDBOX_RUNTIMES, aptCacherNgConfig, cacheMirrorConfig, containerName,
+  dockerArgs, mirrorCatalog, mirrorRunArgs, proxpiEnv, purgePlan, renderConfig, runPurge, unboundConfig,
+  verdaccioConfig, volumeName, type MirrorSpec,
+} from "../src/index.ts";
+
+const byName = () => Object.fromEntries(mirrorCatalog().map((m) => [m.name, m])) as Record<string, MirrorSpec>;
+const published = (m: MirrorSpec): MirrorSpec => ({ ...m, image: { ...m.image, digest: m.image.digest ?? "sha256:" + "e".repeat(64) } });
+
+test("verdaccio: one upstream, nobody can publish, org scope never proxied, no request log (C1 C3 C5 C8)", () => {
+  const c = verdaccioConfig(byName().npm!);
+  const urls = [...c.matchAll(/url:\s*(\S+)/g)].map((m) => m[1]);
+  assert.deepEqual(urls, ["https://registry.npmjs.org/"]);
+  assert.match(c, /max_users: -1/);
+  // publish/unpublish only for a group no user is in, on every package rule.
+  // Package-rule values only (same line); the top-level `publish:` block has none.
+  const publishes = [...c.matchAll(/^[ \t]+(?:un)?publish:[ \t]+(\S+)/gm)].map((m) => m[1]);
+  assert.ok(publishes.length >= 4 && publishes.every((g) => g === "sdrr-nobody"), JSON.stringify(publishes));
+  assert.doesNotMatch(c, /publish:\s*\$(all|anonymous|authenticated)/);
+  // The org scope block has no proxy line.
+  const scope = c.split(`'${ORG_NPM_SCOPE}/*':`)[1]!.split(/\n  '\*\*'/)[0]!;
+  assert.doesNotMatch(scope, /proxy:/);
+  assert.equal(ORG_NPM_SCOPE, "@saturday-drive");
+  assert.match(c, /level: warn/);
+  assert.match(c, /web:\n  enable: false/);
+});
+
+test("unbound: forwards only to the pinned resolvers over TLS, validates DNSSEC, refuses private answers", () => {
+  const all = mirrorCatalog();
+  const c = unboundConfig(byName().dns!, DEFAULT_NETWORK, all);
+  const fwd = [...c.matchAll(/forward-addr:\s*(\S+)/g)].map((m) => m[1]);
+  assert.deepEqual(fwd, ["9.9.9.9@853#dns.quad9.net", "1.1.1.2@853#security.cloudflare-dns.com"]);
+  assert.match(c, /forward-tls-upstream: yes/);
+  assert.match(c, /forward-first: no/); // never falls back to recursing itself
+  assert.match(c, /trust-anchor-file: "\/usr\/share\/dns\/root.key"/);
+  for (const r of BLOCKED_IPV4) assert.ok(c.includes(`private-address: ${r}`), `private-address ${r}`);
+  assert.match(c, /access-control: 0\.0\.0\.0\/0 refuse/);
+  assert.match(c, new RegExp(`access-control: ${DEFAULT_NETWORK.jobSubnet.replace(/\./g, "\\.")} allow`));
+  assert.match(c, /log-queries: no/);
+  assert.match(c, /control-enable: no/);
+  for (const z of ["local.", "lan.", "home.arpa.", "internal."]) assert.ok(c.includes(`local-zone: "${z}" static`), z);
+  // Every mirror name resolves locally to its fixed address.
+  for (const m of all.filter((x) => x.name !== "dns")) {
+    assert.ok(c.includes(`local-data: "${m.name}.mirror.sdrr.internal. 60 IN A ${DEFAULT_NETWORK.ips[m.name]}"`), m.name);
+  }
+});
+
+test("unbound: an upstream without a known TLS name is refused (no silent plaintext)", () => {
+  const dns = byName().dns!;
+  assert.throws(() => unboundConfig({ ...dns, upstreams: [{ host: "8.8.8.8", port: 853 }] }, DEFAULT_NETWORK, mirrorCatalog()), /no known TLS name/);
+});
+
+test("proxpi: fixed index, no extra indexes, cache size = quota", () => {
+  const p = byName().pypi!;
+  const env = proxpiEnv(p);
+  assert.match(env, /^PROXPI_INDEX_URL=https:\/\/pypi\.org\/simple\/$/m);
+  assert.match(env, /^PROXPI_EXTRA_INDEX_URLS=$/m);
+  assert.match(env, new RegExp(`^PROXPI_CACHE_SIZE=${p.quotaBytes}$`, "m"));
+});
+
+test("apt-cacher-ng: no CONNECT tunnelling, only Ubuntu archives", () => {
+  const c = aptCacherNgConfig(byName().apt!);
+  assert.match(c, /^PassThroughPattern: \^\$$/m);
+  assert.match(c, /ForceManaged: 1/);
+  assert.match(c, /http:\/\/archive\.ubuntu\.com\/ubuntu http:\/\/security\.ubuntu\.com\/ubuntu/);
+});
+
+test("cache mirror config: off by default", () => {
+  assert.equal(JSON.parse(cacheMirrorConfig(byName().cache!)).enabled, false);
+});
+
+test("renderConfig covers every mirror", () => {
+  const all = mirrorCatalog();
+  for (const m of all) assert.ok(renderConfig(m, DEFAULT_NETWORK, all).length > 50, m.name);
+});
+
+test("container args: hardened per C7", () => {
+  const npm = byName().npm!;
+  const a = mirrorRunArgs(npm, { runtime: "runsc", configHostPath: "/var/lib/sdrr/mirrors/npm/config.yaml" });
+  const has = (...xs: string[]) => xs.every((x, i) => a[a.indexOf(xs[0]!) + i] === x);
+  assert.ok(has("--runtime", "runsc"));
+  assert.ok(has("--network", "sdrr-svc"));
+  assert.ok(has("--ip", DEFAULT_NETWORK.ips.npm));
+  assert.ok(a.includes("--read-only"));
+  assert.ok(has("--cap-drop", "ALL"));
+  assert.ok(has("--security-opt", "no-new-privileges"));
+  assert.ok(has("--user", npm.user));
+  assert.ok(a.includes(`type=bind,src=/var/lib/sdrr/mirrors/npm/config.yaml,dst=${npm.configPath},readonly`));
+  assert.ok(a.includes(`type=volume,src=${volumeName(npm)},dst=${npm.dataPath}`));
+  assert.ok(a.includes(`verdaccio/verdaccio@${npm.image.digest}`));
+  // Never: published ports, privileged, host namespaces, docker socket, devices, caps.
+  for (const bad of ["-p", "--publish", "--privileged", "--cap-add", "--device", "--pid", "--ipc", "--userns"]) assert.ok(!a.includes(bad), bad);
+  assert.ok(!a.some((x) => /docker\.sock|=host\b/.test(x)));
+  assert.equal(containerName(npm), "sdrr-mirror-npm");
+});
+
+test("container args: plain runc and unknown runtimes are refused", () => {
+  const npm = byName().npm!;
+  for (const rt of ["runc", "", "io.containerd.runc.v2", "RUNSC"]) {
+    assert.throws(() => mirrorRunArgs(npm, { runtime: rt, configHostPath: "/x" }), /never allowed/, rt);
+  }
+  for (const rt of SANDBOX_RUNTIMES) assert.doesNotThrow(() => mirrorRunArgs(npm, { runtime: rt, configHostPath: "/x" }));
+});
+
+test("container args: unpublished, disabled, root or odd config paths are refused", () => {
+  const all = byName();
+  assert.throws(() => mirrorRunArgs(all.dns!, { runtime: "runsc", configHostPath: "/x" }), /no pinned digest/);
+  assert.throws(() => mirrorRunArgs(published(all.apt!), { runtime: "runsc", configHostPath: "/x" }), /apt-get install/);
+  assert.throws(() => mirrorRunArgs({ ...all.npm!, user: "0:0" }, { runtime: "runsc", configHostPath: "/x" }), /non-root/);
+  assert.throws(() => mirrorRunArgs({ ...all.npm!, user: "verdaccio" }, { runtime: "runsc", configHostPath: "/x" }), /non-root/);
+  assert.throws(() => mirrorRunArgs(all.npm!, { runtime: "runsc", configHostPath: "relative/path" }), /absolute/);
+  assert.throws(() => mirrorRunArgs(all.npm!, { runtime: "runsc", configHostPath: "/a/../etc/shadow" }), /absolute/);
+  assert.throws(() => mirrorRunArgs(all.npm!, { runtime: "runsc", configHostPath: "/a,dst=/etc" }), /absolute/);
+  // The cache mirror runs only when its flag is set AND it's published.
+  assert.throws(() => mirrorRunArgs(published(all.cache!), { runtime: "runsc", configHostPath: "/x" }), /spike/);
+  assert.doesNotThrow(() => mirrorRunArgs(published(all.cache!), { runtime: "runsc", configHostPath: "/x", enabled: true }));
+});
+
+test("container args: DNS gets the namespaced port sysctl and its own command", () => {
+  const dns = published(byName().dns!);
+  const a = mirrorRunArgs(dns, { runtime: "runsc", configHostPath: "/var/lib/sdrr/mirrors/dns/unbound.conf" });
+  assert.ok(a.includes("net.ipv4.ip_unprivileged_port_start=53"));
+  assert.deepEqual(a.slice(-5), ["unbound", "-d", "-p", "-c", "/etc/unbound/unbound.conf"]);
+  assert.ok(a.includes(`ghcr.io/saturday-drive/sdrr-unbound@sha256:${"e".repeat(64)}`));
+});
+
+test("purge: stops, removes containers and volumes, restarts only what may run", () => {
+  const all = mirrorCatalog();
+  const plan = purgePlan(all, () => ({ runtime: "runsc", configHostPath: "/var/lib/sdrr/mirrors/c" }));
+  const kinds = plan.map((s) => s.kind);
+  // Every mirror's volume is wiped, even ones that can't run now.
+  for (const m of all) assert.ok(plan.some((s) => s.kind === "rm-volume" && s.volume === volumeName(m)), m.name);
+  // All wipes come before any start.
+  assert.ok(kinds.lastIndexOf("rm-volume") < kinds.indexOf("start"));
+  // Only npm and pypi start (dns is unpublished, apt/cache disabled).
+  assert.deepEqual(plan.filter((s) => s.kind === "start").map((s) => (s as { mirror: string }).mirror), ["npm", "pypi"]);
+  assert.deepEqual(dockerArgs({ kind: "rm-volume", volume: "v" }), ["volume", "rm", "-f", "v"]);
+});
+
+test("purge: missing containers are fine, a failed wipe or start is reported", async () => {
+  const plan = purgePlan(mirrorCatalog(), () => ({ runtime: "runsc", configHostPath: "/x" }));
+  const okRun = await runPurge(plan, async (a) => (a[0] === "stop" ? { code: 1, stderr: "Error: No such container: x" } : { code: 0, stderr: "" }));
+  assert.equal(okRun.ok, true);
+  const bad = await runPurge(plan, async (a) => (a[0] === "volume" ? { code: 1, stderr: "volume is in use" } : { code: 0, stderr: "" }));
+  assert.equal(bad.ok, false);
+  assert.ok(bad.failed.every((f) => f.step.kind === "rm-volume"));
+  const startFail = await runPurge(plan, async (a) => (a[0] === "run" ? { code: 125, stderr: "No such container (weird)" } : { code: 0, stderr: "" }));
+  assert.equal(startFail.ok, false, "a failed start is never excused, whatever it says");
+});

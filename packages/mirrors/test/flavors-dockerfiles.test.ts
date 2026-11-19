@@ -1,0 +1,199 @@
+/**
+ * Static checks on images/: the flavor contract, and every Dockerfile's pins,
+ * users and download hygiene, plus agreement between the images and the
+ * mirror table. Building and running the images is tested separately
+ * (images/test-flavors-runtime.sh, test/runtime.test.ts).
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { FLAVORS, JOB_USER } from "@sdrr/shared";
+import { JOB_ENV, flavorContractProblems, flavorImage, jitConfigFiles, mirrorCatalog, parseFlavorContract } from "../src/index.ts";
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const IMAGES = join(REPO, "images");
+const read = (p: string) => readFileSync(join(REPO, p), "utf8");
+const contractText = read("images/flavors.json");
+const contract = parseFlavorContract(contractText);
+
+/** Dockerfile instructions with continuations joined and comments dropped. */
+export function instructions(text: string): Array<{ op: string; args: string }> {
+  const out: Array<{ op: string; args: string }> = [];
+  let buf = "";
+  for (const raw of text.split("\n")) {
+    if (/^\s*#/.test(raw)) continue;
+    buf += (buf ? " " : "") + raw.replace(/\\\s*$/, "").trim();
+    if (/\\\s*$/.test(raw)) continue;
+    const m = /^(\w+)\s+([\s\S]*)$/.exec(buf.trim());
+    if (m) out.push({ op: m[1]!.toUpperCase(), args: m[2]! });
+    buf = "";
+  }
+  return out;
+}
+
+const DIGEST_REF = /@sha256:[0-9a-f]{64}$/;
+
+/** Every hygiene problem in one Dockerfile ([] = clean). */
+export function dockerfileProblems(text: string): string[] {
+  const p: string[] = [];
+  const ins = instructions(text);
+  const argDefaults = new Map<string, string>();
+  const stages = new Set<string>();
+  for (const { op, args } of ins) {
+    if (op === "ARG") {
+      const [k, v] = args.split("=");
+      if (v !== undefined) argDefaults.set(k!.trim(), v.trim());
+    }
+    if (op === "FROM") {
+      const [ref, as, name] = args.split(/\s+/);
+      const resolved = ref!.replace(/^\$\{(\w+)\}$/, (_, k: string) => argDefaults.get(k) ?? `<unset ${k}>`);
+      if (!stages.has(resolved) && !DIGEST_REF.test(resolved)) p.push(`FROM ${ref} is not pinned by digest`);
+      if (as?.toUpperCase() === "AS" && name) stages.add(name);
+    }
+    if (op === "ADD" && /https?:\/\//.test(args)) p.push("ADD from a URL (unverified download)");
+    if (op === "RUN" && /\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/.test(args)) p.push("RUN pipes a download into a shell");
+    // A download = curl/wget given a URL (a package NAME in an apt list isn't one).
+    if (op === "RUN" && /\b(curl|wget)\b[^;&|]*\b(https?|ftp):\/\//.test(args) && !/fetch-toolchains\.sh/.test(args)) p.push("RUN downloads outside the verifying fetch script");
+    if (op === "RUN" && /add-apt-repository|apt-key\b/.test(args)) p.push("adds an apt repository or key");
+    if (op === "RUN" && /npm (i|install)\s+-g\b/.test(args)) p.push("global npm install without a pinned hash (use corepack +sha512)");
+    if (op === "RUN" && /corepack install/.test(args)) {
+      for (const spec of args.match(/\b(pnpm|yarn)@[^\s;&|]+/g) ?? []) {
+        if (!/@\d+\.\d+\.\d+\+sha512\.[0-9a-f]{128}$/.test(spec)) p.push(`corepack install ${spec} without +sha512`);
+      }
+    }
+  }
+  if (/^#\s*syntax=/m.test(text)) p.push("a # syntax= line pulls an unpinned frontend image");
+  return p;
+}
+
+/** The final USER of each target stage in a multi-stage file. */
+function stageUsers(text: string): Map<string, string> {
+  const users = new Map<string, string>();
+  let stage = "";
+  for (const { op, args } of instructions(text)) {
+    if (op === "FROM") stage = args.split(/\s+/)[2] ?? "";
+    if (op === "USER") users.set(stage, args.trim());
+  }
+  return users;
+}
+
+test("flavor contract: valid, matches the shared constants", () => {
+  assert.deepEqual(flavorContractProblems(JSON.parse(contractText)), []);
+  assert.equal(contract.user, JOB_USER);
+  assert.deepEqual(contract.flavors.map((f) => f.name), [...FLAVORS]);
+});
+
+test("flavor contract: each broken field is caught (negative cases)", () => {
+  const base = JSON.parse(contractText);
+  const bad = (mut: (c: any) => void) => { const c = structuredClone(base); mut(c); return flavorContractProblems(c); };
+  const cases: Array<[(c: any) => void, RegExp]> = [
+    [(c) => { c.user = "1000:1000"; }, /never a possible host account/],
+    [(c) => { c.configDir = "/etc"; }, /configDir/],
+    [(c) => { c.runnerCommand = ["/home/runner/run.sh", "--jitconfig", "x"]; }, /--jitconfig/],
+    [(c) => { c.flavors[1].label = "node"; }, /label must be img-node/],
+    [(c) => { c.flavors[0].label = "img-base"; }, /base carries no label/],
+    [(c) => { c.flavors[2].digest = "sha256:short"; }, /digest/],
+    [(c) => { c.flavors.pop(); }, /exactly base, node, php/],
+    [(c) => { c.extra = 1; }, /unknown key extra/],
+    [(c) => { c.jitConfigFiles = ["../x"]; }, /dot-file/],
+  ];
+  for (const [mut, want] of cases) {
+    const problems = bad(mut);
+    assert.ok(problems.some((x) => want.test(x)), `${want} in ${JSON.stringify(problems)}`);
+  }
+});
+
+test("flavorImage: refuses until a digest is pinned, then returns the pinned ref", () => {
+  assert.throws(() => flavorImage(contract, "node"), /no pinned digest/);
+  const pinned = structuredClone(contract);
+  pinned.flavors[1]!.digest = "sha256:" + "f".repeat(64);
+  assert.equal(flavorImage(pinned, "node"), `ghcr.io/saturday-drive/sdrr-node@sha256:${"f".repeat(64)}`);
+});
+
+test("JIT config: exactly the expected files, base64 only (fail closed)", () => {
+  const b64 = (s: string) => btoa(s);
+  const good = { ".runner": b64("{}"), ".credentials": b64("{}"), ".credentials_rsaparams": b64("{}") };
+  const files = jitConfigFiles(contract, good);
+  assert.deepEqual(files.map(([n]) => n), [".credentials", ".credentials_rsaparams", ".runner"]);
+  assert.equal(new TextDecoder().decode(files[0]![1]), "{}");
+  assert.throws(() => jitConfigFiles(contract, { ".runner": b64("{}") }), /expected exactly/);
+  assert.throws(() => jitConfigFiles(contract, { ...good, "../../etc/passwd": b64("x") }), /expected exactly/);
+  assert.throws(() => jitConfigFiles(contract, { ...good, ".runner": "not base64!" }), /not base64/);
+  assert.throws(() => jitConfigFiles(contract, { ...good, ".runner": "" }), /not base64/);
+  assert.throws(() => jitConfigFiles(contract, "string"), /not an object/);
+});
+
+const dockerfiles = ["images/flavors.Dockerfile", ...readdirSync(join(IMAGES, "mirrors")).filter((f) => f.endsWith(".Dockerfile")).map((f) => `images/mirrors/${f}`)];
+
+test("every Dockerfile under images/ is clean: pinned FROMs, no unverified downloads", () => {
+  for (const f of dockerfiles) assert.deepEqual(dockerfileProblems(read(f)), [], f);
+});
+
+test("dockerfile checker catches each problem (negative cases)", () => {
+  const cases: Array<[string, RegExp]> = [
+    ["FROM ubuntu:24.04\n", /not pinned by digest/],
+    ["ARG B=ubuntu:noble\nFROM ${B}\n", /not pinned by digest/],
+    ["FROM x@sha256:" + "a".repeat(64) + "\nADD https://example.com/x /x\n", /ADD from a URL/],
+    ["FROM x@sha256:" + "a".repeat(64) + "\nRUN curl -fsSL https://get.example | sh\n", /pipes a download/],
+    ["FROM x@sha256:" + "a".repeat(64) + "\nRUN curl -fsSLo /x https://example.com/x\n", /outside the verifying fetch script/],
+    ["FROM x@sha256:" + "a".repeat(64) + "\nRUN apt-get install -y curl && wget -q http://example.com/x\n", /outside the verifying fetch script/],
+    ["FROM x@sha256:" + "a".repeat(64) + "\nRUN corepack install -g yarn@1.22.22;\n", /without \+sha512/],
+    ["FROM x@sha256:" + "a".repeat(64) + "\nRUN add-apt-repository ppa:x/y\n", /apt repository/],
+    ["FROM x@sha256:" + "a".repeat(64) + "\nRUN npm install -g pnpm\n", /global npm install/],
+    ["FROM x@sha256:" + "a".repeat(64) + "\nRUN corepack install -g pnpm@9.15.0\n", /without \+sha512/],
+    ["# syntax=docker/dockerfile:1\nFROM x@sha256:" + "a".repeat(64) + "\n", /syntax=/],
+  ];
+  for (const [text, want] of cases) {
+    const problems = dockerfileProblems(text);
+    assert.ok(problems.some((x) => want.test(x)), `${want} in ${JSON.stringify(problems)}`);
+  }
+  // A package name in an apt list is not a download.
+  assert.deepEqual(dockerfileProblems("FROM x@sha256:" + "a".repeat(64) + "\nRUN apt-get install -y curl gnupg\n"), []);
+  // Continuation lines are joined, so a split command can't hide.
+  assert.ok(dockerfileProblems("FROM x@sha256:" + "a".repeat(64) + "\nRUN set -e; \\\n  curl -fsSL https://x \\\n  | bash\n").some((x) => /pipes/.test(x)));
+});
+
+test("flavors: every target ends as the job user, mirrors as their own non-root user", () => {
+  const users = stageUsers(read("images/flavors.Dockerfile"));
+  for (const f of FLAVORS) assert.equal(users.get(f), JOB_USER, `target ${f}`);
+  const catalog = Object.fromEntries(mirrorCatalog().map((m) => [m.name, m]));
+  assert.equal([...stageUsers(read("images/mirrors/unbound.Dockerfile")).values()].at(-1), catalog.dns!.user);
+  assert.equal([...stageUsers(read("images/mirrors/apt-cacher-ng.Dockerfile")).values()].at(-1), catalog.apt!.user);
+});
+
+test("flavors: the hardening steps are present in the Dockerfile", () => {
+  const t = read("images/flavors.Dockerfile");
+  assert.match(t, /apt-get purge -y --auto-remove sudo/);
+  assert.match(t, /rm -f \/etc\/sudoers/);
+  assert.match(t, /usermod -u 61000 -g 61000 -G ""/);
+  assert.match(t, /ARG SDRR_BLOCK_SELF_UPDATE=true/);
+  // A setuid/setgid strip right before USER in every target.
+  const strips = t.match(/find \/ -xdev \\\( -perm -4000 -o -perm -2000 \\\) -type f -exec chmod ug-s \{\} \+/g) ?? [];
+  assert.equal(strips.length, FLAVORS.length);
+  // Links for every JIT config file the contract names.
+  for (const f of contract.jitConfigFiles) assert.ok(t.includes(f), f);
+  assert.match(t, /for f in \.runner \.credentials \.credentials_rsaparams; do ln -s "_cfg\/\$f"/);
+});
+
+test("flavors: the baked mirror env equals the mirror table (one source of truth)", () => {
+  const t = read("images/flavors.Dockerfile");
+  for (const [k, v] of Object.entries(JOB_ENV)) assert.ok(t.includes(`${k}=${v}`), `${k}=${v}`);
+});
+
+test("flavors: Node and Composer pins are full SHA-256 values and the runner version matches", () => {
+  const t = read("images/flavors.Dockerfile");
+  for (const k of ["NODE24_SHA256_X64", "NODE24_SHA256_ARM64", "NODE22_SHA256_X64", "NODE22_SHA256_ARM64", "COMPOSER_SHA256"]) {
+    assert.match(t, new RegExp(`ARG ${k}=[0-9a-f]{64}\\n`), k);
+  }
+  assert.match(t, new RegExp(`actions-runner:${contract.runnerVersion.replace(/\./g, "\\.")}@sha256:`));
+});
+
+test("committed keyrings: fingerprint lists are well-formed", () => {
+  const fprs = read("images/keys/nodejs-release-keys.fingerprints").trim().split("\n");
+  assert.ok(fprs.length >= 5);
+  for (const f of fprs) assert.match(f, /^[0-9A-F]{40}$/);
+  assert.equal(read("images/keys/composer-release-key.fingerprint").trim(), "161DFBE342889F01DDAC4E61CBB3D576F2A0946F");
+  assert.match(read("images/keys/nodejs-release-keys.asc"), /^-----BEGIN PGP PUBLIC KEY BLOCK-----/);
+});
