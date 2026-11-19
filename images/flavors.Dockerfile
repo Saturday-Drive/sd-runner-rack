@@ -3,7 +3,8 @@
 # One file, three build targets, all on GitHub's official runner image:
 #   base   (default, no label)  git, curl, jq, build-essential, Python 3, Node 24 LTS
 #   node   (label img-node)     base + Node 22, Corepack with pnpm 10 and 9, yarn 1
-#   php    (label img-php)      base + PHP 8.3 with common extensions, Composer 2
+#   php    (label img-php)      node + PHP 8.0-8.5 side by side (default 8.3),
+#                               Xdebug and pcov installed but off, Composer 2, wp-cli
 # Build:  docker build -f images/flavors.Dockerfile --target <flavor> -t sdrr/<flavor> images
 #
 # What every flavor guarantees (images/flavors.json is the machine-readable
@@ -20,9 +21,13 @@
 #     writable by the job, always (no build switch turns this off).
 #   - Every download is pinned and verified before use: base images by digest,
 #     Node by a GPG-signed SHASUMS256.txt plus a pinned SHA-256, Composer by
-#     its GPG signature plus a pinned SHA-256, pnpm/yarn by sha512 through
-#     Corepack. Ubuntu packages come from the signed Ubuntu archive (their
-#     versions float with security updates, which the weekly rebuild picks up).
+#     its GPG signature plus a pinned SHA-256, wp-cli by its GPG signature,
+#     its published SHA-512 and a pinned SHA-256, pnpm/yarn by sha512 through
+#     Corepack. Ubuntu packages come from the signed Ubuntu archive; the php
+#     flavor's other PHP versions from Ondřej Surý's PPA, signed by a key
+#     pinned by fingerprint and limited by apt preferences to exact package
+#     names (their versions float with security updates, which the weekly
+#     rebuild picks up; each build records them in /opt/php/packages.txt).
 #   - Package managers point at the rack's local mirrors (CACHING.md layer 3),
 #     resolved by the rack DNS cache. Lockfile integrity checks stay on (C9).
 #
@@ -65,6 +70,13 @@ ARG NODE22_SHA256_ARM64=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d3
 # own release workflow signs with (.github/workflows/release.yml).
 ARG COMPOSER_VERSION=2.11.2
 ARG COMPOSER_SHA256=dd158c0afd41d15fac89e1b4e47b5d42911fe316c3687cd5edac98319b25d028
+# wp-cli 2.12.0 (released 2025-05-07, the newest release on 2026-11-19), from
+# its GitHub release. Signed by the WP-CLI Releases key
+# 63AF7AA15067C05616FDDD88A3A2E8F226F0BC06, the key the WP-CLI handbook's
+# install guide points to (wp-cli/builds wp-cli.pgp). Signature, published
+# .sha512 and this SHA-256 checked on 2026-11-19; checked again at build time.
+ARG WPCLI_VERSION=2.12.0
+ARG WPCLI_SHA256=ce34ddd838f7351d6759068d09793f26755463b4a4610a5a5c0a97b68220d85c
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
@@ -77,7 +89,12 @@ RUN set -eux; \
     bash /fetch/fetch-toolchains.sh node "$NODE22_VERSION" "$arch" "$s22" \
       /fetch/keys/nodejs-release-keys.asc /fetch/keys/nodejs-release-keys.fingerprints /out/node22; \
     bash /fetch/fetch-toolchains.sh composer "$COMPOSER_VERSION" "$COMPOSER_SHA256" \
-      /fetch/keys/composer-release-key.asc /fetch/keys/composer-release-key.fingerprint /out/composer
+      /fetch/keys/composer-release-key.asc /fetch/keys/composer-release-key.fingerprint /out/composer; \
+    bash /fetch/fetch-toolchains.sh wpcli "$WPCLI_VERSION" "$WPCLI_SHA256" \
+      /fetch/keys/wp-cli-release-key.asc /fetch/keys/wp-cli-release-key.fingerprint /out/wp; \
+    # The PPA's apt key: only the pinned fingerprint becomes a keyring.
+    bash /fetch/fetch-toolchains.sh aptkey \
+      /fetch/keys/ondrej-php-ppa-key.asc /fetch/keys/ondrej-php-ppa-key.fingerprint /out/apt/ondrej-php.gpg
 
 # ---------------------------------------------------------------------------
 # base: the default flavor.
@@ -187,23 +204,46 @@ LABEL org.saturdaydrive.sdrr.flavor="node" \
 USER 61000:61000
 
 # ---------------------------------------------------------------------------
-# php: base + PHP 8.3 (Ubuntu 24.04's version) and Composer.
+# php: node + PHP 8.0-8.5 side by side, Composer and wp-cli
+# (docs/WP-TESTING.md 2.3). Built on the node flavor, so the JS unit tests get
+# the pinned Node 22 (/opt/node22/bin) and yarn 1 / pnpm through Corepack
+# exactly as there; Node 24 stays the default `node` like every flavor.
 # ---------------------------------------------------------------------------
-FROM base AS php
+FROM node AS php
 USER root
-RUN set -eux; \
-    export DEBIAN_FRONTEND=noninteractive; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-      php8.3-cli php8.3-xml php8.3-mbstring php8.3-curl php8.3-zip php8.3-intl \
-      php8.3-gd php8.3-mysql php8.3-sqlite3 php8.3-bcmath php-xdebug unzip; \
-    rm -rf /var/lib/apt/lists/*; \
-    # Xdebug is installed for coverage runs but off unless a job sets XDEBUG_MODE.
-    phpdismod -v ALL -s ALL xdebug || true
+# The versions this image ships; a workflow picks one by putting
+# /opt/php/<ver>/bin first on PATH. PHP_DEFAULT is Ubuntu 24.04's own PHP and
+# is what plain `php` runs. Every other version, plus Xdebug, pcov and
+# php-common for all, comes from Ondřej Surý's PPA (Launchpad
+# ~ondrej/+archive/ubuntu/php), limited to the exact packages named in
+# images/apt/ondrej-php.pref. Its key is pinned in images/keys/ and checked
+# by fingerprint in the fetch stage; apt then checks the signed InRelease
+# with it. If the PPA or its key goes away, the build fails (apt-get update
+# --error-on=any, then the install): there is no fallback. Exact package
+# versions are printed in the build log and kept in /opt/php/packages.txt.
+# PHP 8.0 and 8.1 get no security fixes upstream: test targets only, inside
+# the sandbox.
+ARG PHP_VERSIONS="8.0 8.1 8.2 8.3 8.4 8.5"
+ARG PHP_DEFAULT=8.3
+COPY --from=fetch /out/apt/ondrej-php.gpg /etc/apt/keyrings/ondrej-php.gpg
+COPY apt/ondrej-php.sources /etc/apt/sources.list.d/ondrej-php.sources
+COPY apt/ondrej-php.pref /etc/apt/preferences.d/ondrej-php.pref
+# php-setup.sh installs, turns Xdebug and pcov off (failing the build if that
+# fails), links /opt/php/<ver>/bin/php, keeps `php` on PHP_DEFAULT, records the
+# package versions and checks all of it. It's bind-mounted, not copied in.
+RUN --mount=type=bind,source=php-setup.sh,target=/sdrr/php-setup.sh \
+    bash /sdrr/php-setup.sh install "$PHP_DEFAULT" $PHP_VERSIONS
 COPY --from=fetch /out/composer /usr/local/bin/composer
+COPY --from=fetch /out/wp /usr/local/bin/wp
+# Coverage is off in every version. To turn it on for one run:
+#   php -d zend_extension=xdebug.so -d xdebug.mode=coverage ...
+#   php -d extension=pcov.so -d pcov.enabled=1 ...
 ENV COMPOSER_HOME=/tmp/home/.composer \
-    COMPOSER_NO_INTERACTION=1
+    COMPOSER_NO_INTERACTION=1 \
+    WP_CLI_CACHE_DIR=/tmp/home/.wp-cli/cache
 RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
 LABEL org.saturdaydrive.sdrr.flavor="php" \
-      org.saturdaydrive.sdrr.label="img-php"
+      org.saturdaydrive.sdrr.label="img-php" \
+      org.saturdaydrive.sdrr.php-versions="${PHP_VERSIONS}" \
+      org.saturdaydrive.sdrr.php-default="${PHP_DEFAULT}"
 USER 61000:61000

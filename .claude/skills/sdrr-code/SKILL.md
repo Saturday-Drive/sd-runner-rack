@@ -64,7 +64,7 @@ Tests prove the code against fakes. Each 🔶 in the docs still needs its MANUAL
 | One workspace | `npm test -w @sdrr/agent` (or `@sdrr/shared`, `@sdrr/cli`, `@sdrr/isolation`, `@sdrr/mirrors`, `@sdrr/scanner`, `@sdrr/broker`) |
 | Config + e2e | `node --test config/*.test.ts` · `node --test test/e2e/*.test.ts` |
 | setup.sh | `bash test-setup.sh` (temp root, fake commands, throwaway key; no root, no network) |
-| Images (offline) | `bash images/test-check-lib.sh`, `bash images/test-fetch-toolchains.sh`, `bash images/test-update-runner.sh`; `images/test-flavors-runtime.sh` needs built images (CI `images.yml`) |
+| Images (offline) | `bash images/test-check-lib.sh`, `bash images/test-fetch-toolchains.sh`, `bash images/test-update-runner.sh`, `bash images/test-php-setup.sh`; `images/test-flavors-runtime.sh` needs built images (CI `images.yml`) |
 | Bench | `node --test bench/tests/*.test.ts`, `bash bench/setup/test-install-runtimes.sh` |
 | Kit + docs | `node --test .claude/tests/*.test.ts`, `node .claude/scripts/check-docs.ts` |
 
