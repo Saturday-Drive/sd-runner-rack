@@ -23,7 +23,7 @@
  * agent can always reach the same safe state itself (no container, no job).
  */
 
-import { mayRequestJit, type HeartbeatRequest, type HeartbeatResponse } from "@sdrr/shared";
+import { mayRequestJit, type HeartbeatRequest, type HeartbeatResponse, type MachineStatus } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
 import { runOneJob, type JobConfig, type JobDeps, type JobOutcome } from "./job.ts";
 import { cleanupAll, sweepLeftovers } from "./registry.ts";
@@ -71,7 +71,7 @@ export class Agent {
   brokerHold: string | null = "waiting for the first heartbeat";
   lastProblems: string[] = [];
   isolation: "ok" | "failed" | "unknown" = "unknown";
-  brokerStatus: string | null = null;
+  brokerStatus: MachineStatus | null = null;
   readonly slots: Status["slots"];
 
   constructor(d: AgentDeps, o: AgentOptions) {

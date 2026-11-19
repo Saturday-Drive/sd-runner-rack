@@ -71,3 +71,11 @@ export const RUNNER_USER = "61001:61001";
 
 /** Signed machine requests are accepted within this clock window (seconds). */
 export const SIGNATURE_WINDOW_S = 300;
+
+/**
+ * The environment variable that carries a JIT config from the agent to the
+ * docker CLI and into the job container (never argv: docs/ARCHITECTURE.md
+ * "Job lifecycle" step 4). The only variable the container spec passes
+ * through by name.
+ */
+export const JIT_CONFIG_ENV = "SDRR_JIT_CONFIG";

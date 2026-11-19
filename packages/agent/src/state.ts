@@ -16,8 +16,8 @@
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { PATHS } from "@sdrr/shared";
-import { ENGINE_CONFIG_FILE } from "@sdrr/isolation";
+import { AGENT_STATUS_DIR, AGENT_STATUS_FILE, PATHS, agentStatus, parseAgentStatus, type AgentStatus, type SlotState } from "@sdrr/shared";
+import { ENGINE_CONFIG_FILE, printable } from "@sdrr/isolation";
 import { redact } from "./redact.ts";
 
 export interface AgentPaths {
@@ -35,8 +35,8 @@ export interface AgentPaths {
   engineConfig: string;
 }
 
-/** World-readable, secret-free: only status.json lives here. */
-export const STATUS_DIR = "/run/sdrr-status";
+/** World-readable, secret-free: only status.json lives here (the path is the shared contract). */
+export const STATUS_DIR = AGENT_STATUS_DIR;
 
 export function defaultPaths(): AgentPaths {
   return {
@@ -45,7 +45,7 @@ export function defaultPaths(): AgentPaths {
     runDir: "/run/sdrr",
     scratchRoot: PATHS.scratchDir,
     spoolDir: PATHS.logSpoolDir,
-    statusFile: `${STATUS_DIR}/status.json`,
+    statusFile: AGENT_STATUS_FILE,
     pauseFile: `${PATHS.configDir}/paused`,
     rulesFile: `${PATHS.configDir}/sdrr.nft`,
     manifestFile: `${PATHS.configDir}/install-manifest.json`,
@@ -60,36 +60,35 @@ export function pathsUnder(root: string): AgentPaths {
   return Object.fromEntries(Object.entries(d).map(([k, v]) => [k, join(root, v)])) as unknown as AgentPaths;
 }
 
-export type SlotState = "starting" | "checking" | "warm" | "running" | "cleaning" | "paused" | "unhealthy" | "backoff";
+/** The status file schema lives in @sdrr/shared (agent-status.ts): the agent writes it, the CLI reads it. */
+export type { SlotState };
+export type Status = AgentStatus;
 
-export interface Status {
-  schema: 1;
-  updated_at: string;
-  machine_id: string;
-  health: "healthy" | "unhealthy" | "starting";
-  isolation: "ok" | "failed" | "unknown";
-  problems: string[];
-  paused: boolean;
-  broker_status: string | null;
-  runtime: string;
-  flavors: string[];
-  slots: Array<{ slot: number; state: SlotState; runner_name: string | null; since: string }>;
-}
-
-/** Atomic write (temp + rename), world-readable: no secrets ever go in here. */
+/**
+ * Atomic write (temp + rename), world-readable: no secrets ever go in here.
+ * Problems are redacted and made printable first, then the whole status is
+ * checked with the shared validator; a status that still fails (a token-like
+ * string, a bad field) is NOT written and the call throws (fail closed).
+ */
 export function writeStatus(path: string, s: Status): void {
+  const v = agentStatus({ ...s, problems: s.problems.map((p) => printable(redact(p), 300).replace(/[\t\n]+/g, " ")) });
+  if (!v.ok) throw new Error(`refusing to write the status file: ${v.error}`);
+  const safe: Status = v.value;
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o755 });
   chmodSync(dir, 0o755); // the umask (0077 in the unit) must not make it unreadable
-  const safe: Status = { ...s, problems: s.problems.map((p) => redact(p)) };
   const tmp = `${path}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(safe, null, 2) + "\n", { mode: 0o644 });
   chmodSync(tmp, 0o644);
   renameSync(tmp, path);
 }
 
+/** The status file, validated with the shared contract; null if it is missing or invalid. */
 export function readStatus(path: string): Status | null {
-  try { return JSON.parse(readFileSync(path, "utf8")) as Status; } catch { return null; }
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch { return null; }
+  const r = parseAgentStatus(text);
+  return r.ok ? r.value : null;
 }
 
 export const isPaused = (p: AgentPaths) => existsSync(p.pauseFile);

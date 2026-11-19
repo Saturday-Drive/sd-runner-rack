@@ -24,7 +24,7 @@ import type { Flavor, JitResponse } from "@sdrr/shared";
 import {
   containerArgsProblems, jobContainerArgs, printable, type HostFacts, type Mirror, type RackRuntime, type RulesetSpec,
 } from "@sdrr/isolation";
-import { RUNNER_USER } from "@sdrr/shared";
+import { JIT_CONFIG_ENV, RUNNER_USER } from "@sdrr/shared";
 import { checkEngine, checkRules, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
 import type { Docker } from "./docker.ts";
 import { runnerExpired, type ImageManager } from "./images.ts";
@@ -104,7 +104,7 @@ const RUNNER = (() => { const [u, g] = RUNNER_USER.split(":").map(Number); retur
  * sandboxed argv out of the host's process table (🔶 checked on s5,
  * docs/manual-checklist/m4.md).
  */
-export const RUNNER_CMD = ["/bin/sh", "-c", 'jit="$SDRR_JIT_CONFIG"; unset SDRR_JIT_CONFIG; exec /home/runner/run.sh --jitconfig "$jit"'];
+export const RUNNER_CMD = ["/bin/sh", "-c", `jit="$${JIT_CONFIG_ENV}"; unset ${JIT_CONFIG_ENV}; exec /home/runner/run.sh --jitconfig "$jit"`];
 
 /**
  * The image for a JIT runner: the flavor its labels advertise. More than one
@@ -179,12 +179,12 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
     const args = jobContainerArgs({
       name, runtime: c.runtime, image, scratchRoot: d.scratch.root,
       memory: c.limits.memory, cpus: c.limits.cpus, pidsLimit: c.limits.pids, dnsIp: c.dnsIp,
-      passEnv: ["SDRR_JIT_CONFIG"], cmd: RUNNER_CMD,
+      passEnv: [JIT_CONFIG_ENV], cmd: RUNNER_CMD,
     });
     const problems = containerArgsProblems(args, { scratchRoot: d.scratch.root, dnsIp: c.dnsIp });
     if (problems.length) return { kind: "refused", problems: problems.map((p) => `container args: ${p}`) };
     // The value travels only in the docker CLI's environment (B1).
-    await d.docker.run(args, { SDRR_JIT_CONFIG: jit.encoded_jit_config });
+    await d.docker.run(args, { [JIT_CONFIG_ENV]: jit.encoded_jit_config });
     d.log(`slot ${slot}: warm runner ${jit.runner_name} (${flavor}) started`);
 
     // Wait for the one job, with two watchdogs alongside.
