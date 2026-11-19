@@ -92,7 +92,7 @@ function enrollDeps(root: string, over: Partial<EnrollDeps> = {}) {
   };
   return { d, web };
 }
-const INPUT = { runtime: "gvisor" as const, spec: spec(), agentConfigJson: "{}", images: [], probeSource: "/x", agentExecStart: "/x" };
+const INPUT = { runtime: "gvisor" as const, spec: spec(), agentConfigJson: "{}", images: [], probeSource: "/x", agentSource: "/x", nodeBin: "/usr/bin/node" };
 
 test("enroll: install, full self-test, key (0600), device flow, pending; the agent goes in last; remove undoes all", () => withTmp(async (root) => {
   const { d, web } = enrollDeps(root);

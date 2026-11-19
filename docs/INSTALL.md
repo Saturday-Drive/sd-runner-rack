@@ -10,7 +10,7 @@
 
 You need only:
 - `sudo` on the machine;
-- **git and Node.js 22.18 or newer**, to run the engine (a bootstrap script without Node may come later);
+- **git and Node.js 22.18 or newer**, to run the engine (a bootstrap script without Node may come later). **Node must be installed system-wide** (e.g. `/usr/bin/node` or `/usr/local/bin/node`, owned by root), not through nvm in your home folder: the agent service runs as root with `ProtectHome=yes`, so it can't use a node under `/home`, and enroll refuses one;
 - a GitHub account in the `Saturday-Drive` org.
 
 An admin approves every new machine (step 4).
@@ -30,7 +30,7 @@ Every download comes from the vendor's official source and is checked against a 
 - **The hardened runtime** chosen in M2: gVisor (`runsc`) or a micro-VM runtime.
 - **nftables rules** (table `inet sdrr`) for the `sdrr0` (jobs) and `sdrr-svc` (mirrors) bridges.
 - **The rack image flavors** (pinned digests) and the **cache mirrors** (see [CACHING.md](CACHING.md)).
-- **The `sdrr-agent` systemd service.**
+- **The `sdrr-agent` systemd service**, running a **root-owned copy** of the agent's code in `/opt/sdrr/agent/<version>-<hash>/`, never your clone. Your clone may sit in your home folder, which the service can't read (`ProtectHome=yes`), and anything that can change your files would otherwise control code that runs as root. `sdrr remove` deletes the copy.
 - **Host hygiene:** unattended-upgrades on, sleep and suspend off, and SSH key-only login (if sshd is installed).
 
 ## 1. Get the engine

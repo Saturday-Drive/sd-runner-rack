@@ -7,6 +7,8 @@
  */
 
 import { RACK_RUNTIMES, daemonConfigProblems, engineInfoProblems, generateRuleset, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks, ENGINE_CONFIG_FILE, ENGINE_UNIT, NEEDS_KVM, type RackRuntime, type RulesetSpec } from "@sdrr/isolation";
+import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { PATHS } from "@sdrr/shared";
 import { Docker } from "../docker.ts";
 import { STATUS_DIR } from "../state.ts";
@@ -23,8 +25,16 @@ export interface InstallInput {
   images: string[];
   /** Where the probe files come from (the installed @sdrr/isolation probe dir). */
   probeSource: string;
-  /** The agent's entry point for the systemd unit. */
-  agentExecStart: string;
+  /**
+   * The checkout holding packages/{shared,isolation,mirrors,agent}. Enroll
+   * COPIES the agent from here to a root-owned /opt/sdrr/agent/<version>/
+   * (agentCodeStep): the service never runs code from the checkout, which
+   * may sit under /home (unreadable with ProtectHome=yes, and writable by
+   * a non-root user, who would then control what root runs).
+   */
+  agentSource: string;
+  /** The node binary for the unit's ExecStart: absolute, root-owned, outside /home (nodeBinProblems). */
+  nodeBin: string;
 }
 
 export interface Step {
@@ -340,6 +350,83 @@ export const probeStep: Step = {
   },
 };
 
+/** Workspace packages the agent runs on, in dependency order. */
+export const AGENT_PACKAGES = ["shared", "isolation", "mirrors", "agent"] as const;
+/** What of each package is copied: its manifest, its source, and (isolation) the probe. Never tests. */
+const AGENT_PARTS = ["package.json", "src", "probe"] as const;
+export const AGENT_CODE_ROOT = "/opt/sdrr/agent";
+const AGENT_CODE_STEP = "agent-code";
+
+/**
+ * Why `path` can't be the node that runs the root service ([] = fine). `st`
+ * is its lstat-free stat (null when it can't be read). Fail closed: a node
+ * under /home is both hidden by ProtectHome=yes and replaceable by a
+ * non-root user; one that isn't root-owned, or is group/world-writable,
+ * the same.
+ */
+export function nodeBinProblems(path: string, st: { uid: number; mode: number } | null): string[] {
+  if (!/^\/[A-Za-z0-9._/+-]+$/.test(path) || path.includes("..")) return [`node binary ${JSON.stringify(path)} must be an absolute plain path`];
+  if (/^\/(home|root|tmp|var\/tmp|run\/user)(\/|$)/.test(path)) {
+    return [`node binary ${path} is under ${path.split("/")[1]}: the root service can't run a user's node (ProtectHome=yes, and the user could replace it). Install Node 22.18+ system-wide (e.g. /usr/bin/node or /usr/local/bin/node) and run enroll with it`];
+  }
+  if (!st) return [`node binary ${path} can't be read`];
+  const p: string[] = [];
+  if (st.uid !== 0) p.push(`node binary ${path} isn't owned by root`);
+  if (st.mode & 0o022) p.push(`node binary ${path} is writable by group or others`);
+  return p;
+}
+
+/**
+ * Copy the agent and its workspace packages to a root-owned
+ * /opt/sdrr/agent/<version>-<hash>/, laid out like the repo
+ * (packages/<pkg>/{package.json,src,probe}) with node_modules/@sdrr/<pkg>
+ * symlinks to them. Node resolves the symlinks to the real path, which is
+ * not under node_modules, so its type stripping runs the .ts files as in
+ * the checkout. The hash covers every copied byte, so two versions never
+ * share a directory. Undo: remove that directory.
+ */
+export const agentCodeStep: Step = {
+  id: AGENT_CODE_STEP, title: "Install the agent's code (root-owned copy under /opt/sdrr/agent)",
+  async apply(ctx, input) {
+    const src = { ...ctx, root: "" }; // the checkout is on the real filesystem
+    const files: Array<[string, Buffer]> = [];
+    const walk = (rel: string) => {
+      const abs = `${input.agentSource}/${rel}`;
+      if (fsx.isSymlink(src, abs)) throw new Error(`refusing to copy ${abs}: a symlink in the agent's source`);
+      const data = fsx.read(src, abs);
+      if (data !== null) { files.push([rel, data]); return; }
+      for (const e of fsx.list(src, abs).sort()) walk(`${rel}/${e}`);
+    };
+    for (const pkg of AGENT_PACKAGES) {
+      if (!fsx.exists(src, `${input.agentSource}/packages/${pkg}/package.json`)) throw new Error(`${input.agentSource} has no packages/${pkg}: not an sd-runner-rack checkout`);
+      for (const part of AGENT_PARTS) if (fsx.exists(src, `${input.agentSource}/packages/${pkg}/${part}`)) walk(`packages/${pkg}/${part}`);
+    }
+    if (!files.some(([rel]) => rel === "packages/agent/src/main.ts")) throw new Error("the agent's main.ts is missing from the checkout");
+    const h = createHash("sha256");
+    for (const [rel, data] of files) h.update(`${rel}\0${data.length}\0`).update(data);
+    const version = (JSON.parse(files.find(([rel]) => rel === "packages/agent/package.json")![1].toString()) as { version: string }).version;
+    if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`agent version ${JSON.stringify(version)} isn't x.y.z`);
+    const dir = `${AGENT_CODE_ROOT}/${version}-${h.digest("hex").slice(0, 12)}`;
+    const undo: UndoAction[] = [{ op: "rm-tree", path: dir }];
+    try {
+      fsx.mkdir(ctx, AGENT_CODE_ROOT, 0o755);
+      fsx.mkdir(ctx, dir, 0o755);
+      for (const [rel, data] of files) fsx.write(ctx, `${dir}/${rel}`, data, 0o644);
+      fsx.mkdir(ctx, `${dir}/node_modules/@sdrr`, 0o755);
+      for (const pkg of AGENT_PACKAGES) fsx.symlink(ctx, `../../packages/${pkg}`, `${dir}/node_modules/@sdrr/${pkg}`);
+    } catch (e) {
+      throw new StepFailed(e, undo);
+    }
+    return undo;
+  },
+};
+
+/** Where agentCodeStep put the code, from the manifest (null if it isn't recorded). */
+export function installedAgentDir(done: Manifest): string | null {
+  const a = done.entries.find((e) => e.step === AGENT_CODE_STEP)?.undo.find((u) => u.op === "rm-tree");
+  return a && a.op === "rm-tree" && a.path.startsWith(`${AGENT_CODE_ROOT}/`) ? a.path : null;
+}
+
 export const AGENT_UNIT = "sdrr-agent.service";
 export const agentUnit = (execStart: string) => `# Generated by sdrr enroll; removed by sdrr remove.
 [Unit]
@@ -364,10 +451,17 @@ WantedBy=multi-user.target
 
 export const agentStep: Step = {
   id: "agent", title: "Install the sdrr-agent service",
-  async apply(ctx, input) {
+  async apply(ctx, input, done) {
     const cfg = `${PATHS.configDir}/agent.json`, unit = `/etc/systemd/system/${AGENT_UNIT}`;
+    // Only the root-owned copy runs, never the checkout (agentCodeStep).
+    const dir = installedAgentDir(done);
+    if (!dir || !fsx.exists(ctx, `${dir}/packages/agent/src/main.ts`)) throw new Error("the agent's code isn't installed under /opt/sdrr/agent (agent-code step): refusing to install the service");
+    // Ownership is checked on the real system only (ctx.root is "" in production;
+    // a test root has no root-owned node). The path rules always apply.
+    const nodeProblems = nodeBinProblems(input.nodeBin, ctx.root ? { uid: 0, mode: 0o755 } : (() => { try { return statSync(input.nodeBin); } catch { return null; } })());
+    if (nodeProblems.length) throw new Error(nodeProblems.join("; "));
     fsx.write(ctx, cfg, input.agentConfigJson, 0o600);
-    fsx.write(ctx, unit, agentUnit(input.agentExecStart), 0o644);
+    fsx.write(ctx, unit, agentUnit(`${input.nodeBin} ${dir}/packages/agent/src/main.ts`), 0o644);
     await run(ctx, "systemctl", ["daemon-reload"]);
     await run(ctx, "systemctl", ["enable", "--now", AGENT_UNIT]);
     return [
@@ -417,4 +511,4 @@ export const hygieneStep: Step = {
 };
 
 /** The install plan, in order. The agent unit is last: nothing runs before everything else is in place. */
-export const INSTALL_STEPS: readonly Step[] = [dirsStep, dockerRepoStep, packagesStep, runtimeStep, sysctlStep, nftStep, engineStep, probeStep, hygieneStep, agentStep];
+export const INSTALL_STEPS: readonly Step[] = [dirsStep, dockerRepoStep, packagesStep, runtimeStep, sysctlStep, nftStep, engineStep, probeStep, hygieneStep, agentCodeStep, agentStep];

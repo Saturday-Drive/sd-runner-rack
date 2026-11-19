@@ -20,7 +20,12 @@ import { ChecksumMismatch, type InstallCtx } from "../src/install/ctx.ts";
 import { enrollTurnedOnForwarding, loadManifest } from "../src/install/manifest.ts";
 import { PINS, type Pins } from "../src/install/pins.ts";
 import { applyPlan, removeAll } from "../src/install/run.ts";
-import { INSTALL_STEPS, engineConfigProblems, type InstallInput } from "../src/install/steps.ts";
+import { INSTALL_STEPS, agentCodeStep, agentStep, engineConfigProblems, installedAgentDir, nodeBinProblems, type InstallInput } from "../src/install/steps.ts";
+import { spawnSync } from "node:child_process";
+import { symlinkSync } from "node:fs";
+
+/** This checkout: the agent's source for the install tests. */
+const REPO = join(import.meta.dirname, "..", "..", "..");
 import { spec } from "../../isolation/test/fixtures.ts";
 import type { Call } from "./helpers.ts";
 import { fakeExec, quietLog, withTmp } from "./helpers.ts";
@@ -146,7 +151,7 @@ function seedHost(root: string, extra: (root: string) => void = () => undefined)
 
 const INPUT = (runtime: InstallInput["runtime"] = "gvisor"): InstallInput => ({
   runtime, spec: spec(), agentConfigJson: '{"fake":"config"}\n', images: [`ghcr.io/saturday-drive/sdrr-base@sha256:${"b".repeat(64)}`],
-  probeSource: PROBE_DIR, agentExecStart: "/usr/bin/node /opt/sdrr/agent/main.ts",
+  probeSource: PROBE_DIR, agentSource: REPO, nodeBin: "/usr/bin/node",
 });
 
 const state = (over: Partial<SysState> = {}): SysState => ({
@@ -186,7 +191,62 @@ test("install then remove leaves the filesystem exactly as it was, and puts syst
   assert.deepEqual(await removeAll(ctx, MANIFEST), { undone: 0, errors: [] });
 }));
 
-const FWD_DROP = 'iifname != { "sdrr0", "sdrr-svc" } oifname != { "sdrr0", "sdrr-svc" } counter drop';
+test("the agent runs from a root-owned copy under /opt/sdrr/agent, never from the checkout; remove takes the copy back", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const ctx = ctxFor(root, state());
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  const dir = installedAgentDir(loadManifest(join(root, MANIFEST))!)!;
+  assert.match(dir, /^\/opt\/sdrr\/agent\/0\.0\.0-[0-9a-f]{12}$/);
+  // The unit runs the copy with the given node; nothing points into the checkout.
+  const unit = readFileSync(join(root, "etc/systemd/system/sdrr-agent.service"), "utf8");
+  assert.match(unit, new RegExp(`^ExecStart=/usr/bin/node ${dir}/packages/agent/src/main\\.ts$`, "m"));
+  assert.ok(!unit.includes(REPO), "never the checkout");
+  assert.match(unit, /^ProtectHome=yes$/m);
+  // Exactly the four packages' package.json, src (and isolation's probe); no tests.
+  for (const p of ["shared", "isolation", "mirrors", "agent"]) {
+    assert.ok(existsSync(join(root, dir, "packages", p, "package.json")), p);
+    assert.ok(!existsSync(join(root, dir, "packages", p, "test")), `${p}: no tests copied`);
+  }
+  assert.ok(existsSync(join(root, dir, "packages/isolation/probe/selftest.ts")));
+  assert.equal(statSync(join(root, dir, "packages/agent/src/main.ts")).mode & 0o777, 0o644);
+  // The copy actually loads on its own: node resolves @sdrr/* through its node_modules symlinks.
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", `const a = await import(${JSON.stringify(join(root, dir, "packages/agent/src/index.ts"))}); console.log(typeof a.buildAgent, typeof a.cachePurge)`], { encoding: "utf8", cwd: root });
+  assert.equal(r.stdout.trim(), "function function", r.stderr);
+  // Remove: the copy is gone, the filesystem is as before.
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before);
+}));
+
+test("agent install refuses (negative cases): a node under /home or not root-owned, a source that isn't a checkout, a symlink in it, no recorded copy", () => withTmp(async (root) => {
+  // node binary rules.
+  assert.match(nodeBinProblems("/home/nico/.nvm/versions/node/v22/bin/node", { uid: 1000, mode: 0o755 })[0]!, /under home.*Install Node 22\.18\+ system-wide/);
+  assert.match(nodeBinProblems("/root/node", { uid: 0, mode: 0o755 })[0]!, /under root/);
+  assert.match(nodeBinProblems("node", null)[0]!, /absolute plain path/);
+  assert.match(nodeBinProblems("/usr/../home/x/node", null)[0]!, /absolute plain path/);
+  assert.deepEqual(nodeBinProblems("/usr/local/bin/node", { uid: 1000, mode: 0o755 }), ["node binary /usr/local/bin/node isn't owned by root"]);
+  assert.deepEqual(nodeBinProblems("/usr/bin/node", { uid: 0, mode: 0o775 }), ["node binary /usr/bin/node is writable by group or others"]);
+  assert.deepEqual(nodeBinProblems("/usr/bin/node", null), ["node binary /usr/bin/node can't be read"]);
+  assert.deepEqual(nodeBinProblems("/usr/bin/node", { uid: 0, mode: 0o755 }), []);
+  seedHost(root);
+  await assert.rejects(applyPlan(ctxFor(root, state()), INSTALL_STEPS, { ...INPUT(), nodeBin: "/home/nico/.nvm/bin/node" }, MANIFEST), /under home/);
+  assert.ok(!existsSync(join(root, "etc/systemd/system/sdrr-agent.service")), "no unit written");
+  // A source that isn't a checkout.
+  const ctx2 = ctxFor(join(root, "r2"), state());
+  mkdirSync(join(root, "r2"), { recursive: true });
+  const m0 = { schema: 1 as const, tool: "sdrr" as const, created_at: "x", entries: [] };
+  await assert.rejects(agentCodeStep.apply(ctx2, { ...INPUT(), agentSource: join(root, "nope") }, m0), /not an sd-runner-rack checkout/);
+  // A symlink inside the source (it could point anywhere on the host).
+  const fake = join(root, "fake-checkout");
+  for (const p of ["shared", "isolation", "mirrors", "agent"]) { mkdirSync(join(fake, "packages", p, "src"), { recursive: true }); writeFileSync(join(fake, "packages", p, "package.json"), '{"version":"0.0.0"}'); }
+  writeFileSync(join(fake, "packages/agent/src/main.ts"), "");
+  symlinkSync("/etc/shadow", join(fake, "packages/shared/src/evil.ts"));
+  await assert.rejects(agentCodeStep.apply(ctx2, { ...INPUT(), agentSource: fake }, m0), /refusing to copy .*evil\.ts: a symlink/);
+  // The service step alone, without a recorded copy: refused.
+  await assert.rejects(agentStep.apply(ctx2, INPUT(), m0), /agent's code isn't installed/);
+}));
+
+const FWD_DROP ='iifname != { "sdrr0", "sdrr-svc" } oifname != { "sdrr0", "sdrr-svc" } counter drop';
 
 test("ip_forward was 0: enroll records it, the rules get the foreign-forward drop, remove puts 0 back", () => withTmp(async (root) => {
   seedHost(root);
