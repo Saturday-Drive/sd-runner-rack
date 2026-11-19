@@ -72,7 +72,7 @@ for flavor in base node php; do
 	check_exact "$flavor: runner starts with its config in _cfg" "$img" 'for f in .runner .credentials .credentials_rsaparams; do echo {} > /home/runner/_cfg/$f; done; /home/runner/bin/Runner.Listener --version 2>&1 | grep -x 2.338.2' '2.338.2'
 	# The inner sh's "Aborted" notice goes to /dev/null: only the code is compared.
 	check_exact "$flavor: runner refuses to start without its config" "$img" 'sh -c "/home/runner/bin/Runner.Listener --version >/dev/null 2>&1" 2>/dev/null; echo rc=$?' 'rc=134'
-	check_exact "$flavor: node 24 default" "$img" 'node --version' 'v24.22.2'
+	check_exact "$flavor: node 24 default" "$img" 'node --version' 'v24.22.3'
 	check "$flavor: python3" "$img" 'python3 --version' 'Python 3.'
 	check "$flavor: build tools" "$img" 'gcc --version | head -1; make --version | head -1' 'GNU Make'
 	check_exact "$flavor: npm mirror env" "$img" 'echo "$NPM_CONFIG_REGISTRY|$PIP_INDEX_URL|$HOME"' 'http://npm.mirror.sdrr.internal:4873/|http://pypi.mirror.sdrr.internal:5000/index/|/tmp/home'
@@ -83,7 +83,7 @@ done
 
 img="${PREFIX}node:dev"
 if docker image inspect "$img" >/dev/null 2>&1; then
-	check_exact "node: node 22" "$img" '/opt/node22/bin/node --version' 'v22.23.4'
+	check_exact "node: node 22" "$img" '/opt/node22/bin/node --version' 'v22.23.5'
 	# Offline (no network): only baked versions can work, proving they're baked.
 	check_exact "node: pnpm 10 offline" "$img" 'cd /tmp && pnpm --version' '10.34.9'
 	check_exact "node: pnpm 9.15.0 offline" "$img" 'mkdir -p /tmp/p && cd /tmp/p && echo "{\"packageManager\":\"pnpm@9.15.0\"}" > package.json && pnpm --version' '9.15.0'
@@ -94,7 +94,7 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	check_exact "php: php 8.3" "$img" 'php -r "echo PHP_MAJOR_VERSION, \".\", PHP_MINOR_VERSION;"' '8.3'
 	check "php: extensions" "$img" 'php -m | tr "\n" " "' 'mbstring'
 	check_exact "php: xdebug off by default" "$img" 'php -m | grep -ci xdebug || true' '0'
-	check "php: composer" "$img" 'composer --version 2>/dev/null' 'Composer version 2.11.1'
+	check "php: composer" "$img" 'composer --version 2>/dev/null' 'Composer version 2.11.2'
 fi
 
 echo "passed $pass, failed $fail, skipped images $skipped"

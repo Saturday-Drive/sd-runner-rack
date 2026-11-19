@@ -5,7 +5,7 @@
 # carries the software, the DNSSEC root trust anchor (dns-root-data) and the
 # CA bundle for DNS-over-TLS to the upstreams.
 # Build: docker build -f images/mirrors/unbound.Dockerfile -t sdrr-unbound images/mirrors
-ARG BASE_IMAGE=ubuntu:noble-20261024.1@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
+ARG BASE_IMAGE=ubuntu:noble-20261110@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
 FROM ${BASE_IMAGE}
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
