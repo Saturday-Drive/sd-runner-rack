@@ -16,7 +16,8 @@
 #   - Works with a read-only root. The agent mounts a fresh scratch volume on
 #     each writable path: /home/runner/_work, /home/runner/_diag,
 #     /home/runner/_cfg and /tmp. HOME is /tmp/home.
-#   - The runner can't replace itself (SDRR_BLOCK_SELF_UPDATE, below).
+#   - The runner can't replace itself: its files are root-owned and not
+#     writable by the job, always (no build switch turns this off).
 #   - Every download is pinned and verified before use: base images by digest,
 #     Node by a GPG-signed SHASUMS256.txt plus a pinned SHA-256, Composer by
 #     its GPG signature plus a pinned SHA-256, pnpm/yarn by sha512 through
@@ -80,9 +81,12 @@ RUN set -eux; \
 # ---------------------------------------------------------------------------
 FROM ${RUNNER_IMAGE} AS base
 USER root
-# true: the runner's own files are root-owned and read-only for the job user,
-# so a self-update can't install even if GitHub asks for one. There's no
-# documented switch to turn self-update off for JIT runners:
+# Self-update is blocked unconditionally: the runner's own files are
+# root-owned and read-only for the job user, so a self-update can't install
+# even if GitHub asks for one. images/test-flavors-runtime.sh checks the
+# ownership and modes directly, with a writable root fs, so the read-only root
+# can't hide a regression. There's no documented switch to turn self-update
+# off for JIT runners:
 # generate-jitconfig takes no such setting, `config.sh --disableupdate` is
 # never run for them, and the listener starts SelfUpdater on every refresh
 # message (actions/runner v2.338.2 src/Runner.Listener/Runner.cs, the
@@ -90,7 +94,6 @@ USER root
 # does after the failed update (exit, or keep listening) is checked in M4's
 # end-to-end run; the agent restarts a warm runner that exits either way.
 # Rebuilding on every actions/runner release keeps refreshes from being sent.
-ARG SDRR_BLOCK_SELF_UPDATE=true
 
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
@@ -110,12 +113,9 @@ RUN set -eux; \
     groupmod -g 61000 runner; \
     usermod -u 61000 -g 61000 -G "" -d /home/runner -s /usr/sbin/nologin runner; \
     groupdel docker || true; \
-    # Runner files: root-owned and not writable by the job (upstream: 777 home).
-    if [ "$SDRR_BLOCK_SELF_UPDATE" = true ]; then \
-      chown -R root:root /home/runner; chmod -R go-w /home/runner; \
-    else \
-      chown -R 61000:61000 /home/runner; \
-    fi; \
+    # Runner files: root-owned and not writable by the job (upstream: 777
+    # home). This is what blocks self-update; there is deliberately no switch.
+    chown -R root:root /home/runner; chmod -R go-w /home/runner; \
     chmod 0755 /home/runner; \
     # Mount points for the per-job scratch volumes (SANDBOX "Each job's container").
     install -d -o 61000 -g 61000 -m 0700 /home/runner/_work /home/runner/_diag /home/runner/_cfg; \

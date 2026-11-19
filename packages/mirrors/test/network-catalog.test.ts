@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { BLOCKED_IPV4 } from "@sdrr/shared";
 import {
   DEFAULT_NETWORK, JOB_ENV, inSubnet, ipToInt, mirrorCatalog, mirrorEndpoints, mirrorHost,
-  networkProblems, notRunnable, parseCidr, runnable, type NetworkPlan,
+  jobEnvOverrides, networkProblems, notRunnable, parseCidr, runnable, type MirrorSpec, type NetworkPlan,
 } from "../src/index.ts";
 
 test("network: the default plan is valid", () => {
@@ -75,8 +75,9 @@ test("catalog: names, ports and upstreams are exactly what M4's rules allow", ()
   }
   assert.equal(byName.dns!.host, null);
   assert.equal(byName.npm!.host, "npm.mirror.sdrr.internal");
-  // Which run by default: apt (no root in jobs) and the cache mirror (spike) are off.
-  assert.deepEqual(e.filter((x) => x.enabled).map((x) => x.name).sort(), ["dns", "npm", "pypi"]);
+  // Which run by default: apt (no root in jobs), the cache mirror (spike) and
+  // npm (quota not enforced yet) are off.
+  assert.deepEqual(e.filter((x) => x.enabled).map((x) => x.name).sort(), ["dns", "pypi"]);
 });
 
 test("catalog: every mirror runs as a numeric non-root uid outside the host account range", () => {
@@ -84,21 +85,70 @@ test("catalog: every mirror runs as a numeric non-root uid outside the host acco
     const [uid, gid] = m.user.split(":").map(Number);
     assert.ok(Number.isInteger(uid) && uid! > 0, `${m.name} uid`);
     assert.ok(Number.isInteger(gid) && gid! > 0, `${m.name} gid`);
-    // Verdaccio's image ships uid 10001; everything we build sits above 60000.
-    if (m.name !== "npm") assert.ok(uid! > 60000, `${m.name} uid ${uid} could be a host account`);
+    // Above Ubuntu's UID_MAX (60000), like the jobs (61000) and runner (61001).
+    assert.ok(uid! > 60000, `${m.name} uid ${uid} could be a host account`);
+    assert.ok(gid! > 60000, `${m.name} gid ${gid} could be a host group`);
   }
 });
 
 test("catalog: unpublished or disabled mirrors can't run (fail closed)", () => {
   const all = Object.fromEntries(mirrorCatalog().map((m) => [m.name, m]));
-  assert.equal(notRunnable(all.npm!), null);
   assert.equal(notRunnable(all.pypi!), null);
+  assert.match(notRunnable(all.npm!) ?? "", /quota/);
   assert.match(notRunnable(all.dns!) ?? "", /no pinned digest/); // our own image, not published yet
   assert.match(notRunnable(all.apt!) ?? "", /can't apt-get install/);
   assert.match(notRunnable(all.cache!) ?? "", /spike/);
   assert.throws(() => runnable(all.dns!), /no pinned digest/);
-  assert.throws(() => runnable({ ...all.npm!, image: { ...all.npm!.image, digest: "sha256:abc" } }), /no pinned digest/);
+  assert.throws(() => runnable({ ...all.npm!, image: { ...all.npm!.image, digest: "sha256:abc" } }, true), /no pinned digest/);
   assert.equal(runnable({ ...all.dns!, image: { ...all.dns!.image, digest: "sha256:" + "a".repeat(64) } }).name, "dns");
+});
+
+test("catalog: a mirror whose quota nothing enforces is never enabled by default", () => {
+  for (const m of mirrorCatalog()) {
+    if (m.eviction === "agent") {
+      assert.equal(m.enabledByDefault, false, `${m.name}: eviction "agent" (unenforced quota) must be off by default`);
+      assert.ok(m.disabledReason, `${m.name} says why it's off`);
+    }
+  }
+  // npm and the cache mirror: no software eviction yet.
+  const all = Object.fromEntries(mirrorCatalog().map((m) => [m.name, m]));
+  assert.equal(all.npm!.eviction, "agent");
+  assert.equal(all.cache!.eviction, "agent");
+});
+
+test("catalog guard: an unenforced quota marked enabled by default can't run, even when asked (negative cases)", () => {
+  const npm = mirrorCatalog().find((m) => m.name === "npm")!;
+  const pinned: MirrorSpec = { ...npm, image: { ...npm.image, digest: "sha256:" + "b".repeat(64) } };
+  // A catalog edit flipping npm back on by default is refused, whatever enabled says.
+  const flipped: MirrorSpec = { ...pinned, enabledByDefault: true };
+  assert.match(notRunnable(flipped) ?? "", /must not be enabled by default/);
+  assert.match(notRunnable(flipped, true) ?? "", /must not be enabled by default/);
+  assert.throws(() => runnable(flipped, true), /must not be enabled by default/);
+  // With software eviction, the same entry would be fine.
+  assert.equal(notRunnable({ ...flipped, eviction: "lru" }), null);
+  // As shipped (off by default), it runs only when explicitly turned on.
+  assert.match(notRunnable(pinned) ?? "", /quota/);
+  assert.equal(notRunnable(pinned, true), null);
+});
+
+test("job env overrides: a mirror that isn't running sends the package manager to its public upstream", () => {
+  const cat = mirrorCatalog();
+  // Default: npm off, pypi pinned and on.
+  const env = jobEnvOverrides(cat);
+  for (const k of ["NPM_CONFIG_REGISTRY", "YARN_REGISTRY", "YARN_NPM_REGISTRY_SERVER", "COREPACK_NPM_REGISTRY"]) {
+    assert.equal(env[k], "https://registry.npmjs.org/", k);
+    assert.ok(k in JOB_ENV, `${k} overrides a baked value`);
+  }
+  assert.equal(env.PIP_INDEX_URL, undefined, "pypi runs: keep the mirror");
+  // Nothing running: both go upstream over TLS, and no host is exempt from TLS checks.
+  const none = jobEnvOverrides(cat, () => false);
+  assert.equal(none.PIP_INDEX_URL, "https://pypi.org/simple/");
+  assert.equal(none.PIP_TRUSTED_HOST, "");
+  // Everything running: no overrides.
+  assert.deepEqual(jobEnvOverrides(cat, () => true), {});
+  // Overrides go only to the fixed public upstreams the catalog lists.
+  const upstreamHosts = new Set(cat.flatMap((m) => m.upstreams.map((u) => u.host)));
+  for (const v of Object.values(none).filter(Boolean)) assert.ok(upstreamHosts.has(new URL(v).hostname), v);
 });
 
 test("catalog: pinned third-party images are by digest", () => {

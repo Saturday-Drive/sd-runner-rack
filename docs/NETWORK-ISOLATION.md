@@ -70,6 +70,7 @@ The cache mirrors ([CACHING.md](CACHING.md)) sit on their own bridge, `sdrr-svc`
 - **Jobs → mirrors:** only the listed mirror ports, plus port 53 on the rack DNS cache.
 - **Mirrors → jobs:** dropped.
 - **Mirrors → internet:** only their fixed upstream hosts, with the full blocked-ranges list above still applied.
+- **Mirrors' own DNS:** every mirror resolves through the rack DNS cache (`--dns`), never Docker's default, which forwards to the host's resolvers (usually the LAN router). The DNS cache itself forwards to fixed IPs over TLS and resolves nothing else.
 
 So a mirror can't be used as a proxy into the LAN, even if a job finds a bug in it.
 

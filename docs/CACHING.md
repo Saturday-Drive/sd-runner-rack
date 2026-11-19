@@ -42,7 +42,7 @@ One mirror service per ecosystem, on each machine, on their own Docker network `
 
 | Ecosystem | Software (proposal) | Upstreams (fixed list) | How jobs use it |
 |-----------|---------------------|------------------------|-----------------|
-| npm / pnpm / yarn | Verdaccio | `registry.npmjs.org` | The image sets `NPM_CONFIG_REGISTRY` (and yarn/pnpm equivalents) |
+| npm / pnpm / yarn | Verdaccio (**off for now**, see below) | `registry.npmjs.org` | The image sets `NPM_CONFIG_REGISTRY` (and yarn/pnpm equivalents); while the mirror is off, the agent overrides them to `registry.npmjs.org` |
 | Maven / Gradle | Reposilite | Maven Central, Google Maven, Gradle Plugin Portal | A Gradle init script and a Maven `settings.xml` mirror entry in the image |
 | PyPI | proxpi or devpi | `pypi.org`, `files.pythonhosted.org` | `PIP_INDEX_URL` |
 | apt | apt-cacher-ng | `archive.ubuntu.com`, `security.ubuntu.com` | apt proxy config in the image |
@@ -50,6 +50,10 @@ One mirror service per ecosystem, on each machine, on their own Docker network `
 Composer has no simple pull-through mirror, so PHP dependencies rely on layer 4 (Composer's cache through `actions/cache`).
 
 Each mirror has a disk quota and evicts least-recently-used entries. Expect 10–30 GB in total; `doctor` checks there's room.
+
+**A quota nothing enforces doesn't count, so that mirror stays off** (fail closed). Docker's local volumes have no size limit, so a mirror whose software can't cap its own disk use could fill the host's disk. Verdaccio (npm) is one: it has no size limit. It's marked `eviction: "agent"` in `packages/mirrors` and stays **off by default** until the agent's size check exists (M4: measure the volume, stop the mirror and wipe it when it's over quota). Until then npm, pnpm and yarn go straight to `registry.npmjs.org` (lockfile hashes still checked, C9), so installs stay cold. `notRunnable` refuses any catalog entry that is enabled by default with an unenforced quota. proxpi (PyPI) caps its own file cache (`PROXPI_CACHE_SIZE`), so it runs.
+
+Every mirror resolves names only through the rack DNS cache, never through the host's resolvers (C4). Mirror containers run as uids above 60000 like jobs, so none can be a host account; for npm that's our own thin rebuild of the pinned Verdaccio image (uid 61024).
 
 **Why jobs can't poison a mirror:** jobs can only *read* (C1). The mirror writes only bytes it fetched from its fixed upstream over TLS (C3), and lockfile hashes still check what's installed (C9). The remaining risk is a job exploiting a bug in the mirror software itself, which is what C4, C6 and C7 contain.
 
@@ -68,8 +72,10 @@ Spike questions:
 - How to route the runner's cache calls to the mirror: an endpoint override in our runner image (preferred), or intercepting only GitHub's cache hostnames with a rack CA trusted only inside job images.
 - Confirming that the storage object path is stable for each cache entry.
 
-### DNS cache ✅
-A small caching resolver (Unbound) on `sdrr-svc`. It's the **only** DNS server jobs can reach, and it forwards only to Quad9 and Cloudflare's malware-blocking resolver. Each fresh container would otherwise start with an empty DNS cache and repeat the same lookups (registry, GitHub, CDN) every job. Safety: jobs can only query it, never add records (C1). It validates DNSSEC where available, refuses private and LAN answers, and is hardened like the mirrors (C7). `sdrr cache purge` flushes it.
+### DNS cache 🔶
+A small caching resolver (Unbound) on `sdrr-svc`. It's the **only** DNS server jobs can reach, and it forwards only to Quad9 and Cloudflare's malware-blocking resolver. Each fresh container would otherwise start with an empty DNS cache and repeat the same lookups (registry, GitHub, CDN) every job. Safety: jobs can only query it, never add records (C1). It validates DNSSEC where available, refuses private and LAN answers (including IPv6 forms that embed an IPv4 address: 6to4 and NAT64), and is hardened like the mirrors (C7). `sdrr cache purge` flushes it.
+
+🔶 Tested only in Docker on a dev machine, not yet on a rack host: `packages/mirrors/test/runtime.test.ts` runs the generated config in the pinned image on an internal network (mirror names answer, LAN names don't, private and 6to4/NAT64 answers from an upstream are dropped). DNS-over-TLS to the real upstreams and DNSSEC failures (`SERVFAIL` for a broken signature) need the internet, so they're checked on s5 ([manual checklist](manual-checklist/m5.md)).
 
 ### 5. Git checkout ✅
 Use the default shallow clone (`fetch-depth: 1`). A local git mirror would need repo credentials on the host, so it's deferred (v2 at the earliest).

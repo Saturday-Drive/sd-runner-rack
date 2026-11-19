@@ -7,16 +7,21 @@
  * (gVisor/Kata aren't installed on dev boxes or CI; 🔶 the same args under
  * the rack runtime are checked in M2/M4), and the network/name/image point at
  * this test's own copies. Skips when Docker or the images aren't present
- * (`--pull never`: CI doesn't build mirror images in this job).
+ * (`--pull never`; images.yml builds them before this runs).
+ *
+ * Negative checks assert the exact refusal, each with a positive control, so
+ * an unreachable upstream (this network has none) can't pass for a refusal.
  */
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { mkdtempSync, writeFileSync, rmSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  DEFAULT_NETWORK, PROXPI_IMAGE, VERDACCIO_IMAGE, mirrorCatalog, mirrorRunArgs, proxpiEnv, unboundConfig,
+  DEFAULT_NETWORK, PROXPI_IMAGE, mirrorCatalog, mirrorRunArgs, proxpiEnv, unboundConfig,
   verdaccioConfig, type MirrorSpec, type NetworkPlan,
 } from "../src/index.ts";
 
@@ -24,7 +29,8 @@ const docker = (args: string[], timeout = 60_000) => spawnSync("docker", args, {
 const haveDocker = docker(["version", "--format", "{{.Server.Version}}"]).status === 0;
 const haveImage = (ref: string) => haveDocker && docker(["image", "inspect", ref]).status === 0;
 const UNBOUND_LOCAL = "sdrr-unbound:dev";
-const VERDACCIO = `verdaccio/verdaccio@${VERDACCIO_IMAGE.digest}`;
+/** Ours (images/mirrors/verdaccio.Dockerfile): upstream, pinned, as uid 61024. */
+const VERDACCIO = "sdrr-verdaccio:dev";
 const PROXPI = `epicwink/proxpi@${PROXPI_IMAGE.digest}`;
 
 // A test-only plan on its own subnet, so it can't clash with a real sdrr-svc.
@@ -57,13 +63,14 @@ after(() => {
 });
 
 /** mirrorRunArgs, with only the documented local substitutions. */
-function startMirror(m: MirrorSpec, configText: string, localImage: string): string {
+function startMirror(m: MirrorSpec, configText: string, localImage: string, opts: { ip?: string; tag?: string } = {}): string {
   ensureNet();
-  const cfg = join(dir, `${m.name}.conf`);
+  const tag = opts.tag ?? m.name;
+  const cfg = join(dir, `${tag}.conf`);
   writeFileSync(cfg, configText, { mode: 0o644 });
-  const pinned: MirrorSpec = { ...m, ip: NET.ips[m.name], image: { ...m.image, digest: m.image.digest ?? "sha256:" + "0".repeat(64) } };
-  const args = mirrorRunArgs(pinned, { runtime: "runsc", configHostPath: cfg, enabled: true });
-  const name = `sdrr-m5-${m.name}-${SUFFIX}`;
+  const pinned: MirrorSpec = { ...m, ip: opts.ip ?? NET.ips[m.name], image: { ...m.image, digest: m.image.digest ?? "sha256:" + "0".repeat(64) } };
+  const args = mirrorRunArgs(pinned, { runtime: "runsc", configHostPath: cfg, enabled: true, dnsIp: NET.dnsIp });
+  const name = `sdrr-m5-${tag}-${SUFFIX}`;
   const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
@@ -122,6 +129,8 @@ test("unbound: answers mirror names, refuses LAN names, as non-root on a read-on
   // It runs as its own uid with every capability dropped and a read-only root.
   const inspect = JSON.parse(docker(["inspect", name]).stdout)[0];
   assert.equal(inspect.Config.User, "61020:61020");
+  // The DNS cache itself gets no --dns: it forwards to fixed IPs over TLS.
+  assert.ok(!inspect.HostConfig.Dns || inspect.HostConfig.Dns.length === 0);
   assert.equal(inspect.HostConfig.ReadonlyRootfs, true);
   assert.deepEqual(inspect.HostConfig.CapDrop, ["ALL"]);
   assert.ok(inspect.HostConfig.SecurityOpt.includes("no-new-privileges"));
@@ -130,30 +139,184 @@ test("unbound: answers mirror names, refuses LAN names, as non-root on a read-on
   assert.doesNotMatch(docker(["logs", name]).stdout + docker(["logs", name]).stderr, /npm\.mirror|s5\.lan/);
 });
 
-test("verdaccio: serves, refuses publishing, never proxies the org scope, logs no requests", { skip: !haveImage(VERDACCIO) && "verdaccio image not pulled" }, () => {
+test("unbound: drops private and IPv4-embedding answers from upstream (DNS rebinding), passes public ones", { skip: !(haveImage(UNBOUND_LOCAL) && haveImage(VERDACCIO)) && "sdrr-unbound:dev or sdrr-verdaccio:dev (the node client) not built" }, () => {
+  // A stand-in "upstream" on the same internal network: a plain Unbound that
+  // answers a test zone with LAN, 6to4, NAT64 and public addresses. The real
+  // upstreams (9.9.9.9 / 1.1.1.2 over TLS) can't be reached here; the
+  // private-address filter applies to any upstream answer, so this exercises
+  // the generated list itself. Test-only additions to the generated config:
+  // forward rebind.example. to the stand-in without TLS, and mark it insecure
+  // (it's unsigned, and the root can't be reached to prove that). Not
+  // under test.: Unbound answers that reserved name itself (RFC 6761).
+  ensureNet();
+  const stubIp = "10.213.121.60";
+  const stubCfg = join(dir, "stub.conf");
+  writeFileSync(stubCfg, [
+    "server:",
+    "    interface: 0.0.0.0", "    port: 53", "    do-ip6: no", "    username: \"\"", "    chroot: \"\"", "    pidfile: \"\"",
+    "    do-daemonize: no", "    use-syslog: no", "    directory: \"/var/lib/unbound\"",
+    `    access-control: ${NET.serviceSubnet} allow`,
+    "    local-zone: \"rebind.example.\" static",
+    "    local-data: \"lan.rebind.example. 60 IN A 192.168.1.1\"",
+    "    local-data: \"cgnat.rebind.example. 60 IN A 100.64.0.1\"",
+    "    local-data: \"meta.rebind.example. 60 IN A 169.254.169.254\"",
+    "    local-data: \"pub.rebind.example. 60 IN A 93.184.215.14\"",
+    "    local-data: \"six2four.rebind.example. 60 IN AAAA 2002:c0a8:101::1\"",
+    "    local-data: \"nat64local.rebind.example. 60 IN AAAA 64:ff9b:1::c0a8:101\"",
+    "    local-data: \"nat64.rebind.example. 60 IN AAAA 64:ff9b::c0a8:101\"",
+    "    local-data: \"ula.rebind.example. 60 IN AAAA fd00::1\"",
+    "    local-data: \"pub6.rebind.example. 60 IN AAAA 2606:4700:4700::1111\"",
+    "remote-control:", "    control-enable: no", "",
+  ].join("\n"), { mode: 0o644 });
+  const stub = `sdrr-m5-dns-stub-${SUFFIX}`;
+  const r = docker(["run", "-d", "--name", stub, "--network", NET_NAME, "--ip", stubIp, "--read-only", "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges", "--user", "61020:61020", "--sysctl", "net.ipv4.ip_unprivileged_port_start=53",
+    "--tmpfs", "/var/lib/unbound:rw,size=8m,uid=61020,gid=61020", "-v", `${stubCfg}:/etc/unbound/unbound.conf:ro`, "--pull", "never", UNBOUND_LOCAL]);
+  assert.equal(r.status, 0, r.stderr);
+  started.push(stub);
+
+  const dnsSpec = byName().dns!;
+  const testOnly = `
+server:
+    domain-insecure: "rebind.example."
+forward-zone:
+    name: "rebind.example."
+    forward-tls-upstream: no
+    forward-addr: ${stubIp}@53
+`;
+  const rackIp = "10.213.121.54";
+  startMirror(dnsSpec, unboundConfig(dnsSpec, NET, mirrorCatalog(NET)) + testOnly, UNBOUND_LOCAL, { ip: rackIp, tag: "dns-rebind" });
+  // Ask the rack resolver directly over UDP (node:dns with only that server),
+  // not through Docker's embedded resolver, which may not forward AAAA
+  // queries on an IPv4-only network. Prints the addresses, one per line, or
+  // the error code; exits 0 only with an answer.
+  const v6 = new Set(["pub6", "six2four", "nat64local", "nat64", "ula"]);
+  const lookup = (n: string): [number, string] => {
+    const rr = v6.has(n.split(".")[0]!) ? "resolve6" : "resolve4";
+    const code = `const {Resolver}=require("node:dns").promises;const r=new Resolver({timeout:3000,tries:2});r.setServers(["${rackIp}"]);r.${rr}(${JSON.stringify(n)}).then(a=>{console.log(a.join("\\n"));process.exit(a.length?0:1)},e=>{console.log(e.code);process.exit(1)})`;
+    return client(VERDACCIO, ["node", "-e", code], ["--entrypoint", ""]);
+  };
+  // Positive controls first: public answers pass through the filter.
+  assert.ok(waitFor(() => lookup("pub.rebind.example")[0] === 0), `the public A never resolved: ${lookup("pub.rebind.example")[1]}`);
+  assert.match(lookup("pub.rebind.example")[1], /^93\.184\.215\.14\s/m);
+  assert.match(lookup("pub6.rebind.example")[1], /^2606:4700:4700::1111\s/m);
+  // Private, CGNAT, metadata, 6to4 (embeds 192.168.1.1), NAT64 (both
+  // prefixes) and ULA answers never come back.
+  for (const n of ["lan", "cgnat", "meta", "six2four", "nat64local", "nat64", "ula"]) {
+    const [code, out] = lookup(`${n}.rebind.example`);
+    assert.notEqual(code, 0, `${n}.rebind.example resolved: ${out}`);
+    assert.doesNotMatch(out, /192\.168|100\.64|169\.254|2002:|64:ff9b|fd00/, n);
+  }
+});
+
+/** One HTTP request from a client container on the test network: [status, body]. */
+function http(base: string, method: string, path: string, body?: unknown): [number, string] {
+  const code = `fetch(${JSON.stringify(base + path)},{method:${JSON.stringify(method)},headers:{"content-type":"application/json"}${body === undefined ? "" : `,body:${JSON.stringify(JSON.stringify(body))}`}}).then(async r=>console.log("status="+r.status+" "+(await r.text()).slice(0,300)),e=>console.log("status=0 "+e))`;
+  const [, out] = client(VERDACCIO, ["node", "-e", code], ["--entrypoint", ""]);
+  const m = /status=(\d+) ?([\s\S]*)/.exec(out);
+  return [Number(m?.[1] ?? -1), m?.[2]?.trim() ?? out];
+}
+
+/** A real npm package tarball: gzip'd ustar holding package/package.json. */
+function npmTarball(pkg: string, version: string): Buffer {
+  const content = Buffer.from(JSON.stringify({ name: pkg, version }) + "\n");
+  const header = Buffer.alloc(512);
+  const put = (s: string, at: number, len: number) => header.write(s.slice(0, len), at, "ascii");
+  put("package/package.json", 0, 100);
+  put("0000644\0", 100, 8); put("0000000\0", 108, 8); put("0000000\0", 116, 8);
+  put(content.length.toString(8).padStart(11, "0") + "\0", 124, 12);
+  put(Math.floor(Date.UTC(2026, 0, 1) / 1000).toString(8).padStart(11, "0") + "\0", 136, 12);
+  put("        ", 148, 8); put("0", 156, 1); put("ustar\0", 257, 6); put("00", 263, 2);
+  const sum = header.reduce((a, b) => a + b, 0);
+  put(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8);
+  const body = Buffer.concat([content, Buffer.alloc((512 - (content.length % 512)) % 512)]);
+  return gzipSync(Buffer.concat([header, body, Buffer.alloc(1024)]));
+}
+
+/** A well-formed `npm publish` document: what the npm CLI PUTs, real tarball and hashes included. */
+function publishDoc(base: string, pkg: string): unknown {
+  const version = "1.0.0";
+  const tgz = npmTarball(pkg, version);
+  const file = `${pkg.replace(/^@[^/]+\//, "")}-${version}.tgz`;
+  return {
+    _id: pkg, name: pkg, description: "sdrr publish probe",
+    "dist-tags": { latest: version },
+    versions: { [version]: {
+      _id: `${pkg}@${version}`, name: pkg, version,
+      dist: {
+        shasum: createHash("sha1").update(tgz).digest("hex"),
+        integrity: "sha512-" + createHash("sha512").update(tgz).digest("base64"),
+        tarball: `${base}/${pkg}/-/${file}`,
+      },
+    } },
+    _attachments: { [file]: { content_type: "application/octet-stream", data: tgz.toString("base64"), length: tgz.length } },
+  };
+}
+
+test("verdaccio: runs as 61024 with storage it owns, refuses publishing, never serves the org scope, logs no requests", { skip: !haveImage(VERDACCIO) && "sdrr-verdaccio:dev not built" }, () => {
   const npm = byName().npm!;
   const name = startMirror(npm, verdaccioConfig(npm), VERDACCIO);
   const base = `http://${NET.ips.npm}:4873`;
-  const js = (code: string): [number, string] => client(VERDACCIO, ["node", "-e", code], ["--entrypoint", ""]);
-  assert.ok(waitFor(() => js(`fetch("${base}/-/ping").then(r=>process.exit(r.status===200?0:1),()=>process.exit(1))`)[0] === 0), "verdaccio never came up");
-  // Publishing is refused (no accounts exist; publish group is empty).
-  const [, pub] = js(`fetch("${base}/sdrr-test-pkg",{method:"PUT",headers:{"content-type":"application/json"},body:JSON.stringify({name:"sdrr-test-pkg",versions:{}})}).then(r=>console.log("status="+r.status))`);
-  const status = Number(/status=(\d+)/.exec(pub)?.[1]);
-  assert.ok(status >= 400 && status < 500, `publish answered ${status}`);
-  // Registering a user is refused (max_users -1).
-  const [, reg] = js(`fetch("${base}/-/user/org.couchdb.user:x",{method:"PUT",headers:{"content-type":"application/json"},body:JSON.stringify({name:"x",password:"y"})}).then(r=>console.log("status="+r.status))`);
-  const rs = Number(/status=(\d+)/.exec(reg)?.[1]);
-  assert.ok(rs >= 400 && rs < 500, `user registration answered ${rs}`);
-  // The org scope is never served (and never proxied).
-  const [, scoped] = js(`fetch("${base}/@saturday-drive%2fsecret").then(r=>console.log("status="+r.status))`);
-  const ss = Number(/status=(\d+)/.exec(scoped)?.[1]);
-  assert.ok(ss >= 400 && ss < 500, `org scope answered ${ss}`);
-  // Hardened, and nothing about requests in the log (C8).
+  assert.ok(waitFor(() => http(base, "GET", "/-/ping")[0] === 200), `verdaccio never came up:\n${docker(["logs", name]).stderr}`);
+
+  // Positive control: the SAME publish document and the SAME sign-up are
+  // accepted by a Verdaccio whose only changes are `publish: $anonymous`,
+  // `allow_offline: true` (this network has no upstream, and Verdaccio checks
+  // it before accepting a new package) and `max_users: 10`. So the refusals
+  // below come from our rules, not from a malformed request.
+  const controlCfg = verdaccioConfig(npm)
+    .replace(/^    max_users: -1$/m, "    max_users: 10")
+    .replace(/^(  '\*\*':\n(?:    .*\n)*?)    publish: sdrr-nobody$/m, "$1    publish: $anonymous")
+    .replace(/^  allow_offline: false$/m, "  allow_offline: true");
+  assert.notEqual(controlCfg, verdaccioConfig(npm), "control config changed nothing");
+  startMirror(npm, controlCfg, VERDACCIO, { ip: "10.213.121.20", tag: "npm-control" });
+  const control = "http://10.213.121.20:4873";
+  assert.ok(waitFor(() => http(control, "GET", "/-/ping")[0] === 200), "control verdaccio never came up");
+  const [cs, cb] = http(control, "PUT", "/sdrr-test-pkg", publishDoc(control, "sdrr-test-pkg"));
+  assert.equal(cs, 201, `control publish should succeed: ${cs} ${cb}`);
+  const signup = { name: "sdrr-probe", password: "sdrr-probe-Passw0rd-long-enough" };
+  const [cr, crb] = http(control, "PUT", "/-/user/org.couchdb.user:sdrr-probe", signup);
+  assert.equal(cr, 201, `control sign-up should succeed: ${cr} ${crb}`);
+
+  // The mirror refuses the identical publish: 401, Verdaccio's "authorization
+  // required to publish" (nobody can sign in, and the publish group is empty).
+  const [ps, pb] = http(base, "PUT", "/sdrr-test-pkg", publishDoc(base, "sdrr-test-pkg"));
+  assert.equal(ps, 401, `publish answered ${ps} ${pb}`);
+  assert.match(pb, /authorization required to publish package sdrr-test-pkg/);
+  // ...and nothing was stored: the package doesn't exist afterwards (no upstream here, so not 200).
+  assert.notEqual(http(base, "GET", "/sdrr-test-pkg")[0], 200);
+
+  // The identical sign-up is refused (max_users -1): Verdaccio's "registration disabled".
+  const [rs, rb] = http(base, "PUT", "/-/user/org.couchdb.user:sdrr-probe", signup);
+  assert.equal(rs, 409, `user registration answered ${rs} ${rb}`);
+  assert.match(rb, /user registration disabled/);
+
+  // The org scope is refused by its access rule: 401 "authorization required
+  // to access package", decided before any upstream is asked.
+  const [ss, sb] = http(base, "GET", "/@saturday-drive%2fsecret");
+  assert.equal(ss, 401, `org scope answered ${ss} ${sb}`);
+  assert.match(sb, /authorization required to access package @saturday-drive\/secret/);
+  // Positive controls: an unscoped name and another scope ARE proxied, so
+  // with no upstream reachable they get Verdaccio's 404 "no such package
+  // available", not the access refusal. An unreachable upstream can't pass
+  // for the scope rule.
+  for (const other of ["/sdrr-unscoped-probe", "/@other-scope%2fsecret"]) {
+    const [os, ob] = http(base, "GET", other);
+    assert.equal(os, 404, `${other} answered ${os} ${ob}`);
+    assert.match(ob, /no such package available/);
+  }
+
+  // Hardened, as its own uid above the host account range, owning its storage volume.
   const inspect = JSON.parse(docker(["inspect", name]).stdout)[0];
+  assert.equal(inspect.Config.User, "61024:61024");
   assert.equal(inspect.HostConfig.ReadonlyRootfs, true);
   assert.deepEqual(inspect.HostConfig.CapDrop, ["ALL"]);
+  assert.deepEqual(inspect.HostConfig.Dns, [NET.dnsIp], "resolves only through the rack DNS cache");
+  const own = docker(["exec", name, "sh", "-c", "id -u; stat -c %u /verdaccio/storage; touch /verdaccio/storage/probe && echo writable; touch /verdaccio/x 2>/dev/null || echo ro"]);
+  assert.equal(own.stdout.trim(), "61024\n61024\nwritable\nro", own.stdout + own.stderr);
+  // Nothing about requests in the log (C8).
   const logs = docker(["logs", name]);
-  assert.doesNotMatch(logs.stdout + logs.stderr, /\/-\/ping|sdrr-test-pkg|org\.couchdb\.user/);
+  assert.doesNotMatch(logs.stdout + logs.stderr, /\/-\/ping|sdrr-test-pkg|org\.couchdb\.user|saturday-drive/);
 });
 
 test("proxpi: starts non-root on a read-only root and answers on its port", { skip: !haveImage(PROXPI) && "proxpi image not pulled" }, () => {
@@ -169,6 +332,7 @@ test("proxpi: starts non-root on a read-only root and answers on its port", { sk
   }
   const inspect = JSON.parse(docker(["inspect", name]).stdout)[0];
   assert.equal(inspect.Config.User, pypi.user);
+  assert.deepEqual(inspect.HostConfig.Dns, [NET.dnsIp], "resolves only through the rack DNS cache, never the host's resolvers");
   assert.equal(inspect.HostConfig.ReadonlyRootfs, true);
   assert.deepEqual(inspect.HostConfig.CapDrop, ["ALL"]);
 });

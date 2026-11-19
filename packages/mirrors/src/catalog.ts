@@ -8,8 +8,13 @@
  * a mirror can't be reachable on a port, or fetch from a host, that isn't here.
  *
  * Image choice:
- *   npm     Verdaccio, the official image (verdaccio/verdaccio). Stores only
- *           what it fetched from registry.npmjs.org; nobody can publish to it.
+ *   npm     Verdaccio: the official image (verdaccio/verdaccio) pinned by
+ *           digest, rebuilt as ours (images/mirrors/verdaccio.Dockerfile) only
+ *           to run as uid 61024 instead of upstream's 10001. Stores only what
+ *           it fetched from registry.npmjs.org; nobody can publish to it.
+ *           OFF for now: Verdaccio has no size limit and Docker local volumes
+ *           have none either, so its quota needs the agent's enforcement
+ *           (eviction "agent"), which doesn't exist until M4. Fail closed.
  *   PyPI    proxpi (epicwink/proxpi, its author's image) over devpi: proxpi is
  *           a plain caching proxy of the simple index with a size-capped file
  *           cache and no database, user accounts or upload API, so it has far
@@ -22,9 +27,10 @@
  *           apt-get install and an apt mirror has nothing to serve. Kept so
  *           the design in CACHING.md has a home if that changes.
  *   cache   The GitHub cache mirror (cache-mirror.ts). OFF until the CACHING.md
- *           spike settles how the runner's cache calls reach it.
+ *           spike settles how the runner's cache calls reach it. Its store
+ *           is injected and has no eviction yet, so its quota is "agent" too.
  *
- * Our own images (dns, apt, cache) have no digest until images.yml builds and
+ * Our own images (dns, npm, apt, cache) have no digest until images.yml builds and
  * publishes them; a digest is filled in by the reviewed PR that follows.
  * `runnable()` refuses any mirror without a pinned digest (fail closed).
  */
@@ -59,7 +65,13 @@ export interface MirrorSpec {
   configPath: string;
   /** Disk quota in bytes, enforced by the software (lru) and checked by the agent. */
   quotaBytes: number;
-  /** Software-level LRU eviction against the quota, or "agent" when the agent must purge. */
+  /**
+   * "lru": the mirror software itself evicts to stay under the quota.
+   * "agent": nothing in the software enforces it; only an agent-side size
+   * check could, and none exists yet (M4). Docker local volumes have no size
+   * limit, so such a mirror could fill the disk: it may never be enabled by
+   * default (notRunnable refuses that combination, fail closed).
+   */
   eviction: "lru" | "agent";
   memory: string;
   enabledByDefault: boolean;
@@ -108,16 +120,17 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
     {
       name: "npm",
       purpose: "npm / pnpm / yarn pull-through mirror of registry.npmjs.org (read-only for jobs)",
-      image: { ...VERDACCIO_IMAGE },
+      image: { ref: "ghcr.io/saturday-drive/sdrr-verdaccio", digest: null, dockerfile: "images/mirrors/verdaccio.Dockerfile" },
       ports: [{ port: 4873, proto: "tcp" }],
       upstreams: [{ host: "registry.npmjs.org", port: 443 }],
-      user: "10001:65533",
+      user: "61024:61024",
       dataPath: "/verdaccio/storage",
       configPath: "/verdaccio/conf/config.yaml",
       quotaBytes: 15 * GiB,
       eviction: "agent",
       memory: "512m",
-      enabledByDefault: true,
+      enabledByDefault: false,
+      disabledReason: "⚠️ nothing enforces its 15 GiB quota yet (Verdaccio has no size limit, Docker volumes have none; the agent-side check comes with M4), so it could fill the disk",
       env: { VERDACCIO_PORT: "4873" },
       sysctls: {},
     },
@@ -174,7 +187,7 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
       dataPath: "/data",
       configPath: "/etc/sdrr/cache-mirror.json",
       quotaBytes: 20 * GiB,
-      eviction: "lru",
+      eviction: "agent",
       memory: "256m",
       enabledByDefault: false,
       disabledReason: "🔶 the CACHING.md spike: how the runner's cache calls reach the mirror is not settled",
@@ -186,8 +199,17 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
 
 export const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
-/** Why a mirror can't be started as configured, or null if it can. */
+/**
+ * Why a mirror can't be started as configured, or null if it can.
+ * A mirror whose quota nothing enforces (eviction "agent") that is marked
+ * enabled by default is refused outright, whatever `enabled` says: that's a
+ * catalog error, not a choice. Turning such a mirror on explicitly
+ * (`enabled` true) stays possible for tests and deliberate operator use.
+ */
 export function notRunnable(m: MirrorSpec, enabled = m.enabledByDefault): string | null {
+  if (m.eviction === "agent" && m.enabledByDefault) {
+    return `${m.name}: its quota isn't enforced by the software (eviction "agent") and the agent-side check doesn't exist yet, so it must not be enabled by default`;
+  }
   if (!enabled) return m.disabledReason ?? "disabled";
   if (!m.image.digest || !DIGEST.test(m.image.digest)) return `${m.name}: image ${m.image.ref} has no pinned digest yet (build and publish it, then pin by reviewed PR)`;
   return null;
@@ -219,6 +241,26 @@ export function mirrorEndpoints(net: NetworkPlan = DEFAULT_NETWORK): MirrorEndpo
     upstreams: m.upstreams.map((u) => ({ ...u })),
     enabled: m.enabledByDefault,
   }));
+}
+
+/**
+ * Environment for a job container when a mirror is NOT running: points the
+ * package managers straight at the mirror's public upstream, overriding the
+ * mirror URLs baked into the image (JOB_ENV). The agent (M4) passes these as
+ * `-e` flags; without them, a job's npm/pip would try a mirror that isn't
+ * there. Jobs may reach these public hosts (lan-deny only blocks private ones).
+ */
+export function jobEnvOverrides(mirrors: MirrorSpec[], isRunning: (m: MirrorSpec) => boolean = (m) => notRunnable(m) === null): Record<string, string> {
+  const env: Record<string, string> = {};
+  const running = new Set(mirrors.filter(isRunning).map((m) => m.name));
+  if (!running.has("npm")) {
+    for (const k of ["NPM_CONFIG_REGISTRY", "YARN_REGISTRY", "YARN_NPM_REGISTRY_SERVER", "COREPACK_NPM_REGISTRY"]) env[k] = "https://registry.npmjs.org/";
+  }
+  if (!running.has("pypi")) {
+    env.PIP_INDEX_URL = "https://pypi.org/simple/";
+    env.PIP_TRUSTED_HOST = ""; // TLS again: no host is exempt from verification
+  }
+  return env;
 }
 
 /** The URLs baked into the image flavors (images/flavors.Dockerfile ENV) must equal these. */

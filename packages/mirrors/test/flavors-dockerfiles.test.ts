@@ -10,7 +10,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FLAVORS, JOB_USER } from "@sdrr/shared";
-import { JOB_ENV, flavorContractProblems, flavorImage, jitConfigFiles, mirrorCatalog, parseFlavorContract } from "../src/index.ts";
+import { JOB_ENV, VERDACCIO_IMAGE, flavorContractProblems, flavorImage, jitConfigFiles, mirrorCatalog, parseFlavorContract } from "../src/index.ts";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const IMAGES = join(REPO, "images");
@@ -161,6 +161,44 @@ test("flavors: every target ends as the job user, mirrors as their own non-root 
   const catalog = Object.fromEntries(mirrorCatalog().map((m) => [m.name, m]));
   assert.equal([...stageUsers(read("images/mirrors/unbound.Dockerfile")).values()].at(-1), catalog.dns!.user);
   assert.equal([...stageUsers(read("images/mirrors/apt-cacher-ng.Dockerfile")).values()].at(-1), catalog.apt!.user);
+  assert.equal([...stageUsers(read("images/mirrors/verdaccio.Dockerfile")).values()].at(-1), catalog.npm!.user);
+  // Every catalog image we build has its Dockerfile.
+  for (const m of Object.values(catalog)) if (m.image.dockerfile) assert.ok(dockerfiles.includes(m.image.dockerfile), m.image.dockerfile);
+});
+
+test("verdaccio: our image builds on exactly the pinned upstream, and hands its storage to the mirror uid", () => {
+  const t = read("images/mirrors/verdaccio.Dockerfile");
+  assert.ok(t.includes(`ARG BASE_IMAGE=${VERDACCIO_IMAGE.ref}@${VERDACCIO_IMAGE.digest}\n`), "BASE_IMAGE must equal VERDACCIO_IMAGE");
+  const uid = mirrorCatalog().find((m) => m.name === "npm")!.user;
+  assert.ok(t.includes(`chown ${uid} /verdaccio/storage`), "storage owned by the mirror uid");
+});
+
+/** Ways a build could un-block runner self-update: hand /home/runner (or any of it) to a non-root owner. */
+export function selfUpdateSwitches(text: string): number {
+  let n = 0;
+  for (const { op, args } of instructions(text)) {
+    if (op === "ARG" && /SELF_UPDATE/i.test(args)) n++;
+    if (op === "RUN" && /\bchown\b[^;&|]*\b(?!root:root\b|0:0\b)[\w.-]+:[\w.-]+\s+\/home\/runner(\/(?!_work\b|_diag\b|_cfg\b)[^\s;]*)?(\s|;|$)/.test(args)) n++;
+    if (op === "RUN" && /\bchmod\b[^;&|]*\b(?:[0-7]?[0-7][2367][0-7]|[0-7]?[0-7][0-7][2367]|[ugoa]*\+[rwxX]*w)\b[^;&|]*\/home\/runner(\s|\/bin|;|$)/.test(args)) n++;
+  }
+  return n;
+}
+
+test("self-update switch detector catches each way to un-block it (negative cases)", () => {
+  const pre = "FROM x@sha256:" + "a".repeat(64) + "\n";
+  for (const bad of [
+    "ARG SDRR_BLOCK_SELF_UPDATE=true\n",
+    "RUN chown -R 61000:61000 /home/runner\n",
+    "RUN chown -R runner:runner /home/runner/bin\n",
+    "RUN chmod -R 777 /home/runner\n",
+    "RUN chmod -R go+w /home/runner\n",
+  ]) assert.ok(selfUpdateSwitches(pre + bad) > 0, bad);
+  for (const fine of [
+    "RUN chown -R root:root /home/runner; chmod -R go-w /home/runner\n",
+    "RUN install -d -o 61000 -g 61000 -m 0700 /home/runner/_work\n",
+    "RUN chown 61000:61000 /home/runner/_work\n",
+    "RUN chmod 0755 /home/runner\n",
+  ]) assert.equal(selfUpdateSwitches(pre + fine), 0, fine);
 });
 
 test("flavors: the hardening steps are present in the Dockerfile", () => {
@@ -168,7 +206,12 @@ test("flavors: the hardening steps are present in the Dockerfile", () => {
   assert.match(t, /apt-get purge -y --auto-remove sudo/);
   assert.match(t, /rm -f \/etc\/sudoers/);
   assert.match(t, /usermod -u 61000 -g 61000 -G ""/);
-  assert.match(t, /ARG SDRR_BLOCK_SELF_UPDATE=true/);
+  // Self-update is blocked unconditionally: the runner files are root's and
+  // not writable by others, with no build switch that could turn it off.
+  // (The runtime test checks the result in a built image.)
+  assert.match(t, /^\s*chown -R root:root \/home\/runner; chmod -R go-w \/home\/runner; \\$/m);
+  assert.doesNotMatch(t, /SELF_UPDATE/);
+  assert.equal(selfUpdateSwitches(t), 0);
   // A setuid/setgid strip right before USER in every target.
   const strips = t.match(/find \/ -xdev \\\( -perm -4000 -o -perm -2000 \\\) -type f -exec chmod ug-s \{\} \+/g) ?? [];
   assert.equal(strips.length, FLAVORS.length);

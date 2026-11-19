@@ -8,12 +8,18 @@
  *     no-new-privileges, pid/memory/cpu limits;
  *   - exactly two writable places: its named data volume and a small /tmp;
  *   - its generated config mounted read-only;
+ *   - the rack DNS cache as its only resolver (--dns): without it Docker's
+ *     embedded resolver forwards to the HOST's resolvers, usually the LAN
+ *     router, which would put a LAN device in every mirror's lookups and let
+ *     answers skip the cache's private-address refusal. The DNS cache itself
+ *     gets none: it forwards to fixed IPs over TLS and resolves nothing else;
  *   - a fixed address on sdrr-svc, and no published ports (jobs reach it over
  *     the bridge; nothing on the LAN or the host can).
  */
 
 import { NETWORK } from "@sdrr/shared";
 import { runnable, type MirrorSpec } from "./catalog.ts";
+import { ipToInt } from "./network.ts";
 
 /** The sandbox runtimes the rack may use (docs/SANDBOX.md). Never "runc". */
 export const SANDBOX_RUNTIMES = ["runsc", "runsc-tuned", "kata-qemu", "kata-clh", "kata-fc"] as const;
@@ -27,6 +33,8 @@ export interface MirrorRunOptions {
   enabled?: boolean;
   /** CPU limit, e.g. "1". */
   cpus?: string;
+  /** The rack DNS cache's address (NetworkPlan.dnsIp): every other mirror's only resolver. */
+  dnsIp: string;
 }
 
 export function containerName(m: MirrorSpec): string {
@@ -54,6 +62,11 @@ export function mirrorRunArgs(m: MirrorSpec, o: MirrorRunOptions): string[] {
   if (!/^\d+:\d+$/.test(m.user) || m.user.startsWith("0:") || m.user.endsWith(":0")) {
     throw new Error(`mirror ${m.name} must run as a numeric non-root uid:gid, got ${m.user}`);
   }
+  // Required and checked: a missing or odd value must not fall back to Docker's
+  // default (the host's resolvers). Fail closed.
+  if (m.name !== "dns") {
+    try { ipToInt(o.dnsIp); } catch { throw new Error(`mirror ${m.name} needs the rack DNS cache's IPv4 address as dnsIp, got ${JSON.stringify(o.dnsIp)}`); }
+  }
   const args = [
     "run", "-d",
     "--name", containerName(m),
@@ -61,6 +74,7 @@ export function mirrorRunArgs(m: MirrorSpec, o: MirrorRunOptions): string[] {
     "--network", NETWORK.serviceBridge,
     "--ip", m.ip,
     "--hostname", containerName(m),
+    ...(m.name === "dns" ? [] : ["--dns", o.dnsIp]),
     "--restart", "unless-stopped",
     "--read-only",
     "--cap-drop", "ALL",
@@ -87,7 +101,7 @@ export function mirrorRunArgs(m: MirrorSpec, o: MirrorRunOptions): string[] {
 function commandFor(m: MirrorSpec): string[] {
   switch (m.name) {
     case "dns": return ["unbound", "-d", "-p", "-c", m.configPath];
-    case "npm": return []; // image default: verdaccio --config /verdaccio/conf/config.yaml
+    case "npm": return []; // image default (ours, from upstream's): verdaccio --config /verdaccio/conf/config.yaml
     case "pypi": return []; // image default: gunicorn proxpi, settings from the environment
     case "apt": return ["apt-cacher-ng", "-c", "/etc/apt-cacher-ng", "ForeGround=1"];
     case "cache": return [];
