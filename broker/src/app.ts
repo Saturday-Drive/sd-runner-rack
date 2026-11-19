@@ -17,6 +17,11 @@
  *   GET  /capacity?labels=…       Actions OIDC token from a hosted job in a rack repo
  *   POST /logs                    machine signature (approved/unhealthy, its own minted runners only)
  *   GET  /logs/{runner}           user token (runner-rack-admins)
+ *   GET  /client-id               none (per-IP limit): the GitHub App's public client id, for `sdrr rack`
+ *
+ * /jit also needs the machine on the rack's configuration: the hash of the
+ * bundled config/rack.json and at least its min_agent_version, as the
+ * machine's last heartbeat reported them. Otherwise `outdated` (409).
  *
  * Fail closed everywhere: an unknown status, a missing or stale watchdog
  * verdict, an unconfigured group or org id, a GitHub error: no JIT config.
@@ -29,6 +34,7 @@ import {
   HEADERS, type ApproveResponse, type Bytes, type CapacityResponse, type EnrollFinishResponse, type EnrollStartResponse,
   type HardwareFacts, type HeartbeatResponse, type JitResponse, type LogsResponse, type MachinesResponse,
   type RevokeResponse, type RunnerGroupConfig, type Validator, isAcceptableMachineKey, slotsFor,
+  OUTDATED_FIX, rackExpectation, rackStanding, type ClientIdResponse, type MachineSummary, type RackExpectation,
 } from "@sdrr/shared";
 import { BodyTooLarge, bearer, clientKey, decoder, fail, json, readBody } from "./http.ts";
 import type { R2Bucket } from "./env.ts";
@@ -57,6 +63,7 @@ export const LIMITS = {
   logsPerMachinePerHour: 240,
   capacityPerIpPerHour: 600,
   capacityPerRepoPerHour: 600,
+  clientIdPerIpPerHour: 60,
   jitTtlMs: 10 * 60 * 1000,
   /** A reservation without a GitHub runner id this old is treated as abandoned. */
   reservationGraceMs: 2 * 60 * 1000,
@@ -86,6 +93,13 @@ export interface Deps {
   logs: R2Bucket;
   alerts: Alerter;
   config: RunnerGroupConfig;
+  /**
+   * config/rack.json as bundled at deploy time (index.ts), parsed but not
+   * yet checked: the broker derives the expected hash and minimum agent
+   * version from it (rack-config.ts rackExpectation). Version 0 = not
+   * published: no JIT configs. Invalid: no JIT configs either (fail closed).
+   */
+  rackConfig: unknown;
   jwks: JwksCache;
   settings: Settings;
   now: () => Date;
@@ -131,7 +145,18 @@ function parse<T>(bytes: Bytes, v: Validator<T>): T {
 
 export class Broker {
   private readonly d: Deps;
+  private rackP: ReturnType<typeof rackExpectation> | null = null;
   constructor(deps: Deps) { this.d = deps; }
+
+  /** The rack expectation, computed once (hashing is async). */
+  private rack(): ReturnType<typeof rackExpectation> { return (this.rackP ??= rackExpectation(this.d.rackConfig)); }
+
+  /** Whether a machine is on the rack config, from what it last reported. */
+  private async standing(m: MachineRow): Promise<MachineSummary["rack_config"]> {
+    const r = await this.rack();
+    if (!r.ok || !r.value) return "no_rack_config";
+    return rackStanding(m, r.value).standing;
+  }
 
   async fetch(req: Request): Promise<Response> {
     try {
@@ -157,6 +182,7 @@ export class Broker {
     if (p === "/health") { allow("GET"); return await this.health(req); }
     if (p === "/capacity") { allow("GET"); return await this.capacity(req, url); }
     if (p === "/logs") { allow("POST"); return await this.uploadLogs(req, url); }
+    if (p === "/client-id") { allow("GET"); return await this.clientId(req); }
     let mm = /^\/machines\/([a-z2-7]{10})\/(approve|revoke)$/.exec(p);
     if (mm) {
       allow("POST");
@@ -367,6 +393,16 @@ export class Broker {
     if (!runnerGroupConfigured(cfg)) stop(503, "rack_paused", "the runner group isn't configured yet");
     const gate = mintingAllowed(await this.watchdogVerdict(), now.getTime());
     if (!gate.allowed) stop(503, "rack_paused", gate.reason);
+    // One rack configuration (rack-config.ts): no published config/rack.json,
+    // or an invalid one, means no JIT configs at all; a machine on another
+    // config hash or an older agent gets none until it updates. Decided from
+    // what its last heartbeat reported (the agent heartbeats before its
+    // first /jit). Not a refusal of the machine: it stays approved.
+    const rack = await this.rack();
+    if (!rack.ok) return stop(503, "rack_paused", "the bundled config/rack.json is invalid: fix it by PR and redeploy");
+    if (!rack.value) return stop(503, "rack_paused", "config/rack.json isn't published yet (rack_config_version 0)");
+    const standing = rackStanding(machine, rack.value);
+    if (standing.standing === "outdated") stop(409, "outdated", `this machine is outdated: ${standing.reason}; ${OUTDATED_FIX}`);
     await this.rate(`jit:${machine.id}`, LIMITS.jitPerMachinePerHour);
     let ownerOk: boolean;
     try { ownerOk = await this.ownerStillMember(machine); } catch { return stop(502, "github_error", "couldn't confirm the owner's org membership"); }
@@ -412,7 +448,10 @@ export class Broker {
     const now = this.d.now();
     await this.rate(`hb:${machine.id}`, LIMITS.heartbeatsPerMachinePerHour);
     const facts: HardwareFacts = { ...machine.facts, flavors: r.flavors };
-    await this.d.store.recordHeartbeat(machine.id, iso(now), r.detail, r.runner_version, facts, deriveLabels(facts));
+    // An agent from before the version check sends none of these: recorded as null, so it stays outdated.
+    await this.d.store.recordHeartbeat(machine.id, iso(now), r.detail, r.runner_version, facts, deriveLabels(facts), {
+      agent_version: r.agent_version ?? null, agent_commit: r.agent_commit ?? null, rack_config_hash: r.rack_config_hash ?? null,
+    });
     // Owner check: a GitHub error here doesn't fail the heartbeat (the JIT path fails closed on it).
     let ownerOk = !machine.owner_left_at;
     if (ownerOk && machine.status !== "pending") {
@@ -474,12 +513,23 @@ export class Broker {
 
   private async machines(req: Request): Promise<Response> {
     await this.userAuth(req, false);
-    const out: MachinesResponse = {
-      machines: (await this.d.store.listMachines()).map((m) => ({
+    const machines: MachineSummary[] = [];
+    for (const m of await this.d.store.listMachines()) {
+      machines.push({
         machine_id: m.id, owner: m.owner, status: m.status, labels: m.labels, runtime: m.runtime,
         last_seen: m.last_seen, enrolled_at: m.enrolled_at,
-      })),
-    };
+        agent_version: m.agent_version, agent_commit: m.agent_commit, rack_config_hash: m.rack_config_hash, runner_version: m.runner_version,
+        rack_config: await this.standing(m),
+      });
+    }
+    const out: MachinesResponse = { machines };
+    return json(200, out);
+  }
+
+  /** The App's client id (public) for the device flow of `sdrr rack`. Rate-limited per IP; no state, no GitHub call. */
+  private async clientId(req: Request): Promise<Response> {
+    await this.rate(`client-id:${clientKey(req)}`, LIMITS.clientIdPerIpPerHour);
+    const out: ClientIdResponse = { github_client_id: this.d.settings.clientId };
     return json(200, out);
   }
 

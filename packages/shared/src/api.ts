@@ -18,6 +18,7 @@
  * | POST   | /logs                    | machine signature                     |
  * | GET    | /logs/{runner}           | GitHub user token (runner-rack-admins)|
  * | GET    | /health                  | GitHub user token (org member)        |
+ * | GET    | /client-id               | none (rate-limited; public value)     |
  *
  * /heartbeat is an addition to the draft: it's where "unhealthy" and
  * "last seen" come from (THREAT-MODEL "Things to check regularly").
@@ -32,7 +33,8 @@
 import { MACHINE_STATUSES, type MachineStatus } from "./status.ts";
 import { FLAVORS, type Flavor } from "./constants.ts";
 import { MACHINE_ID_RE, type HardwareFacts } from "./labels.ts";
-import { array, bool, int, literal, nullable, num, object, str, type Validator } from "./validate.ts";
+import { array, bool, int, literal, nullable, num, object, objectWithOptional, str, type Validator } from "./validate.ts";
+import { AGENT_VERSION_RE, COMMIT_RE, RACK_HASH_RE } from "./rack-config.ts";
 
 // ---------------------------------------------------------------- shared pieces
 
@@ -66,6 +68,13 @@ export const machineStatus: Validator<MachineStatus> = literal(...MACHINE_STATUS
  *   rate_limited (429)   back off
  *   unauthorized/forbidden (401/403)  this machine isn't approved (or was
  *                        revoked): stop asking for jobs, report
+ *   outdated (409)       the machine runs another rack config or an agent
+ *                        older than the rack's minimum (rack-config.ts
+ *                        rackStanding): no job for this slot; the machine is
+ *                        NOT refused. It holds and shows the fix
+ *                        (./setup.sh update), and asks again later: the
+ *                        broker may be the one behind (deployed after the
+ *                        machine updated)
  */
 export const ERROR_HTTP_STATUS = {
   bad_request: 400,
@@ -75,6 +84,7 @@ export const ERROR_HTTP_STATUS = {
   method_not_allowed: 405,
   conflict: 409,
   slot_busy: 409,
+  outdated: 409,
   too_large: 413,
   rate_limited: 429,
   github_error: 502,
@@ -225,14 +235,27 @@ export interface HeartbeatRequest {
   runner_version: string;
   /** Image flavors present now (may change after a background pull). */
   flavors: Flavor[];
+  /**
+   * The agent's version (packages/agent/package.json), its commit (null when
+   * it runs from a checkout without a COMMIT file: development only) and the
+   * hash of the config/rack.json it enforces (rack-config.ts). Optional on
+   * the wire ONLY so an agent from before this check is still understood:
+   * the broker records such a machine as outdated and mints nothing for it.
+   */
+  agent_version?: string;
+  agent_commit?: string | null;
+  rack_config_hash?: string;
 }
-export const heartbeatRequest: Validator<HeartbeatRequest> = object({
+export const heartbeatRequest: Validator<HeartbeatRequest> = objectWithOptional({
   healthy: bool,
   isolation: literal("ok", "failed"),
   detail: str({ max: 500 }),
   runner_version: str({ min: 1, max: 32, pattern: /^\d+\.\d+\.\d+$/ }),
   flavors: array(literal(...FLAVORS), { max: FLAVORS.length, unique: true }) as Validator<Flavor[]>,
-});
+  agent_version: str({ min: 5, max: 14, pattern: AGENT_VERSION_RE }),
+  agent_commit: nullable(str({ min: 40, max: 64, pattern: COMMIT_RE })),
+  rack_config_hash: str({ min: 64, max: 64, pattern: RACK_HASH_RE }),
+}, ["agent_version", "agent_commit", "rack_config_hash"]);
 
 export interface HeartbeatResponse { status: MachineStatus; paused_by_watchdog: boolean }
 export const heartbeatResponse: Validator<HeartbeatResponse> = object({
@@ -254,6 +277,14 @@ export const revokeResponse: Validator<RevokeResponse> = object({
 
 // ---------------------------------------------------------------- GET /machines
 
+/**
+ * Is the machine on the rack's configuration (rack-config.ts rackStanding)?
+ * "no_rack_config" when the broker has no published config/rack.json to
+ * compare with (then no machine gets jobs).
+ */
+export const RACK_CONFIG_STANDINGS = ["current", "outdated", "no_rack_config"] as const;
+export type RackConfigStanding = (typeof RACK_CONFIG_STANDINGS)[number];
+
 export interface MachineSummary {
   machine_id: string;
   owner: string;
@@ -262,6 +293,12 @@ export interface MachineSummary {
   runtime: string;
   last_seen: string | null;
   enrolled_at: string;
+  /** From the last heartbeat (null: never reported). */
+  agent_version: string | null;
+  agent_commit: string | null;
+  rack_config_hash: string | null;
+  runner_version: string | null;
+  rack_config: RackConfigStanding;
 }
 export const machineSummary: Validator<MachineSummary> = object({
   machine_id: machineId,
@@ -271,11 +308,28 @@ export const machineSummary: Validator<MachineSummary> = object({
   runtime: str({ min: 1, max: 32 }),
   last_seen: nullable(isoTime),
   enrolled_at: isoTime,
+  agent_version: nullable(str({ min: 5, max: 14, pattern: AGENT_VERSION_RE })),
+  agent_commit: nullable(str({ min: 40, max: 64, pattern: COMMIT_RE })),
+  rack_config_hash: nullable(str({ min: 64, max: 64, pattern: RACK_HASH_RE })),
+  runner_version: nullable(str({ min: 1, max: 32, pattern: /^\d+\.\d+\.\d+$/ })),
+  rack_config: literal(...RACK_CONFIG_STANDINGS),
 });
 
 export interface MachinesResponse { machines: MachineSummary[] }
 export const machinesResponse: Validator<MachinesResponse> = object({
   machines: array(machineSummary, { max: 10000 }),
+});
+
+// ---------------------------------------------------------------- GET /client-id
+
+/**
+ * The GitHub App's client id, for the device flow of `sdrr rack` (an
+ * admin view that needs a user token, not an enrollment). Public, not a
+ * secret: GitHub shows it on the App page.
+ */
+export interface ClientIdResponse { github_client_id: string }
+export const clientIdResponse: Validator<ClientIdResponse> = object({
+  github_client_id: str({ min: 1, max: 64, pattern: /^[A-Za-z0-9.]+$/ }),
 });
 
 // ---------------------------------------------------------------- GET /capacity

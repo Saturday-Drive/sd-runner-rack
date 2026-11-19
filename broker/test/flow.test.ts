@@ -17,6 +17,8 @@ test("happy path: enroll, approve, watchdog, JIT, heartbeat, revoke", async () =
   const a = await w.req("POST", `/machines/${m.id}/approve`, { headers: { authorization: "Bearer tok-admin" } });
   assert.equal(a.status, 200);
 
+  // The agent heartbeats before its first /jit: that is where its versions come from.
+  assert.equal((await w.signed(m, "POST", "/heartbeat", w.hb({ flavors: ["base", "node"] }))).status, 200);
   await w.tick(); // first watchdog verdict
   const j = await w.signed(m, "POST", "/jit", { slot: 0 });
   assert.equal(j.status, 201, await j.clone().text());
@@ -28,7 +30,7 @@ test("happy path: enroll, approve, watchdog, JIT, heartbeat, revoke", async () =
   // The installation token was scoped down to self-hosted runners.
   assert.deepEqual(w.gh.lastTokenPermissions, { organization_self_hosted_runners: "write" });
 
-  const hb = await w.signed(m, "POST", "/heartbeat", { healthy: true, isolation: "ok", detail: "", runner_version: "2.338.2", flavors: ["base", "node", "php"] });
+  const hb = await w.signed(m, "POST", "/heartbeat", w.hb({ flavors: ["base", "node", "php"] }));
   assert.equal(hb.status, 200);
   const hbv = heartbeatResponse(await hb.json());
   assert.ok(hbv.ok && hbv.value.status === "approved" && hbv.value.paused_by_watchdog === false);

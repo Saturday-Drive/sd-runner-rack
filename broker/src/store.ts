@@ -32,6 +32,10 @@ export interface MachineRow {
   runner_version: string | null;
   owner_checked_at: string | null;
   owner_left_at: string | null;
+  /** From the last heartbeat (migration 0002); null = never reported. */
+  agent_version: string | null;
+  agent_commit: string | null;
+  rack_config_hash: string | null;
 }
 
 interface RawMachine {
@@ -39,6 +43,7 @@ interface RawMachine {
   status: MachineStatus; enrolled_at: string; approved_by: string | null; approved_at: string | null;
   revoked_at: string | null; last_seen: string | null; health_detail: string; runner_version: string | null;
   owner_checked_at: string | null; owner_left_at: string | null;
+  agent_version: string | null; agent_commit: string | null; rack_config_hash: string | null;
 }
 
 function toMachine(r: RawMachine): MachineRow {
@@ -48,6 +53,7 @@ function toMachine(r: RawMachine): MachineRow {
     enrolled_at: r.enrolled_at, approved_by: r.approved_by, approved_at: r.approved_at, revoked_at: r.revoked_at,
     last_seen: r.last_seen, health_detail: r.health_detail, runner_version: r.runner_version,
     owner_checked_at: r.owner_checked_at, owner_left_at: r.owner_left_at,
+    agent_version: r.agent_version ?? null, agent_commit: r.agent_commit ?? null, rack_config_hash: r.rack_config_hash ?? null,
   };
 }
 
@@ -214,10 +220,16 @@ export class Store implements NonceStore {
     return (await this.db.prepare(sql).bind(...params, id, ...from).run()).meta.changes === 1;
   }
 
-  async recordHeartbeat(id: string, at: string, detail: string, runnerVersion: string, facts: HardwareFacts, labels: string[]): Promise<void> {
+  /**
+   * A heartbeat. The versions are written every time, null included: an
+   * agent that stops reporting them (downgraded to one from before the
+   * check) becomes outdated again instead of keeping its old answer.
+   */
+  async recordHeartbeat(id: string, at: string, detail: string, runnerVersion: string, facts: HardwareFacts, labels: string[],
+    versions: { agent_version: string | null; agent_commit: string | null; rack_config_hash: string | null }): Promise<void> {
     await this.db.prepare(
-      "UPDATE machines SET last_seen = ?, health_detail = ?, runner_version = ?, facts_json = ?, labels_json = ? WHERE id = ?",
-    ).bind(at, detail, runnerVersion, JSON.stringify(facts), JSON.stringify(labels), id).run();
+      "UPDATE machines SET last_seen = ?, health_detail = ?, runner_version = ?, facts_json = ?, labels_json = ?, agent_version = ?, agent_commit = ?, rack_config_hash = ? WHERE id = ?",
+    ).bind(at, detail, runnerVersion, JSON.stringify(facts), JSON.stringify(labels), versions.agent_version, versions.agent_commit, versions.rack_config_hash, id).run();
   }
 
   async markOwnerChecked(id: string, at: string): Promise<void> {

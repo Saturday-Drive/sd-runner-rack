@@ -43,11 +43,11 @@ test("only approved machines: pending, unhealthy and revoked are refused", async
   assert.equal((await jit(w, pending)).status, 403);
   assert.ok(!w.gh.calls.some((c) => c.includes("generate-jitconfig")), "refused before GitHub is asked for anything");
   const m = await w.approved();
-  await w.signed(m, "POST", "/heartbeat", { healthy: false, isolation: "failed", detail: "tcp:router", runner_version: "2.338.2", flavors: ["base"] });
+  await w.signed(m, "POST", "/heartbeat", w.hb({ healthy: false, isolation: "failed", detail: "tcp:router" }));
   assert.equal((await w.store.getMachine(m.id))?.status, "unhealthy");
   assert.equal((await jit(w, m)).status, 403, "unhealthy");
   assert.ok(w.alerts.sent.some((s) => s.includes(m.id) && s.includes("unhealthy")));
-  await w.signed(m, "POST", "/heartbeat", { healthy: true, isolation: "ok", detail: "", runner_version: "2.338.2", flavors: ["base"] });
+  await w.signed(m, "POST", "/heartbeat", w.hb());
   assert.equal((await jit(w, m)).status, 201, "healthy again");
 });
 
