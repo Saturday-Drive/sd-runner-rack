@@ -1,0 +1,25 @@
+# wp/e2e/sync.sh scan allowlist: documentation placeholders that look like credentials or
+# personal data. One entry per line: "<sha256 of the exact match> <path under wp/e2e>  # why".
+# Narrow on purpose: an entry allows one exact string in one file, never a pattern.
+# A real credential or real personal data never goes here: stop and tell the original repo's owners.
+# Re-check every entry on each sync: an entry whose string is gone is harmless but should be removed.
+
+# Toolkit at 7144d7f30d7885d0952fa6cfc9f12e38513a9b05 (checked by hand 2026-11-19):
+03a0e302b70d9e34fd5fd4651690747831788cb89168e024f1323a30884b7eed toolkit/bin/update.js  # URL template https://x-access-token:${env.GITHUB_TOKEN}@github.com (a variable, no value)
+dacbf7ad72b3b6a5b6980edbee81da3c5c3232567b2824fc338a9d011350fa4d toolkit/bin/update.js  # log text https://x-access-token:TOKEN@github.com (the literal word TOKEN)
+25fa05f9097aab202e93f9c0670d5655e197f5dd6288d0b922dc617a1469d03a toolkit/bin/update.js  # the same TOKEN@github.com placeholder, seen as an address
+0b0cfacedac1c335c6c04dff091f22f75844c60f6d2bd92f2e2b916b0c75d823 toolkit/scripts/common-functions.sh  # URL template https://${PAT}:x-oauth-basic@github.com (a variable, no value)
+c6d4a2aada908256355f1eabf14dad51b04671d2c4dc5e32d6f8d87c62ddc549 toolkit/scripts/common-functions.sh  # x-oauth-basic@github.com: GitHub's fixed basic-auth user name, not a person
+da06e2dafb1748b3feed0d3ef7d89507efa1c7859a83c7b84d3f940df0f012a1 toolkit/docs/GITHUB_AUTH_GUIDE.md  # YOUR_TOKEN@github.com placeholder in a URL example
+da06e2dafb1748b3feed0d3ef7d89507efa1c7859a83c7b84d3f940df0f012a1 toolkit/docs/QUICK_INSTALL.md  # YOUR_TOKEN@github.com placeholder in a URL example
+aad61ad05f6e5a9f678090b662341bee473c9e95944841d08755de1b5dfd3ec4 toolkit/README.md  # support@ninjaforms.com: the product's public support address, not a person
+aad61ad05f6e5a9f678090b662341bee473c9e95944841d08755de1b5dfd3ec4 toolkit/docs/CONTRIBUTING.md  # support@ninjaforms.com, as above
+aad61ad05f6e5a9f678090b662341bee473c9e95944841d08755de1b5dfd3ec4 toolkit/docs/QUICK_REFERENCE.md  # support@ninjaforms.com, as above
+f660ab912ec121d1b1e928a0bb4bc61b15f5ad44d5efdc4e1c92a25e99b8e44a toolkit/config/cypress/fixtures/ninja-forms/0370_400-expected-1.csv  # test@test.com: a made-up form submission value
+
+# Test data at e42b9b8f75bff6ffc2585fe47afc6980d916c1dd (checked by hand 2026-11-19): made-up form values.
+f660ab912ec121d1b1e928a0bb4bc61b15f5ad44d5efdc4e1c92a25e99b8e44a data/authorize-net/forms/basic-submission-metabox.json  # test@test.com
+ca95d3148cd18273e48e84167a465de77b65a72ac3ae0d4bd84dd175c390abe2 data/uploads/submissions/617-xss-display-on-fu-page.json  # test1@test.com
+97af051a28d9808c72ba34c39e22223ddd0d9166eab7eb13dd6621228976e0e3 data/ninja-forms/forms/7838-repeater-security.json  # your@email.com placeholder
+9503fff0045fbbffabfa88db129555dab2ef2e02ee68a79a4fc89f751c86092b data/ninja-forms/submissions/submissions-page-basic.json  # Email1@field.content (a field value placeholder)
+10ccff07be62ed71e14a8eafea5fec0169b934dbfbeacea932553ed503fe2969 data/ninja-forms/submissions/submissions-page-basic.json  # Email2@field.content (a field value placeholder)

@@ -17,6 +17,8 @@
 | M5 Caching | Image flavors built and signed in CI, with automatic rebuild PRs on each `actions/runner` release; package mirrors; GitHub cache mirror spike, then build | Second-run times measured on a pilot repo; the caching rules C1–C9 checked by tests | Built, tested in CI; images not yet published, the GitHub cache mirror is off behind a flag. Manual: [checklist](MANUAL-CHECKLIST.md) steps 6, 10–11 |
 | M6 Pilot | 2–3 teammates, 1–2 repos, hosted fallback pattern | Two weeks of use, then a security review | Not started: [checklist](MANUAL-CHECKLIST.md#127-pilot-repos-nf-four-and-ninja-forms) 12.7 first |
 
+**Next workload: WordPress tests (design; nothing built).** Ninja Forms core and add-ons first, built to fit any WP plugin, theme or site: a secret-free PR lane on the rack (no coverage, split PHPUnit, a multi-version `php` flavor) and the full matrix with coverage on hosted runners. Design and rollout: [WP-TESTING.md](WP-TESTING.md).
+
 ## v1.1
 - **macOS and Windows hosts** through the rack VM (Lima / Hyper-V), still running Linux jobs
 - **Jobs that use Docker**, if M2 picked micro-VMs

@@ -35,6 +35,10 @@ export class FakeGitHub {
     { full_name: "Saturday-Drive/nf-four", private: true },
     { full_name: "Saturday-Drive/ninja-forms", private: true },
   ];
+  /** Repos answered by GET /repos/Saturday-Drive/<name> (the watchdog's workflow-repository check). */
+  orgRepos = new Map<string, { full_name: string; private: boolean; visibility: string; owner: string }>([
+    ["nf-workflows", { full_name: "Saturday-Drive/nf-workflows", private: true, visibility: "private", owner: "Saturday-Drive" }],
+  ]);
   users = new Map<string, FakeUser>();
   deprecations = new Map<string, { registration_deprecates_at: string | null; runtime_deprecates_at: string | null }>();
   jwks: unknown[] = [];
@@ -176,6 +180,11 @@ export class FakeGitHub {
     }
     if ((m = /^\/orgs\/Saturday-Drive\/actions\/runner-groups\/(\d+)\/repositories$/.exec(path)) && method === "GET") {
       return j(200, { total_count: this.groupRepos.length, repositories: this.groupRepos });
+    }
+    if ((m = /^\/repos\/Saturday-Drive\/([^/]+)$/.exec(path)) && method === "GET") {
+      // Like GitHub: names are case-insensitive, the answer has the canonical name.
+      const r = [...this.orgRepos.values()].find((x) => x.full_name.toLowerCase() === `saturday-drive/${m![1]!.toLowerCase()}`);
+      return r ? j(200, { ...r, owner: { login: r.owner, type: "Organization" } }) : j(404, { message: "Not Found" });
     }
     if ((m = /^\/orgs\/Saturday-Drive\/memberships\/([^/]+)$/.exec(path)) && method === "GET") {
       const u = [...this.users.values()].find((x) => x.login === m![1]);

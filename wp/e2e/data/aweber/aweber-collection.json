@@ -1,0 +1,13 @@
+{
+  "id": "aweber",
+  "label": "AWeber",
+  "tests": {
+    "40-react-metabox": {
+      "id": "40-react-metabox",
+      "label": "Ensure metabox displays correctly",
+      "description": "After migrating to the react.js submissions page, the metabox needs a new metabox to display subscription status",
+      "form-import-filename": "40-react-metabox",
+      "submissions-import-filename": "40-react-metabox"
+    }
+  }
+}

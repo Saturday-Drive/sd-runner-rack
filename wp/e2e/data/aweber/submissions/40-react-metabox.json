@@ -1,0 +1,21 @@
+[
+    {
+        "test_description": "AWeber successful subscription",
+        "_aweber_data": {
+            "12345678": {
+                "status": "subscribed",
+                "subcriber_id": "98765432",
+                "list_id": "12345678"
+            }
+        }
+    },
+    {
+        "test_description": "AWeber failed subscription",
+        "_aweber_data": {
+            "12345678": {
+                "status": "failed",
+                "error": "Email address is already subscribed to this list."
+            }
+        }
+    }
+]

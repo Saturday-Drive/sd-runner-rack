@@ -90,7 +90,9 @@ Keep those jobs on `ubuntu-latest` or Blacksmith. Splitting a workflow is fine: 
 
 ## Hosted fallback
 
-A tiny first job on a hosted runner asks the broker whether a matching rack runner is idle, then picks where the real job runs. It costs a few seconds of hosted time.
+A tiny first job on a hosted runner asks the broker whether a matching rack runner is idle, then picks where the real job runs. It costs a few seconds of hosted time. The action is [`actions/pick-runner`](../actions/pick-runner/action.yml) in this repo: a composite action running two bash scripts (curl and jq, both on GitHub's Ubuntu images), so there's no build step and nothing to download.
+
+**Use it in a workflow that sees no secrets**: a reusable workflow such as `rack-unit.yml` ([WP-TESTING.md](WP-TESTING.md#22-no-secrets-on-the-rack-rule-3)), called without `secrets:`, or a repo with no secrets at all. Its secrets guard fails the run on purpose anywhere else, because in a plain workflow `toJSON(secrets)` holds every repo and org secret the repo can see. The example below is the job pair inside such a workflow:
 
 ```yaml
 jobs:
@@ -102,16 +104,14 @@ jobs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
       - id: pick
-        uses: Saturday-Drive/sd-runner-rack/actions/pick-runner@<full-sha>   # planned
+        uses: Saturday-Drive/sd-runner-rack/actions/pick-runner@<full-sha>
         with:
           labels: '["self-hosted","sd-rack","linux","x64","img-node"]'
           fallback: '"ubuntu-latest"'
-          # The action asks GitHub for an OIDC token with audience "sdrr-broker"
-          # (core.getIDToken('sdrr-broker')). The broker accepts no other audience,
-          # so a token minted for a cloud role can't be replayed against it.
+          secrets-json: ${{ toJSON(secrets) }}      # always exactly this: the secrets guard below
 
   test:
-    needs: pick
+    needs: pick                      # never with if: always() / !cancelled(): a failed guard must stop it
     runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     permissions:
       contents: read
@@ -120,6 +120,13 @@ jobs:
       - uses: actions/checkout@<full-sha>
       - run: npm ci && npm test
 ```
+
+What the action does, in order:
+1. **Secrets guard (fails the run).** It refuses unless `secrets-json` is a JSON object whose only key is `github_token`. GitHub always puts that one in the secrets context ("`GITHUB_TOKEN` ... is always included in the `secrets` context", [contexts reference](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)), so any other key means a caller passed secrets (for example `secrets: inherit`), and the run stops before the rack job, which `needs: pick`. An empty, malformed or non-object value fails too. Composite actions can't read the `secrets` context themselves (same reference: "The `secrets` context is not available for composite actions"), which is why the workflow passes `${{ toJSON(secrets) }}` as an input. Only key names are printed, never values (GitHub also masks secret values in the log). The rack job must depend on `pick` with a plain `needs:`, never `if: always()` or `!cancelled()`, or a failed guard wouldn't stop it. In a reusable workflow (such as `rack-unit.yml` in [WP-TESTING.md](WP-TESTING.md#22-no-secrets-on-the-rack-rule-3)) the `pick` job's `secrets` context holds what the caller passed, so the check sees exactly what the rack job could have referenced.
+2. **Inputs (fail the run).** `labels` must be a JSON array of 1–32 unique lowercase labels that includes `self-hosted` and `sd-rack`; `fallback` a JSON string or array of GitHub-hosted labels only (`ubuntu-*`, `windows-*`, `macos-*`, e.g. `ubuntu-latest`, `ubuntu-24.04`, `ubuntu-latest-m`), none of them one of the rack labels. GitHub matches `runs-on` labels against self-hosted runners even without `self-hosted`, so a fallback like `linux` could land on a team machine: refused. A wrong value is a workflow bug to fix, so the step fails rather than guessing.
+3. **The pick (falls back on any failure).** The broker URL is not an input: it is `broker_url` from [`config/rack.json`](../config/rack.json) in the action's own checkout (this repo at the SHA the caller pinned), so no caller, repo variable or job `env:` can send the token to another host. While the rack config is unpublished (version 0, no `broker_url`) the action picks the fallback without asking for a token. It asks GitHub for an OIDC token with audience `sdrr-broker` (the broker accepts no other audience, so a token minted for a cloud role can't be replayed against it), masks it, and calls `GET /capacity?labels=…` with it as a bearer. Only an HTTP 200 of exactly `{"labels": <the labels asked for>, "idle": <integer ≥ 0>}` with `idle > 0` picks the rack (`runner` = the labels JSON, `source` = `rack`). No token (no `id-token: write`), a network error, a timeout (`timeout-seconds`, default 10 per call), a redirect (never followed), any other status, an answer over 64 KiB, or a malformed or mismatched answer picks the fallback with a warning (`source` = `hosted`). That fail-open path is availability only: it never sends a job to the rack. The token goes to curl on stdin, never on a command line, and every answer stays in memory, never on disk.
+
+Tests: `bash actions/pick-runner/test-pick-runner.sh` (a fake broker over HTTPS on 127.0.0.1); `.claude/tests/repo-policy.test.ts` checks the action is composite, pins every `uses:` to a full SHA and never puts an expression inside a `run:` body. Because this repo is private, other org repos can use the action only after an admin sets **this repo's Settings → Actions → General → Access** to "Accessible from repositories in the Saturday-Drive organization" (a repo setting for this repo's admins, done by a person; see [ADMIN-SETUP.md](ADMIN-SETUP.md#4-org-actions-settings-owner-check-these)).
 
 There's a small race: a runner that was idle can be taken just before your job queues. The job then waits for the next free rack runner. Make sure the job also works on `ubuntu-latest`.
 
