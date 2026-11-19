@@ -52,6 +52,12 @@ async function undoOne(ctx: InstallCtx, a: UndoAction): Promise<void> {
       fsx.rmTree(ctx, a.path);
       return;
     }
+    case "rmdir": {
+      // Only directories enroll may create outside its own trees, and only when empty.
+      if (!["/etc/apt/keyrings"].includes(a.path)) throw new Error(`refusing to rmdir ${a.path}: not a directory enroll creates`);
+      if (fsx.exists(ctx, a.path) && fsx.list(ctx, a.path).length === 0) fsx.rmdir(ctx, a.path);
+      return;
+    }
     case "restore-file":
       if (a.content_b64 === null) fsx.rm(ctx, a.path);
       else fsx.write(ctx, a.path, Buffer.from(a.content_b64, "base64"), a.mode);

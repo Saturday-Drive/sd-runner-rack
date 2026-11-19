@@ -62,29 +62,101 @@ export const dirsStep: Step = {
   },
 };
 
+/**
+ * Why a keyring file can't be trusted as Docker's apt key ([] = it holds
+ * EXACTLY one public key, and that key's primary fingerprint is the pin).
+ * A second key would be trusted for the repo too, so it's refused.
+ */
+export async function dockerKeyProblems(ctx: InstallCtx, keyringPath: string): Promise<string[]> {
+  if (!fsx.exists(ctx, keyringPath)) return [`keyring ${keyringPath} doesn't exist`];
+  const r = await ctx.exec.run("gpg", ["--show-keys", "--with-colons", "--with-fingerprint", at(ctx, keyringPath)], { timeoutMs: 30_000 });
+  if (r.code !== 0) return [`gpg can't read ${keyringPath}: ${r.stderr.trim().split("\n").pop() ?? ""}`];
+  const lines = r.stdout.split("\n");
+  const pubs = lines.map((l, i) => [l, i] as const).filter(([l]) => l.startsWith("pub:"));
+  if (pubs.length !== 1) return [`${keyringPath} holds ${pubs.length} public keys; exactly one (Docker's, ${pins(ctx).docker.fingerprint}) is allowed`];
+  // The primary key's fingerprint is the first fpr record after its pub record (before any sub key).
+  let fpr: string | undefined;
+  for (const l of lines.slice(pubs[0]![1] + 1)) {
+    if (l.startsWith("sub:")) break;
+    if (l.startsWith("fpr:")) { fpr = l.split(":")[9]; break; }
+  }
+  if (fpr !== pins(ctx).docker.fingerprint) return [`${keyringPath}'s key fingerprint is ${fpr ?? "missing"}, pinned ${pins(ctx).docker.fingerprint}`];
+  return [];
+}
+
+/** APT source entries for download.docker.com in one file: each entry's signed-by keyring (null = none: global keyring). */
+export function dockerSourceEntries(text: string, deb822: boolean): Array<{ signedBy: string | null; inlineKey: boolean }> {
+  const out: Array<{ signedBy: string | null; inlineKey: boolean }> = [];
+  if (deb822) {
+    for (const stanza of text.split(/\n\s*\n/)) {
+      if (!/^URIs:.*download\.docker\.com/im.test(stanza)) continue;
+      if (/^Enabled:\s*no\s*$/im.test(stanza)) continue;
+      const m = /^Signed-By:[ \t]*(.*)$/im.exec(stanza);
+      const v = m?.[1]?.trim() ?? "";
+      // An empty first line means an inline (embedded) key block follows.
+      out.push(m ? (v.startsWith("/") && !/\s/.test(v) ? { signedBy: v, inlineKey: false } : { signedBy: null, inlineKey: true }) : { signedBy: null, inlineKey: false });
+    }
+  } else {
+    for (const raw of text.split("\n")) {
+      const line = raw.replace(/#.*$/, "").trim();
+      if (!/^deb(-src)?\s/.test(line) || !line.includes("download.docker.com")) continue;
+      const opts = /^deb(?:-src)?\s+\[([^\]]*)\]/.exec(line)?.[1] ?? "";
+      const sb = /(?:^|\s)signed-by=(\S+)/.exec(opts)?.[1] ?? null;
+      out.push({ signedBy: sb, inlineKey: false });
+    }
+  }
+  return out;
+}
+
 export const dockerRepoStep: Step = {
   id: "docker-apt-repo", title: "Add Docker's apt repository (signing key fingerprint pinned)",
   async apply(ctx) {
-    // An owner's own Docker repo (any source mentioning download.docker.com): leave it, use it.
-    for (const f of fsx.list(ctx, "/etc/apt/sources.list.d")) {
-      if (fsx.read(ctx, `/etc/apt/sources.list.d/${f}`)?.toString().includes("download.docker.com")) {
-        ctx.log(`Docker's apt repo is already configured (${f}): leaving it alone`);
-        return [];
+    // An owner's own Docker repo (any source mentioning download.docker.com) is
+    // used and never changed or removed, but ONLY if every entry is signed by
+    // a keyring holding exactly Docker's pinned key: otherwise enroll would
+    // install docker-ce and containerd from a repo trusted by some other key.
+    const files: Array<[string, boolean]> = [["/etc/apt/sources.list", false],
+      ...fsx.list(ctx, "/etc/apt/sources.list.d").filter((f) => /\.(list|sources)$/.test(f)).map((f) => [`/etc/apt/sources.list.d/${f}`, f.endsWith(".sources")] as [string, boolean])];
+    let owners = 0;
+    for (const [path, deb822] of files) {
+      const text = fsx.read(ctx, path)?.toString() ?? "";
+      if (!text.includes("download.docker.com")) continue;
+      const entries = dockerSourceEntries(text, deb822);
+      const refuse = (why: string) => new Error(
+        `Docker's apt repo is already configured in ${path}, but ${why}. sdrr won't install Docker from it, and won't change your file. ` +
+        `Fix: give that entry ${deb822 ? "'Signed-By: <keyring>'" : "'[signed-by=<keyring>]'"} pointing at a keyring that holds only Docker's key ` +
+        `(fingerprint ${pins(ctx).docker.fingerprint}, from ${pins(ctx).docker.keyUrl}), or move the file out of /etc/apt and re-run enroll: it then adds its own pinned source (removed again by sdrr remove).`);
+      for (const e of entries) {
+        if (e.inlineKey) throw refuse("its Signed-By holds an inline key, which enroll can't check");
+        if (!e.signedBy) throw refuse("it has no signed-by, so apt trusts it with every key in the global keyring");
+        const p = await dockerKeyProblems(ctx, e.signedBy);
+        if (p.length) throw refuse(`its keyring isn't Docker's pinned key alone (${p.join("; ")})`);
+        owners++;
       }
     }
+    if (owners) {
+      ctx.log(`Docker's apt repo is already configured and signed by Docker's pinned key: leaving it alone`);
+      return [];
+    }
+    // Downloads go to the root-only runtime dir; nothing else creates it before this step.
+    const undo: UndoAction[] = [{ op: "cmd", cmd: "apt-get", args: ["update"], tolerate: true }];
+    fsx.mkdir(ctx, `${RUNTIME_ROOT}/.dl`, 0o700);
     const tmp = `${RUNTIME_ROOT}/.dl/docker.asc`;
     const r = await ctx.exec.run("curl", ["-fsSL", "--proto", "=https", "--tlsv1.2", "-o", at(ctx, tmp), pins(ctx).docker.keyUrl], { timeoutMs: 120_000 });
     if (r.code !== 0) throw new Error(`couldn't download Docker's apt key: ${r.stderr.trim()}`);
-    const colons = await run(ctx, "gpg", ["--show-keys", "--with-colons", "--with-fingerprint", at(ctx, tmp)]);
-    // The primary key's fingerprint is the first fpr record after the pub record.
-    const fpr = colons.split("\n").find((l) => l.startsWith("fpr:"))?.split(":")[9];
-    if (fpr !== pins(ctx).docker.fingerprint) {
+    const keyProblems = await dockerKeyProblems(ctx, tmp);
+    if (keyProblems.length) {
       fsx.rm(ctx, tmp);
-      throw new Error(`Docker's apt key fingerprint is ${fpr ?? "missing"}, pinned ${pins(ctx).docker.fingerprint}: refusing it`);
+      throw new Error(`Docker's apt key: ${keyProblems.join("; ")}: refusing it`);
     }
     const codename = /^VERSION_CODENAME=(\w+)$/m.exec(fsx.read(ctx, "/etc/os-release")?.toString() ?? "")?.[1];
     if (!codename) throw new Error("can't read VERSION_CODENAME from /etc/os-release");
     const arch = (await run(ctx, "dpkg", ["--print-architecture"])).trim();
+    // /etc/apt/keyrings is missing on some older installs: if we create it, remove takes it back (only if empty).
+    if (!fsx.exists(ctx, "/etc/apt/keyrings")) {
+      fsx.mkdir(ctx, "/etc/apt/keyrings", 0o755);
+      undo.push({ op: "rmdir", path: "/etc/apt/keyrings" });
+    }
     fsx.write(ctx, pins(ctx).docker.keyring, fsx.read(ctx, tmp)!, 0o644);
     fsx.rm(ctx, tmp);
     fsx.write(ctx, pins(ctx).docker.sources, [
@@ -93,7 +165,9 @@ export const dockerRepoStep: Step = {
       `Architectures: ${arch}`, `Signed-By: ${pins(ctx).docker.keyring}`, "",
     ].join("\n"), 0o644);
     await run(ctx, "apt-get", ["update"]);
-    return [{ op: "rm", path: pins(ctx).docker.sources }, { op: "rm", path: pins(ctx).docker.keyring }, { op: "cmd", cmd: "apt-get", args: ["update"], tolerate: true }];
+    // Undo runs last-first: remove the source and key, then the dir we made, THEN apt-get update.
+    undo.push({ op: "rm", path: pins(ctx).docker.keyring }, { op: "rm", path: pins(ctx).docker.sources });
+    return undo;
   },
 };
 

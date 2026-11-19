@@ -5,7 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, rmSync, rmdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Exec } from "../sys.ts";
 import { PINS, type Pins } from "./pins.ts";
@@ -38,6 +38,7 @@ export const fsx = {
   },
   mkdir: (ctx: InstallCtx, p: string, mode: number) => mkdirSync(at(ctx, p), { recursive: true, mode }),
   rm: (ctx: InstallCtx, p: string) => rmSync(at(ctx, p), { force: true }),
+  rmdir: (ctx: InstallCtx, p: string) => rmdirSync(at(ctx, p)),
   rmTree: (ctx: InstallCtx, p: string) => rmSync(at(ctx, p), { recursive: true, force: true }),
   symlink: (ctx: InstallCtx, target: string, p: string) => symlinkSync(target, at(ctx, p)),
 };

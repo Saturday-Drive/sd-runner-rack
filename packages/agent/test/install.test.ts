@@ -13,8 +13,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { PROBE_DIR } from "@sdrr/isolation";
 import { ChecksumMismatch, type InstallCtx } from "../src/install/ctx.ts";
 import { loadManifest } from "../src/install/manifest.ts";
@@ -27,7 +27,9 @@ import { fakeExec, quietLog, withTmp } from "./helpers.ts";
 
 const GVISOR_BYTES = Buffer.from("fake gvisor tarball");
 const KATA_BYTES = Buffer.from("fake kata tarball");
-const KEY_TEXT = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfake\n";
+/** A fake armored key file holding these primary keys (the fake gpg reads the KEY lines). */
+const keyFile = (fprs: string[]) => `-----BEGIN PGP PUBLIC KEY BLOCK-----\n${fprs.map((p) => `KEY ${p}\n`).join("")}-----END PGP PUBLIC KEY BLOCK-----\n`;
+const OTHER_FPR = "0123456789ABCDEF0123456789ABCDEF01234567";
 const sha = (a: "sha256" | "sha512", b: Buffer) => createHash(a).update(b).digest("hex");
 const TEST_PINS: Pins = {
   docker: { ...PINS.docker },
@@ -41,6 +43,8 @@ interface SysState {
   masked: Set<string>;
   enabled: Set<string>;
   fingerprint: string;
+  /** Primary-key fingerprints in the key Docker's URL serves (default: [fingerprint]). */
+  downloadedKeys?: string[];
   networks: Map<string, unknown>;
   /** `docker info` of the started engine: runtimes TAB default. */
   engineInfo?: string;
@@ -62,11 +66,16 @@ function fakeUbuntu(root: string, s: SysState) {
         return {};
       case "curl": {
         const out = a[a.indexOf("-o") + 1]!, url = a[a.length - 1]!;
-        mkdirSync(join(out, ".."), { recursive: true });
-        writeFileSync(out, url.includes("gvisor") ? GVISOR_BYTES : url.includes("kata") ? KATA_BYTES : KEY_TEXT);
+        // Like real curl without --create-dirs: the directory must exist.
+        if (!existsSync(dirname(out))) return { code: 23, stderr: `curl: (23) Failure writing output to destination: ${dirname(out)} doesn't exist` };
+        writeFileSync(out, url.includes("gvisor") ? GVISOR_BYTES : url.includes("kata") ? KATA_BYTES : keyFile(s.downloadedKeys ?? [s.fingerprint]));
         return {};
       }
-      case "gpg": return { stdout: `pub:-:4096:1:8D81803C0EBFCD88:1487788586:::-:::escaESCA:\nfpr:::::::::${s.fingerprint}:\n` };
+      case "gpg": {
+        // --show-keys of a fake key file: one pub + fpr (+ a sub key) per "KEY <fpr>" line.
+        const fprs = [...readFileSync(a[a.length - 1]!, "utf8").matchAll(/^KEY (\w+)$/gm)].map((m) => m[1]!);
+        return { stdout: fprs.map((p) => `pub:-:4096:1:${p.slice(-16)}:1487788586:::-:::escaESCA:\nfpr:::::::::${p}:\nuid:-::::1487788586::X::Docker Release (CE deb) <docker@docker.com>::::::::::0:\nsub:-:4096:1:7EA0A9C3F273FCD8:1487792064::::::s:\nfpr:::::::::D3306A018370199E527AE7997EA0A9C3F273FCD8:\n`).join("") };
+      }
       case "sysctl":
         if (a[0] === "-n") return { stdout: `${s.forward}\n` };
         if (a[0] === "-w") s.forward = a[1]!.split("=")[1]!;
@@ -178,7 +187,10 @@ test("install then remove leaves the filesystem exactly as it was, and puts syst
 }));
 
 test("an owner's own Docker repo and packages are used, not replaced, and survive remove", () => withTmp(async (root) => {
-  seedHost(root, (r) => writeFileSync(join(r, "etc/apt/sources.list.d/docker.sources"), "URIs: https://download.docker.com/linux/ubuntu\n"));
+  seedHost(root, (r) => {
+    writeFileSync(join(r, "etc/apt/keyrings/docker.asc"), keyFile([PINS.docker.fingerprint]));
+    writeFileSync(join(r, "etc/apt/sources.list.d/docker.sources"), "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: resolute\nComponents: stable\nSigned-By: /etc/apt/keyrings/docker.asc\n");
+  });
   const s = state({ installed: new Set(["curl", "docker-ce", "docker-ce-cli", "containerd.io", "nftables", "gnupg", "bzip2", "unattended-upgrades"]) });
   const ctx = ctxFor(root, s);
   await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
@@ -315,3 +327,86 @@ test("S6: daemon.json is checked as written: missing, junk, runc default or the 
   assert.ok(engineConfigProblems(good.replace('"default-runtime":"runsc"', '"default-runtime":"runc"'), "gvisor").some((p) => /default-runtime/.test(p)));
   assert.deepEqual(engineConfigProblems("[]", "gvisor"), ["daemon.json is not a JSON object"]);
 });
+
+// ---------------------------------------------------------------- an owner's existing Docker source must be pinned too
+
+const OWNER_LIST = (opts: string) => `deb [arch=amd64${opts}] https://download.docker.com/linux/ubuntu resolute stable\n`;
+
+test("existing Docker source: used only if signed by a keyring holding exactly Docker's pinned key (negative cases)", () => withTmp(async (root) => {
+  const cases: Array<[string, string, string | null, RegExp | null]> = [
+    // [file name, file content, owner keyring content (null = none), expected refusal]
+    ["docker.list", OWNER_LIST(" signed-by=/etc/apt/keyrings/docker.gpg"), keyFile([PINS.docker.fingerprint]), null],
+    ["docker.list", OWNER_LIST(" signed-by=/etc/apt/keyrings/docker.gpg"), keyFile([OTHER_FPR]), /keyring isn't Docker's pinned key alone .*fingerprint is 0123456789ABCDEF/],
+    ["docker.list", OWNER_LIST(""), null, /has no signed-by, so apt trusts it with every key in the global keyring/],
+    ["docker.list", OWNER_LIST(" signed-by=/etc/apt/keyrings/docker.gpg"), keyFile([PINS.docker.fingerprint, OTHER_FPR]), /holds 2 public keys; exactly one/],
+    ["docker.list", OWNER_LIST(" signed-by=/etc/apt/keyrings/missing.gpg"), null, /missing\.gpg doesn't exist/],
+    ["docker.sources", "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: resolute\n", null, /has no signed-by/],
+    ["docker.sources", "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSigned-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n", null, /inline key/],
+  ];
+  for (const [name, content, keyring, refused] of cases) {
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root);
+    seedHost(root, (r) => {
+      writeFileSync(join(r, "etc/apt/sources.list.d", name), content);
+      if (keyring) writeFileSync(join(r, "etc/apt/keyrings/docker.gpg"), keyring);
+    });
+    const before = snapshotTree(root);
+    const s = state();
+    const ctx = ctxFor(root, s);
+    if (!refused) {
+      await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+      assert.ok(!readdirSync(join(root, "etc/apt/sources.list.d")).includes("sdrr-docker.sources"), "the owner's pinned source is used as is");
+      await removeAll(ctx, MANIFEST);
+      assert.equal(readFileSync(join(root, "etc/apt/sources.list.d", name), "utf8"), content, "never removed or changed");
+      continue;
+    }
+    await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), (e: unknown) => refused.test((e as Error).message) && /won't change your file/.test((e as Error).message), `${name}: ${content}`);
+    assert.equal(readFileSync(join(root, "etc/apt/sources.list.d", name), "utf8"), content, "the owner's file is untouched");
+    assert.ok(!(ctx.exec as ReturnType<typeof fakeExec>).calls.some((c) => c.cmd === "apt-get" && c.args[0] === "install"), "nothing installed from it");
+    assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+    assert.deepEqual(snapshotTree(root), before);
+  }
+}));
+
+test("Docker's downloaded key must hold exactly ONE key with the pinned fingerprint (two keys refused)", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const ctx = ctxFor(root, state({ downloadedKeys: [PINS.docker.fingerprint, OTHER_FPR] }));
+  await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /holds 2 public keys; exactly one.*refusing it/);
+  assert.ok(!readdirSync(join(root, "etc/apt/keyrings")).includes("sdrr-docker.asc"));
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before);
+  // The extra key FIRST, the pinned one second: still refused (the old check read only the first fpr).
+  const ctx2 = ctxFor(root, state({ downloadedKeys: [OTHER_FPR, PINS.docker.fingerprint] }));
+  await assert.rejects(applyPlan(ctx2, INSTALL_STEPS, INPUT(), MANIFEST), /holds 2 public keys/);
+}));
+
+test("no /etc/apt/keyrings before enroll: enroll creates it and remove takes it back (only if empty)", () => withTmp(async (root) => {
+  seedHost(root, (r) => rmSync(join(r, "etc/apt/keyrings"), { recursive: true }));
+  const before = snapshotTree(root);
+  const ctx = ctxFor(root, state());
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.ok(existsSync(join(root, "etc/apt/keyrings/sdrr-docker.asc")));
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before, "the keyrings dir we made is gone again");
+  // Something else put a key there meanwhile: the dir stays.
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  writeFileSync(join(root, "etc/apt/keyrings/someone-else.gpg"), "x");
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.ok(existsSync(join(root, "etc/apt/keyrings/someone-else.gpg")));
+}));
+
+test("remove runs apt-get update AFTER the Docker source is gone", () => withTmp(async (root) => {
+  seedHost(root);
+  const ctx = ctxFor(root, state());
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  const exec = ctx.exec as ReturnType<typeof fakeExec>;
+  const inner = exec.run.bind(exec);
+  const seen: boolean[] = [];
+  exec.run = async (cmd, args, opts) => {
+    if (cmd === "apt-get" && args[0] === "update") seen.push(existsSync(join(root, "etc/apt/sources.list.d/sdrr-docker.sources")));
+    return inner(cmd, args, opts);
+  };
+  await removeAll(ctx, MANIFEST);
+  assert.deepEqual(seen, [false], "one update, with the source already removed");
+}));
