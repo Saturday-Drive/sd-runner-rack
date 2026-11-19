@@ -230,7 +230,7 @@ export function formatDoctor(r: DoctorReport): string {
   }
   out.push("");
   out.push(r.ready
-    ? "Ready: this machine can host a runner. Next, on this machine: sudo npx sdrr enroll"
+    ? "Ready: this machine can host a runner. Next, on this machine: ./setup.sh"
     : "Not ready: fix the FAIL lines above first (see docs/HARDWARE.md).");
   return out.join("\n");
 }

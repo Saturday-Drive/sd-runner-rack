@@ -62,6 +62,11 @@ jobs:
         if: hashFiles('bench/setup/test-install-runtimes.sh') != ''
         run: bash bench/setup/test-install-runtimes.sh
 
+      # ./setup.sh, sourced against a temp root with fake commands and a
+      # throwaway signing key: nothing real is installed, no root, no network.
+      - name: Setup script tests (setup.sh)
+        run: bash test-setup.sh
+
       - name: Shell syntax
         run: |
           git ls-files -z '*.sh' | xargs -0 -r -n1 bash -n

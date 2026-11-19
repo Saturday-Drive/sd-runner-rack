@@ -146,7 +146,7 @@ test("formatDoctor: one line per check, fixes for non-ok, labels and the next st
   assert.match(text, /\[ok  \] SSD/);
   assert.match(text, /benchmark: CPU 512 MB\/s/);
   assert.match(text, /labels it would get: self-hosted, sd-rack, linux, x64, cpus-4, ram-8gb, x64-v3, ssd/);
-  assert.match(text, /Ready: .*sudo npx sdrr enroll/);
+  assert.match(text, /Ready: .*\.\/setup\.sh/);
   const bad = formatDoctor(await runDoctor(wslDev(), { bench: false }));
   assert.match(bad, /\[FAIL\] Host OS/);
   assert.match(bad, /Not ready/);
