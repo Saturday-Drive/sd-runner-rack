@@ -336,6 +336,21 @@ C6="$(mk_clone subst)"; printf 'v = $Format:%%H$\n' >"$C6/packages/agent/version
 R6S="$(new_root snap-subst)"
 expect "archive not exactly the commit" 3 "isn't exactly commit .*export-subst" "$R6S" "REPO=$C6; make_snapshot"
 [ -z "$(ls -A "$R6S/opt/sdrr/src")" ] && ok || bad "a refused snapshot was left: $(ls -A "$R6S/opt/sdrr/src")"
+# The archive's bytes come from a process the owner controls: crafted archives are refused before root unpacks them.
+# fake_archive <tar>: git_owner answers `archive` with that file's bytes, everything else as usual.
+fake_archive() { printf '%s' "eval \"\$(declare -f git_owner | sed '1s/git_owner/real_git_owner/')\"; git_owner() { if [ \"\$1\" = archive ]; then cat $1; else real_git_owner \"\$@\"; fi; }"; }
+mkdir -p "$T/craft/link" "$T/craft/hard" "$T/craft/abs"
+ln -s /etc/passwd "$T/craft/link/evil"; tar -cf "$T/craft/link.tar" -C "$T/craft/link" .
+echo x >"$T/craft/hard/a"; ln "$T/craft/hard/a" "$T/craft/hard/b"; tar -cf "$T/craft/hard.tar" -C "$T/craft/hard" .
+echo x >"$T/craft/abs/f"; tar -cPf "$T/craft/abs.tar" "$T/craft/abs/f"
+mkfifo "$T/craft/fifo-p"; mkdir -p "$T/craft/fifo"; mv "$T/craft/fifo-p" "$T/craft/fifo/p"; tar -cf "$T/craft/fifo.tar" -C "$T/craft/fifo" .
+for k in link hard abs fifo; do
+	RK="$(new_root "craft-$k")"
+	expect "crafted archive ($k) refused before unpacking" 3 "holds something other than plain files and directories" "$RK" "$(fake_archive "$T/craft/$k.tar"); make_snapshot"
+	[ -z "$(ls -A "$RK/opt/sdrr/src")" ] && ok || bad "crafted archive ($k) left: $(ls -A "$RK/opt/sdrr/src")"
+done
+[ "$(readlink "$T/craft/link/evil")" = /etc/passwd ] && ok || bad "craft fixture"
+
 # Root never takes code or pins from the clone: without a snapshot, code_dir refuses.
 expect "root without a snapshot: refused" 3 "root would use files from the clone" "$RSS" "export FAKE_UID=0; NODE=/bin/true; sdrr status"
 expect "root without a snapshot: no clone pins" 3 "root would use files from the clone" "$RSS" "export FAKE_UID=0; NODE_VERSION=''; node_pins"

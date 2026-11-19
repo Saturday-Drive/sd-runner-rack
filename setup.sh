@@ -316,6 +316,18 @@ $kinds" "Root installs only plain files. Check out a commit of the repo (main) a
 	if ! git_owner archive --format=tar "$commit" >"$part.tar"; then
 		rm -rf -- "$part" "$part.tar"; die "git archive of $commit failed" "Run git fsck in $REPO, then ./setup.sh again."
 	fi
+	# The archive's bytes come from a process the owner controls (they could
+	# attach to it): before root unpacks anything, every member must be a plain
+	# file or directory (no symlink, hardlink, device or FIFO that could make
+	# tar write or link outside the snapshot), with no absolute or `..` path.
+	local odd
+	odd="$( { tar -tvf "$part.tar" | awk 'substr($1, 1, 1) != "-" && substr($1, 1, 1) != "d" { print "      " $0 }'
+		tar -tf "$part.tar" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { print "      " $0 }'; } | awk 'NR <= 5')"
+	if [ -n "$odd" ]; then
+		rm -rf -- "$part" "$part.tar"
+		refuse "the archive of ${commit:0:12} holds something other than plain files and directories under it:
+$odd" "Use a plain clone of the repo."
+	fi
 	if ! tar -x --no-same-owner --no-same-permissions -f "$part.tar" -C "$part"; then
 		rm -rf -- "$part" "$part.tar"; die "couldn't unpack the snapshot of $commit" "Check the disk (df -h /opt), then ./setup.sh again."
 	fi
