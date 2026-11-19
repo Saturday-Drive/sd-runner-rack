@@ -1,0 +1,13 @@
+{
+  "id": "layout-styles",
+  "label": "Layout & Styles add-on",
+  "tests": {
+    "layout-styles-255": {
+      "id": "layout-styles-255",
+      "label": "Ensure styles apply to repeater fields",
+      "description": "Form with styled repeater field text box must contain the intended style",
+      "form-import-filename": "layout-styles-255",
+      "submissions-import-filename": ""
+    }
+  }
+}

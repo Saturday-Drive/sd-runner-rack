@@ -1,0 +1,128 @@
+{
+    "settings": {
+        "objectType": "Form Setting",
+        "editActive": true,
+        "title": "6233-html-field-merge-tags",
+        "show_title": 1,
+        "clear_complete": 1,
+        "hide_complete": 1,
+        "default_label_pos": "above",
+        "form_title_heading_level": "3",
+        "add_submit": 1,
+        "currency": "",
+        "unique_field_error": "A form with this value has already been submitted.",
+        "logged_in": false,
+        "not_logged_in_msg": "",
+        "sub_limit_msg": "The form has reached its submission limit.",
+        "calculations": [],
+        "formContentData": ["firstname", "lastname", "html_field_tags", "html_querystring_only", "html_mixed_tags", "submit"],
+        "objectDomain": "display",
+        "drawerDisabled": false
+    },
+    "fields": [
+        {
+            "objectType": "Field",
+            "objectDomain": "fields",
+            "editActive": false,
+            "idAttribute": "id",
+            "type": "textbox",
+            "label": "First Name",
+            "key": "firstname",
+            "label_pos": "default",
+            "required": 0,
+            "placeholder": "",
+            "manual_key": true,
+            "admin_label": "",
+            "help_text": ""
+        },
+        {
+            "objectType": "Field",
+            "objectDomain": "fields",
+            "editActive": false,
+            "idAttribute": "id",
+            "type": "textbox",
+            "label": "Last Name",
+            "key": "lastname",
+            "label_pos": "default",
+            "required": 0,
+            "placeholder": "",
+            "manual_key": true,
+            "admin_label": "",
+            "help_text": ""
+        },
+        {
+            "objectType": "Field",
+            "objectDomain": "fields",
+            "editActive": false,
+            "idAttribute": "id",
+            "type": "html",
+            "label": "Field Merge Tags",
+            "key": "html_field_tags",
+            "label_pos": "hidden",
+            "manual_key": true,
+            "default": "<p>Hello, <span id=\"greeting-name\">{field:firstname} {field:lastname}</span>!</p>\n<p><a id=\"profile-link\" href=\"https://example.com/?fname={field:firstname}&lname={field:lastname}\">View Profile</a></p>"
+        },
+        {
+            "objectType": "Field",
+            "objectDomain": "fields",
+            "editActive": false,
+            "idAttribute": "id",
+            "type": "html",
+            "label": "Querystring Only",
+            "key": "html_querystring_only",
+            "label_pos": "hidden",
+            "manual_key": true,
+            "default": "<p><a id=\"ref-link\" href=\"https://example.com/page?ref={querystring:ref}\">Referred Link</a></p>"
+        },
+        {
+            "objectType": "Field",
+            "objectDomain": "fields",
+            "editActive": false,
+            "idAttribute": "id",
+            "type": "html",
+            "label": "Mixed Tags",
+            "key": "html_mixed_tags",
+            "label_pos": "hidden",
+            "manual_key": true,
+            "default": "<p>Hi <span id=\"mixed-greeting\">{field:firstname}</span>, <a id=\"mixed-link\" href=\"https://example.com/?user={field:firstname}&src={querystring:ref}\">click here</a></p>"
+        },
+        {
+            "objectType": "Field",
+            "objectDomain": "fields",
+            "editActive": false,
+            "order": 9999,
+            "idAttribute": "id",
+            "type": "submit",
+            "label": "Submit",
+            "processing_label": "Processing",
+            "container_class": "",
+            "element_class": "",
+            "key": "submit",
+            "admin_label": ""
+        }
+    ],
+    "actions": [
+        {
+            "type": "save",
+            "active": "1",
+            "label": "Save",
+            "objectType": "Action",
+            "objectDomain": "actions",
+            "editActive": "",
+            "order": "1",
+            "fields-save-toggle": "save_all",
+            "exception_fields": [],
+            "set_subs_to_expire": "0",
+            "subs_expire_time": "90"
+        },
+        {
+            "type": "successmessage",
+            "active": "1",
+            "label": "Success Message",
+            "objectType": "Action",
+            "objectDomain": "actions",
+            "message": "Your form has been successfully submitted.",
+            "order": "2"
+        }
+    ]
+}

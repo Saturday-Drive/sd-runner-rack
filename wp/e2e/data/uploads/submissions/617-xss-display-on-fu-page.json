@@ -1,0 +1,9 @@
+[
+    {
+        "name":"This field should use an admin label",
+        "email":"test1@test.com",
+        "message":"This is a message",
+        "my_file_upload_key":{"6":"http://localhost/repository/wp-content/uploads/ninja-forms/45//img-srcx-onerroralert1.png"}
+    }
+    
+]

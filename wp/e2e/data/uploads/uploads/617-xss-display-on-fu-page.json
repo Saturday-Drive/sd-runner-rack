@@ -1,0 +1,14 @@
+[
+  {
+    "user_file_name": "<img src=x onerror=alert(12345)>.png",
+    "file_name": "/img-srcx-onerroralert1.png",
+    "file_path": "C:\\wamp324\\www/repository/wp-content/uploads/ninja-forms/45/img-srcx-onerroralert1.png",
+    "file_url": "http://localhost/repository/wp-content/uploads/ninja-forms/45//img-srcx-onerroralert1.png",
+    "upload_location": "mocked",
+    "complete": 0,
+    "upload_id": 6,
+    "custom_path": "",
+    "attachment_id": 0,
+    "sub_id": 0
+  }
+]

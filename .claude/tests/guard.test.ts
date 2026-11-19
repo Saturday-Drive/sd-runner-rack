@@ -12,7 +12,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -232,6 +232,20 @@ test("check-docs: detects breakage, ignores code and external links", () => {
       "[bad](B.md#gone) [missing](C.md) `[code](C.md)` [web](https://x.y/#z)\n```\n[fenced](C.md)\n```\n");
     writeFileSync(join(d, "B.md"), "# Real\n");
     assert.deepEqual(checkDocs(d).map((p) => p.link).sort(), ["B.md#gone", "C.md"]);
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test("check-docs: skips only the imported E2E snapshots (byte-exact copies of other repos)", () => {
+  const d = mkdtempSync(join(tmpdir(), "sdrr-docs-"));
+  try {
+    for (const sub of ["wp/e2e/toolkit/docs", "wp/e2e/data", "wp/e2e/toolkit-notes", "wp"]) mkdirSync(join(d, sub), { recursive: true });
+    writeFileSync(join(d, "wp/e2e/toolkit/docs/A.md"), "[x](gone.md)\n");
+    writeFileSync(join(d, "wp/e2e/data/README.md"), "[x](gone.md)\n");
+    writeFileSync(join(d, "wp/e2e/toolkit-notes/N.md"), "[x](gone.md)\n");
+    writeFileSync(join(d, "wp/W.md"), "[x](gone.md)\n");
+    assert.deepEqual(checkDocs(d).map((p) => p.at.split(":")[0]).sort(), ["wp/W.md", "wp/e2e/toolkit-notes/N.md"]);
   } finally {
     rmSync(d, { recursive: true, force: true });
   }

@@ -1,0 +1,26 @@
+[
+    {
+        "test_description":"Paypal submission 1",
+        "test_notes":"This is a successful transaction",
+        "paypal_status":"Completed",
+        "paypal_total":"123.45",
+        "paypal_transaction_id":"a1b2c3d4e5f6"
+    },
+    {
+        "test_description":"Paypal submission 2",
+        "test_notes":"This is an unsuccessful transaction",
+        "paypal_status":"notCompleted"
+    },
+    {
+        "test_description":"Paypal submission 3",
+        "test_notes":"This is a successful transaction using the deprecated keys",
+        "_paypal_status":"Completed",
+        "_paypal_total":"789.01",
+        "_paypal_transaction_id":"f1e2d3c4b5a6"
+    },
+    {
+        "test_description":"Paypal submission 4",
+        "test_notes":"This is an unsuccessful transaction using the deprecated keys",
+        "_paypal_status":"notCompleted"
+    }
+]
