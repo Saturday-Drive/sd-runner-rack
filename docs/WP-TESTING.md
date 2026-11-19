@@ -1,0 +1,116 @@
+# WordPress testing on the rack
+
+**Status: design (2026-11-19). Nothing here is built.** Measurements and upstream facts marked 🔶 are checked before building (M2 on s5, [TEST-PLAN-M2.md](TEST-PLAN-M2.md), or `upstream-fact-checker`).
+
+Goal: fast test runs for Ninja Forms core and its add-ons first, with one setup that works for any WordPress plugin, theme or site. Everything below follows the hard rules: [THREAT-MODEL.md](THREAT-MODEL.md) (above all rule 3, no secrets on the rack), [CACHING.md](CACHING.md) C1–C9 and [USING-THE-RACK.md](USING-THE-RACK.md#3-what-may-run-on-the-rack).
+
+## 1. What the repos do today
+
+From a read-only survey of the org's CI on 2026-11-19 (workflow files and recent runs; no run was triggered).
+
+- **One place to change.** Nearly every repo calls the reusable workflows in `Saturday-Drive/nf-workflows@main`: `unit.yml` (49 callers), `cypress.yml` (47), `central-e2e.yml` (46). They call the composite actions `action-nf-php-test`, `action-nf-js-test`, `action-cypress-tests`, `action-nf-install-toolkit` and `action-nf-central-e2e`, also at `@main`. The runner label `ubuntu-latest-m` (4 cores, 16 GB) is hard-coded in nf-workflows.
+- **PHP unit tests need no WordPress and no database.** Core and every add-on checked use Brain Monkey + Mockery on PHPUnit 9.6 (8.5 in two add-ons). The matrix is PHP 8.0–8.5 (6 jobs). Composer dependencies are all public.
+- **Coverage runs on every PR but is only used after merge.** `action-nf-php-test` sets `coverage: xdebug` and writes clover files on every run; Codecov upload happens only when `event != pull_request`. No coverage gate exists.
+- **JS unit tests:** Jest through `wp-scripts`, Node 20, yarn 1.22 (core and 6 add-ons). The JS job caches `node_modules`.
+- **E2E:** Cypress 14.5.4, headless Chrome, against WordPress started by `@wordpress/env` (Docker). Matrix PHP 8.1–8.5 × WP current / 6.9.7 / 7.0.4, on "ready for review". Add-ons test against the released core zip. Test data comes from the private `nf-e2e-test-data` repo; the specs call `npx wp-env run cli`.
+- **Secrets in test jobs:** `APP_ID` + `APP_PRIVATE_KEY` (an org GitHub App token is minted inside every unit and E2E job), `PAT`, `E2E_TOOLKIT`, `CODECOV_TOKEN`, licence keys and third-party API secrets in add-on E2E.
+- **Sites and themes** run no tests in CI today (site-ninja-forms only checks the Node version; ninjaforms.com has no workflows).
+- **Add-ons:** 106 non-archived. 37 follow the full pattern, 12 a partial one, 7 use old inline workflows (one with `services: mysql:5.7`), 50 have no workflows. zoho-crm, scheduled-exports and trello run their PHP tests twice (a legacy `php.yml` beside `unit.yml`).
+
+### Where the minutes go
+
+| Job | Median | Notes |
+|---|---|---|
+| Core PHP unit, per PHP version | 718 s (30 jobs) | 529–660 s of it is `tests/includes` (2783 tests) under Xdebug coverage. 6 versions per run, 899 s wall per run (12 runs) |
+| Core JS unit | 215 s | 73 s restoring `node_modules`, 39 s Jest |
+| Core E2E, per cell | 1322 s (25 jobs) | One cell: 946 s Cypress (93 specs), 130 s starting WordPress (73 s wp-env), 83 s `yarn install` after a cache miss |
+| Add-on E2E, per cell | 330–670 s | ~4 min fixed setup (toolkit, yarn, wp-env), often more than the tests (66–319 s); yarn cache missed in all 3 logs read |
+| Add-on PHP unit | 14–32 s | PHPUnit itself ~1.5 s |
+
+Volume, last 30 days: core 237 unit runs and 39 E2E runs, roughly 17,900 unit and 4,300 E2E job-minutes a month (estimate from run counts × medians).
+
+**One measurement (2026-11-19, WSL dev box, not s5):** `tests/includes` at ninja-forms `develop` 703aec1, PHP 8.5.4, **no coverage**: 65 s wall, 49 s in tests, 2783 tests, 147 MB peak. No test class takes more than 7 s, so it splits well across processes. The hardware differs from `ubuntu-latest-m`, so this is an order of magnitude, not a like-for-like saving: 🔶 until W4 below runs on s5.
+
+## 2. Design
+
+### 2.1 Two lanes
+
+| | **Rack lane (advisory)** | **Hosted lane (required)** |
+|---|---|---|
+| When | Every same-repo PR push | Every PR (`pull_request`), plus push to `develop`/`main`, nightly, release |
+| PHP unit | The other supported PHP versions, **no coverage**, split across processes | On PRs: one PHP version, no coverage. After merge: full 8.0–8.5 matrix with coverage and Codecov upload |
+| JS unit | Jest | Jest with coverage after merge |
+| E2E | Hosted in v1 (see 2.5) | Full golden matrix |
+| Secrets | **None** (2.2) | As today |
+| Required status check | **Never** | **Yes** |
+
+**The rack lane is advisory: no check that can run on the rack is ever a required status check.** At least one required check on every PR runs only on hosted runners, here the one-version hosted PHPUnit job. Checks that may run on the rack (including through hosted fallback) get names that differ from hosted-only checks, so branch protection can never require a check that might have run on a team machine ([USING-THE-RACK.md](USING-THE-RACK.md#4-things-to-know)). Even so, a PR's hosted cost drops from 6 jobs of ~12 min to one job without coverage.
+
+### 2.2 No secrets on the rack (rule 3)
+
+The rack lane is a **new reusable workflow** in nf-workflows (for example `rack-unit.yml`):
+- **Permissions:** `permissions: {}` at the top level, and `permissions: { contents: read }` on the rack job, so it never gets `id-token` or any write scope, whatever the caller or the org default grants. Only the hosted `pick` job (hosted fallback) asks for `id-token: write`.
+- **No secrets, enforced:** `rack-unit.yml` never references `secrets.*` and has no input meant for a credential (never add a PAT input). A caller could still pass `secrets: inherit`, so the hosted `pick` job, which the rack job `needs:`, fails the run unless the secrets context holds nothing but `github_token` (a `jq` check on `toJSON(secrets)`; running it on hosted is fine). No credentials in org or repo variables either, since `with:` can carry `vars.*`.
+- **Events, enforced by GitHub before a runner is assigned:** the rack job's job-level `if:` allows only `pull_request` from the same repository (`github.event.pull_request.head.repo.full_name == github.repository`) and `push`. `pull_request_target`, `workflow_run`, forks and anything else run on hosted or not at all.
+- **Checkout** with the job's own `GITHUB_TOKEN` and `persist-credentials: false`.
+- **Composer** gets the job's `GITHUB_TOKEN` through `COMPOSER_AUTH` **on the `composer install` step only** (with `--prefer-dist`), never job-wide and never `composer config -g github-oauth…` (which writes it under `COMPOSER_HOME`). It is only there to avoid GitHub's anonymous API rate limit from a home IP. The token is valid until the job ends (24 h at most) and can read the repo only. A repo whose install needs any other token stays hosted.
+- No Codecov upload, no private toolkit, no npm.pkg.github.com.
+
+**nf-workflows becomes part of the rack's trusted base.** Whoever can push to its `main` decides what the rack job runs. So, before the first rack job: branch protection on nf-workflows `main`, CODEOWNERS on `rack-unit.yml` with a rack admin as owner, and every `uses:` inside `rack-unit.yml` (the org's own actions included) pinned to a full commit SHA.
+
+**Runner-group restriction.** The group is restricted to the one exact ref `Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@refs/heads/main` (never a wildcard), plus the exact refs of any other rack workflow already in use (nf-four's, or it loses the rack). 🔶 Two things to check first:
+- that GitHub's workflow restriction accepts a reusable workflow in another repo and applies it to the calling repo's jobs (`upstream-fact-checker`, then a test on the real group);
+- our config check (`packages/shared/src/runner-group.ts`) refuses a restricted workflow outside the group's repositories today. The reviewed change must not add nf-workflows to `repositories`; it allows a workflow repo outside the list only if the watchdog sees it live as a private repo in the org.
+
+### 2.3 The image: a `php` flavor that already has every version
+
+`shivammathur/setup-php` installs PHP with sudo, and jobs have no root, so the rack lane doesn't use it (hosted fallback runs keep using setup-php). The `php` flavor instead ships every version side by side and the workflow picks one by `PATH`:
+- PHP 8.0–8.5, each with the extensions the repos need (mbstring, xml/dom, curl, zip, gd, intl, sodium, mysqli, pdo_mysql, bcmath, sqlite3), plus **pcov and Xdebug installed but off**; `-d pcov.enabled=1` or `-d xdebug.mode=coverage` turns one on. `/opt/php/<ver>/bin/php` links to each. The image test asserts, for every version, that `php -m` lists neither by default (today's `phpdismod … xdebug || true` in `images/flavors.Dockerfile` would fail open).
+- Composer 2 (already pinned), wp-cli (🔶 verify its published signature and checksum, then pin like Composer), Node 22 from the existing pinned fetch with yarn 1 through Corepack as in the `node` flavor (Node 20 is past end of life), git, jq, zip, rsync, svn.
+- Ubuntu 24.04 ships only PHP 8.3. The others come from Ondřej Surý's repository. Its key (🔶 fingerprint `B8DC7E53946656EFBCE4C1DD71DAEAAB4AD4CAB6`, to be confirmed before pinning) goes in `images/keys/` like Composer's, apt preferences let that source supply only `php*` packages, and every build records exact package versions. Its maintainer calls the PPA "unsupported" and says it is moving to `packages.sury.org`. **Switching source (a different key) is a reviewed pin PR. If the pinned source or key disappears, the build fails; it never falls back.** PHP 8.0 and 8.1 get no security fixes: they're acceptable only as test targets inside the sandbox.
+- The image is rebuilt weekly and takes new upstream releases after a 14-day soak, like every flavor.
+
+### 2.4 Speed
+
+1. **No coverage on PRs.** The survey and the measurement above point to Xdebug coverage as most of the 9–11 minutes; 🔶 until measured on s5.
+2. **Split across processes.** The rack job runs the suite as N PHPUnit processes over a split of the test files (paratest, or a small split script in the workflow), N = the slot's CPUs. Brain Monkey tests share no database, so nothing has to be isolated per process.
+3. **Warm Composer and yarn caches.** Restores use entries saved by the hosted `develop` lane with the same key and paths; the rack lane never saves. Cached paths are only `composer config cache-dir` and the yarn cache dir, the same on hosted and in the image, never `vendor/`, `node_modules` or `COMPOSER_HOME` (which can hold an `auth.json` with a token). The save `if:` limits uploads; isolation between PRs comes from GitHub's cache scoping (C1), not from the `if:`. Until the GitHub cache mirror ships (it's off behind a flag), restores come from GitHub over the host's internet, not from local disk. Composer zipballs from GitHub usually have no checksum in `composer.lock`, so unlike yarn (C9) a Composer cache entry is trusted on GitHub's scoping alone.
+4. **Fewer jobs.** Drop the duplicate legacy `php.yml` in zoho-crm, scheduled-exports and trello.
+
+Expected order for core per PR (🔶, to be measured): from 6 hosted jobs of ~12 min to one hosted job of a minute or two plus parallel rack jobs of about a minute each.
+
+### 2.5 E2E and WordPress integration tests
+
+**v1: E2E stays on hosted runners.** Not because of Docker alone: today's E2E needs the org App token (private toolkit and test data), licence keys and third-party API secrets, which rule 3 keeps off the rack. Quick wins on hosted meanwhile: fix the yarn cache key (it missed in every log read) and cache the Cypress binary.
+
+**Later, a `wp` flavor** for E2E and for any plugin, theme or site using WordPress's own test suite (`WP_UnitTestCase`), with no Docker in the job:
+- Everything above, plus MariaDB server run inside the job's container as the job user, socket only (`skip-networking`), data on the job's SSD scratch volume (never tmpfs), with settings for throwaway data (`innodb_flush_log_at_trx_commit=2`, `innodb_doublewrite=OFF`, no binlog). 🔶 that it runs well under gVisor, with native AIO on and off.
+- WordPress core (latest, latest−1, the minimum the repos support) and the `wordpress-develop` test library pinned to a commit SHA, both baked in with our own SHA-256. 🔶 Whether wordpress.org signs release archives (its release page lists only MD5 and SHA-1; core updates have been signature-checked since 5.2) decides whether we can also verify a signature. `install-wp-tests.sh` is not run in jobs: it downloads with no checksum, and it skips the download when `WP_CORE_DIR` and `WP_TESTS_DIR` already exist.
+- A pre-installed database for each baked WP version, copied into place at job start instead of running the installer.
+- A web server for E2E (PHP's built-in server or nginx + php-fpm) bound to 127.0.0.1, and the Cypress binary and a browser pinned by our own SHA-256, or by a signing key where one exists (🔶 Chrome's apt repository).
+- The E2E toolkit already supports an external WordPress (`--skip-wp-env`, `--external-url`, `--wp-cli-prefix`); core's `util-ninja-forms.js` hard-codes `npx wp-env run cli` and would need to call `wp` directly.
+
+Before E2E can move, three things must be decided: how the specs get the private toolkit and test data without a token (published, vendored, or kept hosted), which specs can run without licence keys and SaaS secrets, and whether micro-VMs (if M2 picks them) change the Docker answer.
+
+## 3. Measurements for M2 (s5)
+
+- **W4** becomes core `tests/includes` at the pinned commit on PHP 8.0 and 8.5, three ways: no coverage, pcov, Xdebug; one process vs N processes.
+- **W7 (new, after the `wp` flavor):** MariaDB start + restore of the pre-installed DB, and a small `WP_UnitTestCase` suite, under the chosen runtime, with native AIO on and off.
+- Check that `composer install` from a warm cache with the job's `GITHUB_TOKEN` finishes without rate-limit errors.
+
+## 4. Rollout
+
+1. **Quick win on hosted, no rack needed** (PR to `action-nf-php-test` / nf-workflows): skip coverage on `pull_request`, and fix the E2E yarn cache. Today's hosted minutes drop with no security change.
+2. **This repo:** the multi-version `php` flavor, with tests (version list, every version's extensions, pcov/Xdebug off by default, pinned keys and checksums).
+3. **This repo:** the `pick-runner` action for [hosted fallback](USING-THE-RACK.md#hosted-fallback) (the broker's `/capacity` exists; the action doesn't yet), including the secrets check from 2.2.
+4. **This repo:** the reviewed `runner-group.ts` change for a restricted workflow in another org repo (2.2), with negative tests.
+5. **nf-workflows:** branch protection and CODEOWNERS first, then `rack-unit.yml` (2.2), and the required hosted one-version job on PRs.
+6. **Pilot on ninja-forms core** (already in the runner group). Then add-ons one by one: each goes through the [onboarding checklist](USING-THE-RACK.md#onboarding-checklist-required-before-a-repo-joins) and a reviewed `runner-group.json` PR. Site repos get extra care: that's where deploy secrets live.
+7. **Later:** the `wp` flavor and E2E (2.5).
+
+## 5. Open decisions
+
+1. Which PHP versions run on the rack per PR, and which one is the required hosted check?
+2. Coverage only after merge: acceptable to the team? (Nothing reads PR coverage today.)
+3. The private E2E toolkit and test data on the rack: publish, vendor, or keep E2E hosted.
+4. Who owns `rack-unit.yml` in nf-workflows and reviews its PRs (Nico is no longer on Ninja Forms core).
