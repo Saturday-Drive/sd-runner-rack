@@ -37,9 +37,14 @@ const ALLOWED: ReadonlyArray<readonly [string, RegExp, "app-jwt" | "installation
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/actions/runners/deprecations/\\d+\\.\\d+\\.\\d+$`), "installation"],
   // The daily "is the owner still in the org?" check (needs Members: read on the App).
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/members/[A-Za-z0-9-]{1,39}$`), "installation"],
+  // A person's user token is used for exactly one call: who are you? Membership
+  // and the admin team are then checked with the installation token (Members:
+  // read), so they don't depend on what that user's token can see (team
+  // visibility, org app restrictions). docs.github.com "Permissions required
+  // for GitHub Apps", checked 2026-11-19.
   ["GET", /^\/user$/, "user"],
-  ["GET", new RegExp(`^/user/memberships/orgs/${ORG_SEG}$`), "user"],
-  ["GET", new RegExp(`^/orgs/${ORG_SEG}/teams/${TEAM_SEG}/memberships/[A-Za-z0-9-]{1,39}$`), "user"],
+  ["GET", new RegExp(`^/orgs/${ORG_SEG}/memberships/[A-Za-z0-9-]{1,39}$`), "installation"],
+  ["GET", new RegExp(`^/orgs/${ORG_SEG}/teams/${TEAM_SEG}/memberships/[A-Za-z0-9-]{1,39}$`), "installation"],
 ];
 
 export class GitHubRefused extends Error {}
@@ -77,8 +82,10 @@ export interface GitHubApp {
 export interface GitHubUsers {
   /** Login of the token's user, or null if the token is invalid. */
   login(userToken: string): Promise<string | null>;
-  isOrgMember(userToken: string): Promise<boolean>;
-  isAdmin(userToken: string, login: string): Promise<boolean>;
+  /** Active (not merely invited) org member? Checked with the installation token. */
+  isOrgMember(login: string): Promise<boolean>;
+  /** Active member of the runner-rack-admins team? Checked with the installation token. */
+  isAdmin(login: string): Promise<boolean>;
 }
 
 export interface GitHubOptions {
@@ -265,16 +272,20 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
     return typeof j.login === "string" && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(j.login) ? j.login : null;
   }
 
-  async isOrgMember(userToken: string): Promise<boolean> {
-    const r = await this.call("GET", `/user/memberships/orgs/${ORG_SEG}`, "user", undefined, userToken);
-    if (r.status !== 200) return false; // 403/404: not a member (or the token can't tell): fail closed
+  async isOrgMember(login: string): Promise<boolean> {
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) throw new GitHubRefused("refused: bad login");
+    const r = await this.call("GET", `/orgs/${ORG_SEG}/memberships/${login}`, "installation");
+    if (r.status === 404) return false;
+    if (r.status !== 200) throw new GitHubError(r.status, "refused the org membership lookup");
     const j = (await r.json()) as { state?: unknown };
-    return j.state === "active";
+    return j.state === "active"; // "pending" = invited, not yet a member
   }
 
-  async isAdmin(userToken: string, login: string): Promise<boolean> {
-    const r = await this.call("GET", `/orgs/${ORG_SEG}/teams/${TEAM_SEG}/memberships/${encodeURIComponent(login)}`, "user", undefined, userToken);
-    if (r.status !== 200) return false;
+  async isAdmin(login: string): Promise<boolean> {
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) throw new GitHubRefused("refused: bad login");
+    const r = await this.call("GET", `/orgs/${ORG_SEG}/teams/${TEAM_SEG}/memberships/${login}`, "installation");
+    if (r.status === 404) return false;
+    if (r.status !== 200) throw new GitHubError(r.status, "refused the admin team lookup");
     const j = (await r.json()) as { state?: unknown };
     return j.state === "active";
   }

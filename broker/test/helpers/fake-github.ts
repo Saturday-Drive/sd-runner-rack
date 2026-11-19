@@ -17,7 +17,8 @@
 import { fromBase64Url, isRackRunnerName, utf8 } from "@sdrr/shared";
 
 export interface FakeRunner { id: number; name: string; status: "online" | "offline"; busy: boolean; labels: string[]; runner_group_id: number }
-export interface FakeUser { login: string; member: boolean; admin: boolean }
+/** `invited`: has a pending org invitation (GitHub membership state "pending"), not yet a member. */
+export interface FakeUser { login: string; member: boolean; admin: boolean; invited?: boolean }
 
 export const INSTALLATION_TOKEN = "fake-installation-token-1";
 
@@ -111,20 +112,10 @@ export class FakeGitHub {
       const u = this.user(auth);
       return u ? j(200, { login: u.login }) : j(401, { message: "Bad credentials" });
     }
-    if (path === "/user/memberships/orgs/Saturday-Drive" && method === "GET") {
-      const u = this.user(auth);
-      if (!u) return j(401, { message: "Bad credentials" });
-      return u.member ? j(200, { state: "active", role: "member" }) : j(404, { message: "Not Found" });
-    }
-    if ((m = /^\/orgs\/Saturday-Drive\/teams\/runner-rack-admins\/memberships\/([^/]+)$/.exec(path)) && method === "GET") {
-      const u = this.user(auth);
-      if (!u) return j(401, { message: "Bad credentials" });
-      const target = [...this.users.values()].find((x) => x.login === m![1]);
-      return target?.admin ? j(200, { state: "active", role: "member" }) : j(404, { message: "Not Found" });
-    }
 
     // Installation-token routes.
     if (auth !== `Bearer ${INSTALLATION_TOKEN}`) return this.violation(`installation route without the installation token: ${method} ${path}`);
+    if (this.down) return j(503, { message: "down" });
     const wire = (r: FakeRunner) => ({ ...r, os: "Linux", ephemeral: true, labels: r.labels.map((name) => ({ name })) });
 
     if (path === "/orgs/Saturday-Drive/actions/runners/generate-jitconfig" && method === "POST") {
@@ -155,6 +146,15 @@ export class FakeGitHub {
     }
     if ((m = /^\/orgs\/Saturday-Drive\/actions\/runner-groups\/(\d+)\/repositories$/.exec(path)) && method === "GET") {
       return j(200, { total_count: this.groupRepos.length, repositories: this.groupRepos });
+    }
+    if ((m = /^\/orgs\/Saturday-Drive\/memberships\/([^/]+)$/.exec(path)) && method === "GET") {
+      const u = [...this.users.values()].find((x) => x.login === m![1]);
+      if (!u || !(u.member || u.invited)) return j(404, { message: "Not Found" });
+      return j(200, { state: u.member ? "active" : "pending", role: "member" });
+    }
+    if ((m = /^\/orgs\/Saturday-Drive\/teams\/runner-rack-admins\/memberships\/([^/]+)$/.exec(path)) && method === "GET") {
+      const u = [...this.users.values()].find((x) => x.login === m![1]);
+      return u?.admin ? j(200, { state: "active", role: "member" }) : j(404, { message: "Not Found" });
     }
     if ((m = /^\/orgs\/Saturday-Drive\/members\/([^/]+)$/.exec(path)) && method === "GET") {
       this.memberLookups++;

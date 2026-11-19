@@ -90,19 +90,34 @@ test("errors never carry GitHub's response text or a token", async () => {
   await assert.rejects(client.listRunners(), (e: Error) => !e.message.includes("secret") && !e.message.includes(INSTALLATION_TOKEN));
 });
 
-test("user checks: org membership and admin team, failing closed on any non-200", async () => {
+test("user checks: the user token only proves identity; membership and admin team use the installation token", async () => {
   const { gh, client } = await setup();
   gh.users.set("t1", { login: "alice", member: true, admin: false });
   gh.users.set("t2", { login: "nico", member: true, admin: true });
   gh.users.set("t3", { login: "mallory", member: false, admin: false });
+  gh.users.set("t4", { login: "invitee", member: false, admin: false, invited: true });
   assert.equal(await client.login("t1"), "alice");
   assert.equal(await client.login("nope"), null);
-  assert.equal(await client.isOrgMember("t1"), true);
-  assert.equal(await client.isOrgMember("t3"), false);
-  assert.equal(await client.isOrgMember("nope"), false);
-  assert.equal(await client.isAdmin("t2", "nico"), true);
-  assert.equal(await client.isAdmin("t1", "alice"), false);
-  await assert.rejects(client.isAdmin("t1", "../../x"), GitHubRefused);
+  assert.equal(await client.isOrgMember("alice"), true);
+  assert.equal(await client.isOrgMember("mallory"), false);
+  assert.equal(await client.isOrgMember("invitee"), false, "a pending invitation is not membership");
+  assert.equal(await client.isOrgMember("nobody-here"), false);
+  assert.equal(await client.isAdmin("nico"), true);
+  assert.equal(await client.isAdmin("alice"), false);
+  await assert.rejects(client.isAdmin("../../x"), GitHubRefused);
+  await assert.rejects(client.isOrgMember("a/b"), GitHubRefused);
+  // The fake fails the test on any installation route called without the
+  // installation token, so reaching here proves which token was used.
+  assert.deepEqual(gh.violations, []);
+});
+
+test("user checks: GitHub errors on membership lookups throw (no silent allow, no silent deny)", async () => {
+  const { gh, client } = await setup();
+  gh.users.set("t1", { login: "alice", member: true, admin: true });
+  gh.down = true;
+  // Installation token minting fails while GitHub is down: the lookup throws.
+  await assert.rejects(client.isOrgMember("alice"));
+  await assert.rejects(client.isAdmin("alice"));
 });
 
 test("constructor refuses non-numeric App and installation ids", async () => {

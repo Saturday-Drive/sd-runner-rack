@@ -11,9 +11,17 @@ Org **Settings → Developer settings → GitHub Apps → New GitHub App**.
 | Name | `SD Runner Rack` |
 | Homepage URL | this repo's URL |
 | Webhook | **Off** for v1 (v2 may use `workflow_job` events for autoscaling) |
-| Permissions: Organization → **Self-hosted runners** | **Read and write** |
+| Callback URL | Leave empty: it's ignored when the App uses the device flow |
+| **Enable Device Flow** | **Checked**. `sdrr enroll` signs the owner in with it, and GitHub refuses the device flow until it's enabled |
+| Permissions: Organization → **Self-hosted runners** | **Read and write** (JIT configs, reading the runner group, listing and deleting `sdrr-*` runners) |
+| Permissions: Organization → **Members** | **Read-only** (is this person an active org member, are they in `runner-rack-admins`, is a machine's owner still in the org) |
+| Permissions: Repository → **Metadata** | **Read-only** (whether the group's repos are private) |
 | Every other permission | **No access** |
 | Where can it be installed? | **Only on this account** |
+
+Checked against GitHub's "Permissions required for GitHub Apps" reference on 2026-11-19. Two things to know:
+- **Self-hosted runners: write** also allows runner-group writes, and GitHub can't split it. The rule "the broker never changes the runner group" is therefore enforced by the broker's code (an allowlist of the exact GitHub calls it may make) and by the watchdog, not by the App's permissions. See [THREAT-MODEL.md](THREAT-MODEL.md#remaining-risks-we-accept-for-v1).
+- A person's GitHub sign-in is used for one call only: "who are you?". Membership and the admin team are checked with the App's own token, so they don't depend on what that person's token can see. Whether GitHub answers exactly as documented (for example 404 for a non-member) stays 🔶 until it's run against Saturday-Drive.
 
 Then generate a **private key**. Store it **only** in the broker's secret store. Never commit it, never put it on a rack machine, never paste it in chat.
 
@@ -48,9 +56,9 @@ The GitHub docs confirm that organizations on the **Team plan** can create custo
 
 ## 5. Deploy the broker
 
-Hosting is still an open decision (see [ROADMAP.md](ROADMAP.md)). Whatever runs it needs:
+Decided: a Cloudflare Worker with D1, R2 and a cron trigger (see [ARCHITECTURE.md](ARCHITECTURE.md#broker-implementation-two-options)). The exact deploy steps are in `docs/manual-checklist/m3.md`. It needs:
 
-- Secrets: the App id, installation id, private key and runner group id.
+- Secrets: the App's private key (a Worker secret). Not secret, set in `broker/wrangler.toml` by PR: the App id, installation id, client id and **`GITHUB_ORG_ID`** (`gh api /orgs/Saturday-Drive --jq .id`). Without the org id, `/capacity` refuses every request. The runner group id goes in `config/runner-group.json`.
 - HTTPS only, and nothing else exposed.
 - Storage for the machines table and the audit log.
 - A GitHub team **`runner-rack-admins`**, whose members approve machines (`POST /machines/{id}/approve`).
@@ -72,10 +80,11 @@ Hosting is still an open decision (see [ROADMAP.md](ROADMAP.md)). Whatever runs 
 
 - Branch protection on `main`: PRs required, at least 1 review.
 - The broker deploys only from `main`.
-- CODEOWNERS on `src/agent/`, `src/isolation/` and `broker/`.
+- CODEOWNERS on `packages/agent/`, `packages/isolation/`, `packages/shared/`, `broker/`, `images/`, `.github/` and `config/`.
 
 ## Rotating and revoking
 
 - **App key leaked:** revoke the key in the App settings, generate a new one, and update the broker. Existing runners finish their single job; new JIT requests use the new key.
 - **Machine compromised:** `POST /machines/{id}/revoke`, then delete its runners from the org runner list.
+- **Someone leaves the org:** nothing to do by hand for their machines. Once a day the broker checks each machine's owner; when the owner is no longer an active member, the machine gets no more jobs and is flagged on `GET /machines`. The flag is permanent: the machine must be removed (`sdrr remove`) and, if someone else takes it over, enrolled again by its new owner. Also remove the person from `runner-rack-admins` if they were in it.
 - **Turning the whole rack off:** remove every repo from the runner group. Jobs then stay queued until they time out, so switch the workflows back to hosted runners first.

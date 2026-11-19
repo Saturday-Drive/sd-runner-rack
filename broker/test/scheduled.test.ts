@@ -28,10 +28,11 @@ test("watchdog: alert once when minting stops, once more when it resumes; every 
 
 test("watchdog: GitHub down is a failed verdict (fail closed), and the rack is paused", async () => {
   const w = await World.create();
+  // Enroll first: membership checks now use the installation token too.
+  const m = await w.approved();
   w.gh.down = true;
   const r = await w.tick();
   assert.equal(r.watchdog.ok, false);
-  const m = await w.approved();
   assert.equal((await w.signed(m, "POST", "/jit", { slot: 0 })).status, 503);
 });
 

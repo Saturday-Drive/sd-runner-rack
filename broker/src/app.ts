@@ -204,8 +204,8 @@ export class Broker {
     if (!token) stop(401, "unauthorized", "a GitHub user token is required");
     const login = await this.d.users.login(token!);
     if (!login) stop(401, "unauthorized", "GitHub didn't accept the token");
-    if (!(await this.d.users.isOrgMember(token!))) stop(403, "forbidden", `not an active member of ${ORG}`);
-    if (needAdmin && !(await this.d.users.isAdmin(token!, login!))) stop(403, "forbidden", "rack admins only");
+    if (!(await this.d.users.isOrgMember(login!))) stop(403, "forbidden", `not an active member of ${ORG}`);
+    if (needAdmin && !(await this.d.users.isAdmin(login!))) stop(403, "forbidden", "rack admins only");
     return login!;
   }
 
@@ -277,7 +277,7 @@ export class Broker {
     if (!token) stop(401, "unauthorized", "a GitHub user token is required");
     const login = await this.d.users.login(token!);
     if (!login) stop(401, "unauthorized", "GitHub didn't accept the token");
-    if (!(await this.d.users.isOrgMember(token!))) stop(403, "forbidden", `not an active member of ${ORG}`);
+    if (!(await this.d.users.isOrgMember(login!))) stop(403, "forbidden", `not an active member of ${ORG}`);
     // The token is not used again and is not stored.
     if (!(await this.d.store.consumeEnrollment(enr.id))) stop(404, "not_found", "unknown or expired enrollment");
     await this.d.store.insertMachine({
@@ -419,7 +419,7 @@ export class Broker {
       const login = await this.userAuth(req, false);
       const target = await this.d.store.getMachine(id);
       if (!target) stop(404, "not_found", "no such machine");
-      if (target!.owner.toLowerCase() !== login.toLowerCase() && !(await this.d.users.isAdmin(bearer(req)!, login))) {
+      if (target!.owner.toLowerCase() !== login.toLowerCase() && !(await this.d.users.isAdmin(login))) {
         stop(403, "forbidden", "only the machine's owner or a rack admin may revoke it");
       }
       actor = `user:${login}`;
