@@ -18,7 +18,7 @@ Every cache in this doc must follow all of these. A design that breaks one is re
 | C6 | **Jobs can only reach mirrors on the mirrors' listed ports**, and mirrors can never connect to jobs | Mirrors being used as stepping stones |
 | C7 | **Mirrors are hardened like jobs:** pinned image digests, non-root, read-only root filesystem except their data volume, `--cap-drop ALL`, gVisor, and updates only by reviewed PR | Mirror software bugs becoming persistent footholds |
 | C8 | **Mirrors never store or log job tokens** (`ACTIONS_RUNTIME_TOKEN`, registry credentials) | Token theft from the host disk or logs |
-| C9 | **Integrity checks stay on:** npm/pnpm/yarn lockfile hashes, and Gradle dependency verification where a repo enables it. `sdrr cache purge` wipes every mirror. | A poisoned mirror going unnoticed |
+| C9 | **Integrity checks stay on:** npm/pnpm/yarn lockfile hashes, and Gradle dependency verification where a repo enables it. `sdrr cache purge` wipes every mirror (it first verifies the isolation rules are loaded, and refuses with exit 3 otherwise: it starts mirrors again). | A poisoned mirror going unnoticed |
 
 ## The layers
 

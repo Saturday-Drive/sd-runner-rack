@@ -8,7 +8,7 @@
  *   pause, resume   the root-only pause flag
  *   remove          revoke at the broker, then undo the install manifest
  *   isolate --test  rules check + the FULL discovery self-test
- *   cache purge     wipe and restart every mirror
+ *   cache purge     wipe and restart every mirror (only with the rules loaded)
  *
  * Everything that touches the system goes through sys.machine (machine.ts),
  * so tests run each command against fakes. Errors are thrown and mapped to
@@ -307,6 +307,15 @@ export async function cacheCmd(rest: string[], sys: Sys, io: Out, help: string):
   const m = sys.machine;
   requireRoot(m, "cache purge");
   const c = enrolledConfig(m);
+  // The purge STARTS mirrors again: never without the isolation rules (C4,
+  // C6: lan-deny and the sdrr-svc rules apply to mirrors too). Verified,
+  // never re-applied, with the agent's spec (rulesetSpecNow). Fail closed.
+  const { spec } = await rulesetSpecNow(c, m.exec, at(m, MANIFEST));
+  const rules = await checkRules(m.exec, spec);
+  if (!rules.ok) {
+    throw new GuardRefused(`the isolation rules aren't loaded as generated, so no mirror is (re)started:\n  - ${rules.problems.map((p) => safe(p)).join("\n  - ")}\n` +
+      "Nothing was purged. Check with sudo npx sdrr isolate --test (the agent re-applies the rules before its next job)");
+  }
   // The same purge the agent's quota watchdog uses: each mirror's container
   // and its data volume (sdrr-mirror-<name>-data) go, and the mirrors that
   // may run start again empty. A mirror that isn't there isn't an error

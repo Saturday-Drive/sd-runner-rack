@@ -391,6 +391,30 @@ test("cache purge: usage, root, enrolled; wipes each mirror; uninstalled mirrors
   assert.match(broken.err, /rm-volume failed: Cannot connect/);
 }));
 
+test("cache purge: refused (exit 3, nothing purged or started) unless the isolation rules are loaded as generated", () => withTmp(async (root) => {
+  seed(root);
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok);
+  for (const [why, knobs] of [
+    ["bridge table missing", { listing: { inet: FIXTURE_INET, bridge: "" } }],
+    ["inet table changed", { listing: { inet: FIXTURE_INET.replace(/counter packets \d+ bytes \d+ drop/, "accept"), bridge: FIXTURE_BRIDGE } }],
+  ] as const) {
+    const docker: string[][] = [];
+    const r = await run(["cache", "purge"], root, { knobs, extraExec: (c) => (c.cmd === "docker" ? (docker.push(c.args), {}) : undefined) });
+    assert.equal(r.code, EXIT.refused, `${why}: ${r.err}`);
+    assert.match(r.err, /isolation rules aren't loaded as generated, so no mirror is \(re\)started[\s\S]*Nothing was purged/);
+    assert.deepEqual(docker, [], `${why}: no docker call at all`);
+  }
+  // nft itself failing: refused too.
+  const nftDown = await run(["cache", "purge"], root, { extraExec: (c) => (c.cmd === "nft" && c.args[0] === "list" ? { code: 1, stderr: "Error: No such file or directory" } : c.cmd === "docker" ? {} : undefined) });
+  assert.equal(nftDown.code, EXIT.refused);
+  // Loaded: it goes ahead (and checked the rules first).
+  const ok = await run(["cache", "purge"], root, { extraExec: (c) => (c.cmd === "docker" ? {} : undefined) });
+  assert.equal(ok.code, EXIT.ok, ok.err);
+  const firstDocker = ok.m.exec.calls.findIndex((c) => c.cmd === "docker");
+  const lastNft = ok.m.exec.calls.findLastIndex((c) => c.cmd === "nft" && c.args[0] === "list");
+  assert.ok(lastNft >= 0 && lastNft < firstDocker, "rules verified before any mirror is touched");
+}));
+
 test("every machine command answers --help without touching the machine", () => withTmp(async (root) => {
   for (const argv of [["enroll", "--help"], ["status", "--help"], ["pause", "--help"], ["resume", "--help"], ["remove", "--help"], ["isolate", "--help"], ["cache", "--help"], ["cache", "purge", "--help"]]) {
     const r = await run(argv, root, { uid: () => 1000 });
