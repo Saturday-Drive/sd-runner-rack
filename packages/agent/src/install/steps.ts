@@ -19,7 +19,7 @@ import { at, downloadVerified, fsx, pins, type InstallCtx } from "./ctx.ts";
 import { decideForwardDrop } from "../forward.ts";
 import { IP_FORWARD_KEY, StepFailed, type Manifest, type UndoAction } from "./manifest.ts";
 import { HOST_PACKAGES, RUNTIME_ROOT, gvisorDir, kataDir } from "./pins.ts";
-import { NotRegularFile, readRegularFileNoFollow } from "../safe-read.ts";
+import { NotRegularFile, readRegularFileNoFollow, type RegularFile } from "../safe-read.ts";
 
 export interface InstallInput {
   runtime: RackRuntime;
@@ -41,13 +41,18 @@ export interface InstallInput {
   /** Where the probe files come from (the installed @sdrr/isolation probe dir). */
   probeSource: string;
   /**
-   * The checkout holding packages/{shared,isolation,mirrors,agent}. Enroll
-   * COPIES the agent from here to a root-owned /opt/sdrr/agent/<version>/
-   * (agentCodeStep): the service never runs code from the checkout, which
-   * may sit under /home (unreadable with ProtectHome=yes, and writable by
-   * a non-root user, who would then control what root runs).
+   * Where packages/{shared,isolation,mirrors,agent} come from: on a real
+   * machine, the root-owned snapshot ./setup.sh made of one commit from
+   * git's objects (/opt/sdrr/src/<commit>, marked SNAPSHOT_MARK); in tests
+   * and development, a clean git clone. Enroll COPIES the agent from here
+   * to a root-owned /opt/sdrr/agent/<version>-<hash>/ (agentCodeStep): the
+   * service never runs code from a clone, which may sit under /home
+   * (unreadable with ProtectHome=yes, and writable by a non-root user, who
+   * would then control what root runs).
    */
   agentSource: string;
+  /** Tests only: where the ownership walk above a snapshot stops (default "/"). */
+  agentSourceTop?: string;
   /** The node binary for the unit's ExecStart: absolute, root-owned, outside /home (nodeBinProblems). Its REAL path goes in the unit. */
   nodeBin: string;
   /**
@@ -521,15 +526,17 @@ const TEST_ROOT_NODE_FS: NodeBinFs = {
 
 /** The environment git runs with on the checkout: no system or global config, no prompts, no lock files. */
 const GIT_ENV = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", HOME: "/nonexistent" };
+/** And no hooks or fsmonitor command from the repository's own config (setup.sh's git_owner passes the same). */
+export const GIT_SAFE_ARGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"] as const;
 
 /**
- * `git <args>` in the checkout, AS THE CHECKOUT'S OWNER (setpriv), never
- * as root on a user's repository: its .git/config could name commands
- * (core.fsmonitor, ...) that git runs. Run directly when we already are
- * that user (a root-owned checkout, or tests).
+ * `git <args>` in the checkout, AS THE CHECKOUT'S OWNER (setpriv, no
+ * supplementary groups), never as root on a user's repository: its
+ * .git/config could name commands (core.fsmonitor, ...) that git runs. Run
+ * directly when we already are that user (a root-owned checkout, or tests).
  */
 async function gitInCheckout(ctx: InstallCtx, srcDir: string, owner: { uid: number; gid: number }, args: string[]) {
-  const git = ["git", "-C", srcDir, ...args];
+  const git = ["git", ...GIT_SAFE_ARGS, "-C", srcDir, ...args];
   const argv = owner.uid === process.geteuid?.() ? git : ["setpriv", `--reuid=${owner.uid}`, `--regid=${owner.gid}`, "--clear-groups", "--", ...git];
   return ctx.exec.run(argv[0]!, argv.slice(1), { timeoutMs: 60_000, env: GIT_ENV });
 }
@@ -561,18 +568,79 @@ export async function checkoutCommit(ctx: InstallCtx, srcDir: string, owner: { u
     throw new Error(`${srcDir} has uncommitted changes in the agent's packages or config/rack.json (${dirty.slice(0, 3).map((l) => l.trim()).join(", ")}${dirty.length > 3 ? ", ..." : ""}): ` +
       "root would run code that isn't in any commit. Commit or stash them (git stash -u), or check out a clean main, then run enroll again");
   }
+  // git status can't see a file marked skip-worktree or assume-unchanged: it may
+  // differ from the commit while status stays clean. `ls-files -v` tags them
+  // S (skip-worktree) or in lower case (assume-unchanged): any of them, anywhere, is refused.
+  const lf = await gitInCheckout(ctx, srcDir, owner, ["ls-files", "-v", "-z"]);
+  if (lf.code !== 0) throw new Error(`git ls-files failed in ${srcDir}: ${(lf.stderr || lf.stdout).trim().split("\n")[0] ?? ""}`);
+  const hidden = hiddenFromStatus(lf.stdout);
+  if (hidden.length) {
+    throw new Error(`${srcDir} has files git status can't see (skip-worktree or assume-unchanged: ${hidden.slice(0, 3).join(", ")}${hidden.length > 3 ? ", ..." : ""}): ` +
+      "they may differ from the commit. Clear the flags (git update-index --no-skip-worktree --no-assume-unchanged <file>), then run enroll again");
+  }
   return commit;
 }
 
+/** The paths `git ls-files -v -z` tags as skip-worktree (S) or assume-unchanged (a lower-case tag). */
+export function hiddenFromStatus(lsFilesVZ: string): string[] {
+  return lsFilesVZ.split("\0").filter((e) => e.length > 2 && e[1] === " " && /^[a-zS]$/.test(e[0]!)).map((e) => e.slice(2));
+}
+
 /** A regular file's bytes, opened with O_NOFOLLOW (a symlink fails to open) and checked with fstat on that same descriptor. */
-export function readRegularNoFollow(abs: string): Buffer {
+export function readRegularNoFollow(abs: string, check?: (fstat: { uid: number; mode: number }) => void): Buffer {
   // safe-read.ts: O_NOFOLLOW | O_NONBLOCK (a FIFO planted in the source must not hang enroll), then fstat.
-  try { return readRegularFileNoFollow(abs).data; } catch (e) {
+  // `check` sees the owner and mode of the very descriptor that was read.
+  let f: RegularFile;
+  try { f = readRegularFileNoFollow(abs); } catch (e) {
     if (!(e instanceof NotRegularFile)) throw e;
     if (e.reason === "symlink") throw new Error(`refusing to copy ${abs}: a symlink in the agent's source`);
     if (e.reason === "not-regular") throw new Error(`refusing to copy ${abs}: not a regular file`);
     throw new Error(e.reason === "too-big" ? `refusing to copy ${e.message}` : e.message);
   }
+  check?.(f);
+  return f.data;
+}
+
+/**
+ * setup.sh's marker at the top of the root-owned snapshot it makes of a
+ * commit (setup.sh SNAP_MARK): the commit id, one line.
+ */
+export const SNAPSHOT_MARK = ".sdrr-source-commit";
+
+/** Who must own a snapshot: root, or the test user under a test root. */
+const codeOwner = (ctx: InstallCtx) => (ctx.root ? process.geteuid?.() : 0);
+
+/**
+ * Why `dir` and every directory above it (up to `top`, "/" on a real
+ * machine) aren't root's alone ([] = they are): each must be a real
+ * directory, owned by root and not group- or world-writable. Otherwise
+ * someone else could swap the code root is about to copy.
+ */
+export function rootOnlyPathProblems(ctx: InstallCtx, dir: string, top = "/"): string[] {
+  const owner = codeOwner(ctx);
+  const p: string[] = [];
+  for (let d = dir; ; d = posix.dirname(d)) {
+    const st = lstatSync(d, { throwIfNoEntry: false });
+    if (!st) p.push(`${d} is missing`);
+    else {
+      if (!st.isDirectory()) p.push(`${d} isn't a directory`);
+      if (st.uid !== owner) p.push(`${d} isn't owned by root`);
+      if (st.mode & 0o022) p.push(`${d} is writable by group or others`);
+    }
+    if (d === "/" || d === top) break;
+  }
+  return p;
+}
+
+/**
+ * Root copies the agent from a git clone only under a test root. On a real
+ * machine, root takes it only from the snapshot ./setup.sh made from git's
+ * objects (never from a working tree someone else may control); a clone
+ * there is refused (null = allowed).
+ */
+export function cloneSourceRefusal(ctx: InstallCtx, src: string, euid = process.geteuid?.()): string | null {
+  if (ctx.root || euid !== 0) return null;
+  return `${src} is a git clone, not the root-owned snapshot of a commit (${SNAPSHOT_MARK}): root copies the agent only from the copy ./setup.sh makes from git's objects. Run ./setup.sh (or ./setup.sh update) from your clone, not sudo sdrr from it`;
 }
 
 /** The files to copy, the commit, and the content-addressed directory they go to (the hash covers every byte and the commit). */
@@ -584,7 +652,27 @@ async function collectAgentCode(ctx: InstallCtx, input: InstallInput): Promise<{
   for (const pkg of AGENT_PACKAGES) {
     if (!lstatSync(`${realSrc}/packages/${pkg}/package.json`, { throwIfNoEntry: false })) throw new Error(`${input.agentSource} has no packages/${pkg}: not an sd-runner-rack checkout`);
   }
-  const commit = await checkoutCommit(ctx, realSrc, srcSt);
+  // Two kinds of source. (1) setup.sh's snapshot: root-owned, made from git's
+  // objects, the commit in its marker; every directory and file must be
+  // root's alone. (2) A git clone (tests, development): clean in what is
+  // copied, nothing hidden from git status, never as root on a real machine.
+  const snapshot = lstatSync(`${realSrc}/${SNAPSHOT_MARK}`, { throwIfNoEntry: false }) !== undefined;
+  const owner = codeOwner(ctx);
+  let commit: string;
+  if (snapshot) {
+    const p = rootOnlyPathProblems(ctx, realSrc, input.agentSourceTop);
+    if (p.length) throw new Error(`the snapshot ${realSrc} isn't root's alone: ${p.join("; ")}`);
+    const mark = readRegularFileNoFollow(`${realSrc}/${SNAPSHOT_MARK}`, 4096);
+    if (mark.uid !== owner || mark.mode & 0o022) throw new Error(`the snapshot's ${SNAPSHOT_MARK} isn't root's alone`);
+    commit = mark.data.toString().trim();
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) throw new Error(`the snapshot's ${SNAPSHOT_MARK} doesn't hold a commit id`);
+  } else {
+    const refusal = cloneSourceRefusal(ctx, realSrc);
+    if (refusal) throw new Error(refusal);
+    commit = await checkoutCommit(ctx, realSrc, srcSt);
+  }
+  const notRootsAlone = (abs: string, st: { uid: number; mode: number }) =>
+    snapshot && (st.uid !== owner || st.mode & 0o022) ? new Error(`refusing to copy ${abs}: in the snapshot but not root's alone (uid ${st.uid}, mode ${(st.mode & 0o7777).toString(8)})`) : null;
   const files: Array<[string, Buffer]> = [];
   const walk = (rel: string) => {
     const abs = `${realSrc}/${rel}`;
@@ -592,6 +680,8 @@ async function collectAgentCode(ctx: InstallCtx, input: InstallInput): Promise<{
     try { st = lstatSync(abs); } catch (e) { throw new Error(`can't read ${abs} (${(e as NodeJS.ErrnoException).code ?? e})`); }
     if (st.isSymbolicLink()) throw new Error(`refusing to copy ${abs}: a symlink in the agent's source`);
     if (st.isDirectory()) {
+      const bad = notRootsAlone(abs, st);
+      if (bad) throw bad;
       let names: string[];
       try { names = readdirSync(abs); } catch (e) { throw new Error(`can't list ${abs} (${(e as NodeJS.ErrnoException).code ?? e})`); }
       // Swapped for a symlink since the lstat? Its real path would differ.
@@ -599,7 +689,8 @@ async function collectAgentCode(ctx: InstallCtx, input: InstallInput): Promise<{
       for (const e of names.sort()) walk(`${rel}/${e}`);
       return;
     }
-    files.push([rel, readRegularNoFollow(abs)]);
+    const data = readRegularNoFollow(abs, (fst) => { const bad = notRootsAlone(abs, fst); if (bad) throw bad; });
+    files.push([rel, data]);
   };
   for (const pkg of AGENT_PACKAGES) {
     for (const part of AGENT_PARTS) if (lstatSync(`${realSrc}/packages/${pkg}/${part}`, { throwIfNoEntry: false })) walk(`packages/${pkg}/${part}`);

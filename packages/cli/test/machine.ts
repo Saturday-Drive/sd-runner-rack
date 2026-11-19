@@ -112,6 +112,7 @@ export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: numb
         if (args.includes("--show-toplevel")) return { code: 0, stdout: `${args[args.indexOf("-C") + 1]}\n`, stderr: "" };
         if (args.includes("rev-parse")) return { code: 0, stdout: `${"c0ffee".repeat(6)}abcd\n`, stderr: "" };
         if (args.includes("status")) return { code: 0, stdout: "", stderr: "" };
+        if (args.includes("ls-files")) return { code: 0, stdout: "", stderr: "" };
         return { code: 1, stdout: "", stderr: "unexpected git" };
       }
       if (cmd === "ctr") {

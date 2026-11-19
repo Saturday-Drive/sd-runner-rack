@@ -21,7 +21,7 @@ import { enrollTurnedOnForwarding, loadManifest } from "../src/install/manifest.
 import { PINS, type Pins } from "../src/install/pins.ts";
 import { applyPlan, removeAll } from "../src/install/run.ts";
 import { removeMachine, rulesRemovalProblems } from "../src/ops.ts";
-import { INSTALL_STEPS, agentCodeDirProblems, agentCodeStep, agentStep, checkoutCommit, engineConfigProblems, installedAgentDir, nodeBinProblems, readRegularNoFollow, type InstallInput, type NodeBinFs } from "../src/install/steps.ts";
+import { INSTALL_STEPS, SNAPSHOT_MARK, agentCodeDirProblems, agentCodeStep, agentStep, checkoutCommit, cloneSourceRefusal, engineConfigProblems, hiddenFromStatus, installedAgentDir, nodeBinProblems, readRegularNoFollow, type InstallInput, type NodeBinFs } from "../src/install/steps.ts";
 import { StepFailed } from "../src/install/manifest.ts";
 import { realExec } from "../src/sys.ts";
 import { spawnSync } from "node:child_process";
@@ -65,6 +65,8 @@ interface SysState {
   /** The checkout's HEAD (default "a" x 40) and `git status --porcelain` output (default clean). */
   gitHead?: string;
   gitStatus?: string;
+  /** `git ls-files -v -z` output (default: nothing hidden from status). */
+  gitLsFiles?: string;
   /** chown calls ("owner path"), recorded by the fake. */
   chowns?: string[];
 }
@@ -142,6 +144,7 @@ function fakeUbuntu(root: string, s: SysState) {
         if (a.includes("--show-toplevel")) return { stdout: `${a[a.indexOf("-C") + 1]}\n` };
         if (a.includes("rev-parse")) return { stdout: `${s.gitHead ?? "a".repeat(40)}\n` };
         if (a.includes("status")) return { stdout: s.gitStatus ?? "" };
+        if (a.includes("ls-files")) return { stdout: s.gitLsFiles ?? "" };
         return { code: 1, stderr: `unexpected git ${a.join(" ")}` };
       case "ctr":
         if (a.join(" ") === "--namespace sdrr containers list --quiet") return { stdout: (s.containers ?? []).map((x) => `${x}\n`).join("") };
@@ -827,14 +830,14 @@ test("agent code: git runs as the checkout's owner via setpriv when that isn't u
   assert.equal(await checkoutCommit(ctx, "/home/nico/sd-runner-rack", { uid: 4242, gid: 4343 }), "b".repeat(40));
   for (const c of exec.calls) {
     assert.equal(c.cmd, "setpriv");
-    assert.deepEqual(c.args.slice(0, 6), ["--reuid=4242", "--regid=4343", "--clear-groups", "--", "git", "-C"]);
+    assert.deepEqual(c.args.slice(0, 10), ["--reuid=4242", "--regid=4343", "--clear-groups", "--", "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C"]);
     assert.equal(c.opts?.env?.GIT_CONFIG_NOSYSTEM, "1");
     assert.equal(c.opts?.env?.GIT_CONFIG_GLOBAL, "/dev/null");
   }
   // Our own checkout: git directly.
   const mine = fakeExec(fakeGit);
   await checkoutCommit({ ...ctx, exec: mine }, "/srv/x", { uid: process.geteuid!(), gid: 0 });
-  assert.ok(mine.calls.every((c) => c.cmd === "git"));
+  assert.ok(mine.calls.every((c) => c.cmd === "git" && c.args.join(" ").startsWith("-c core.hooksPath=/dev/null -c core.fsmonitor=false -C ")), "no hooks or fsmonitor either way");
   // A HEAD that isn't a commit id, or git failing: refused.
   await assert.rejects(checkoutCommit({ ...ctx, exec: fakeExec((c) => (c.args.includes("--verify") ? { stdout: "HEAD\n" } : fakeGit(c))) }, "/srv/x", { uid: 1, gid: 1 }), /isn't a git checkout/);
   await assert.rejects(checkoutCommit({ ...ctx, exec: fakeExec((c) => (c.args.includes("status") ? { code: 128, stderr: "fatal: x" } : fakeGit(c))) }, "/srv/x", { uid: 1, gid: 1 }), /git status failed/);
@@ -843,6 +846,85 @@ test("agent code: git runs as the checkout's owner via setpriv when that isn't u
   // The dirty check covers exactly what is copied, ignored files included.
   const st = exec.calls.find((c) => c.args.includes("status"))!;
   assert.ok(st.args.includes("--ignored=matching") && st.args.includes("packages/agent/src") && st.args.includes("packages/isolation/probe"));
+});
+
+test("agent code: a clone with a file hidden from git status (skip-worktree or assume-unchanged), anywhere, is refused (real git)", () => withTmp(async (root) => {
+  const src = fakeCheckout(join(root, "src"), true);
+  mkdirSync(join(root, "sys", "opt/sdrr"), { recursive: true });
+  const ctx = realCtx(join(root, "sys"));
+  const git = (...a: string[]) => assert.equal(spawnSync("git", ["-C", src, ...a]).status, 0, a.join(" "));
+  // skip-worktree, then a change root would copy: git status stays clean.
+  git("update-index", "--skip-worktree", "packages/agent/src/main.ts");
+  writeFileSync(join(src, "packages/agent/src/main.ts"), "// not in any commit\n");
+  assert.equal(spawnSync("git", ["-C", src, "status", "--porcelain"], { encoding: "utf8" }).stdout, "", "status can't see it");
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /git status can't see \(skip-worktree or assume-unchanged: packages\/agent\/src\/main\.ts\)/);
+  git("update-index", "--no-skip-worktree", "packages/agent/src/main.ts");
+  git("checkout", "--", ".");
+  // assume-unchanged on a file outside the copied packages: still refused (anywhere in the clone).
+  writeFileSync(join(src, "README.md"), "x\n");
+  git("add", "README.md");
+  git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "readme");
+  git("update-index", "--assume-unchanged", "README.md");
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /skip-worktree or assume-unchanged: README\.md/);
+  git("update-index", "--no-assume-unchanged", "README.md");
+  await agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0());
+}));
+
+test("hiddenFromStatus: only S and lower-case tags of `git ls-files -v -z`", () => {
+  assert.deepEqual(hiddenFromStatus("H a\0S b c\0h d\0s e\0M f\0C g\0"), ["b c", "d", "e"]);
+  assert.deepEqual(hiddenFromStatus(""), []);
+});
+
+/** setup.sh's snapshot of a commit, as the test user owns it: the four packages, no .git, the marker. */
+function fakeSnapshot(dir: string, commit = "d".repeat(40)): string {
+  fakeCheckout(dir);
+  writeFileSync(join(dir, SNAPSHOT_MARK), `${commit}\n`);
+  assert.equal(spawnSync("chmod", ["-R", "go-w", dir]).status, 0);
+  return dir;
+}
+
+test("agent code from setup.sh's snapshot: the marker's commit, no git at all, and only if every directory and file is root's alone (negative cases)", () => withTmp(async (root) => {
+  const sys = join(root, "sys");
+  mkdirSync(join(sys, "opt/sdrr"), { recursive: true });
+  const exec = fakeExec();
+  const ctx: InstallCtx = { exec, root: sys, log: quietLog(), now: () => new Date("2026-11-19T10:00:00Z") };
+  const snapIn = (name: string, commit?: string) => fakeSnapshot(join(root, "snaps", name), commit);
+  mkdirSync(join(root, "snaps"), { mode: 0o755 });
+  const input = (src: string) => ({ ...INPUT(), agentSource: src, agentSourceTop: root });
+  // Good: copied, COMMIT is the marker's, git never ran.
+  const undo = await agentCodeStep.apply(ctx, input(snapIn("ok")), m0());
+  assert.equal(readFileSync(join(sys, (undo[0] as { path: string }).path, "COMMIT"), "utf8"), `${"d".repeat(40)}\n`);
+  assert.ok(!exec.calls.some((c) => c.cmd === "git" || c.cmd === "setpriv"), JSON.stringify(exec.calls));
+  // A marker that isn't a commit id.
+  await assert.rejects(agentCodeStep.apply(ctx, input(snapIn("badmark", "main")), m0()), /doesn't hold a commit id/);
+  // A group-writable file inside.
+  const f = snapIn("gwfile");
+  chmodSync(join(f, "packages/shared/src/index.ts"), 0o664);
+  await assert.rejects(agentCodeStep.apply(ctx, input(f), m0()), /refusing to copy .*shared\/src\/index\.ts: in the snapshot but not root's alone \(uid \d+, mode 664\)/);
+  // A world-writable directory inside.
+  const d = snapIn("wwdir");
+  chmodSync(join(d, "packages/mirrors/src"), 0o777);
+  await assert.rejects(agentCodeStep.apply(ctx, input(d), m0()), /mirrors\/src: in the snapshot but not root's alone/);
+  // The snapshot itself, or a directory above it, writable by others.
+  const s = snapIn("gwtop");
+  chmodSync(s, 0o775);
+  await assert.rejects(agentCodeStep.apply(ctx, input(s), m0()), /isn't root's alone: .*gwtop is writable by group or others/);
+  chmodSync(s, 0o755);
+  chmodSync(join(root, "snaps"), 0o777);
+  await assert.rejects(agentCodeStep.apply(ctx, input(s), m0()), /snaps is writable by group or others/);
+  chmodSync(join(root, "snaps"), 0o755);
+  // A marker that is a symlink.
+  const l = snapIn("linkmark");
+  rmSync(join(l, SNAPSHOT_MARK));
+  symlinkSync(join(f, SNAPSHOT_MARK), join(l, SNAPSHOT_MARK));
+  await assert.rejects(agentCodeStep.apply(ctx, input(l), m0()), /is a symlink/);
+}));
+
+test("agent code: root on a real machine never copies from a git clone (only from setup.sh's snapshot); tests and non-root may", () => {
+  const real: InstallCtx = { exec: fakeExec(), root: "", log: quietLog(), now: () => new Date() };
+  assert.match(cloneSourceRefusal(real, "/home/nico/sd-runner-rack", 0) ?? "", /is a git clone, not the root-owned snapshot of a commit .*Run \.\/setup\.sh/);
+  assert.equal(cloneSourceRefusal(real, "/home/nico/sd-runner-rack", 1000), null);
+  assert.equal(cloneSourceRefusal({ ...real, root: "/tmp/test-root" }, "/home/nico/sd-runner-rack", 0), null);
 });
 
 test("agent code: files are read with O_NOFOLLOW + fstat; a symlink, a FIFO or a directory is refused", () => withTmp((dir) => {
