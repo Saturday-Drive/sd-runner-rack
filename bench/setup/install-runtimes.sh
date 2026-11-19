@@ -39,17 +39,22 @@ umask 022
 # against upstream yourself.
 # ---------------------------------------------------------------------------
 
-# gVisor release 20261102 (published 2026-11-02; the newest release at least
-# two weeks old on 2026-11-18). Since 2026 gVisor ships one tarball holding
-# runsc, containerd-shim-runsc-v1 and a gvisor-bin/ helper directory, instead
+# gVisor release 20261116 (bucket objects created 2026-11-17; the newest
+# release on 2026-11-19). Note: this is younger than the two-week wait the
+# earlier pin (20261102) followed; it was bumped on request on 2026-11-19.
+# Since 2026 gVisor ships one tarball holding runsc,
+# containerd-shim-runsc-v1 and a gvisor-bin/ helper directory, instead
 # of separate binaries (https://gvisor.dev/docs/user_guide/install/).
+# 20261116 adds one helper, gvisor-bin/runsc-netgofer; the rest of the layout
+# is the same as 20261102 (compared with `tar -t` on 2026-11-19).
 # We use the .tar.bz2 so the gVisor-only path doesn't need zstd.
-# Hash verified on 2026-11-18 against both upstream sources:
-#   https://storage.googleapis.com/gvisor/releases/release/20261102/x86_64/gvisor.tar.bz2.sha512
-#   https://github.com/google/gvisor/releases/download/release-20261102.0/SHA512SUMS (gvisor-x86_64.tar.bz2)
-GVISOR_RELEASE="20261102"
+# Hash verified on 2026-11-19 against both upstream sources (they agree, and
+# match a sha512sum of the whole download):
+#   https://storage.googleapis.com/gvisor/releases/release/20261116/x86_64/gvisor.tar.bz2.sha512
+#   https://github.com/google/gvisor/releases/download/release-20261116.0/SHA512SUMS (gvisor-x86_64.tar.bz2)
+GVISOR_RELEASE="20261116"
 GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/x86_64/gvisor.tar.bz2"
-GVISOR_SHA512="2e6671bb2d033b871c5811ab57e16ac570988b0e0054c525f911cfaf191bab3ca4efb08e0a98daa4b9e7d248f9e5776ef2ef2f8a6b82d829646a42924c98bb05"
+GVISOR_SHA512="c87d792d5842efb70c38ee822124cfe0821a547715e7abcf3f2b14997cd02784edaa0b91e238ec5c27a25a1b9e00bf98113398eb62a0778d8d20d4e222f8b0e0"
 
 # Kata Containers 3.32.0 (published 2026-06-22): the last 3.x release.
 # Note: Kata 4.x exists (4.3.1 on 2026-10-21). 4.0 made the Rust runtime the

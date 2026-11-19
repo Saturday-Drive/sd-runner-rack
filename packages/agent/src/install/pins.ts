@@ -24,14 +24,15 @@ export const DOCKER_APT = {
 } as const;
 
 /**
- * gVisor and Kata: the same pins as bench/setup/install-runtimes.sh (hashes
- * verified there on 2026-11-18 against gVisor's .sha512 files and GitHub's
- * release-asset digest for Kata). x86_64 only for now.
+ * gVisor and Kata: the same pins as bench/setup/install-runtimes.sh (gVisor's
+ * hash verified on 2026-11-19 against its .sha512 file and GitHub's
+ * SHA512SUMS; Kata's on 2026-11-18 against GitHub's release-asset digest).
+ * test/pins.test.ts checks the two files agree. x86_64 only for now.
  */
 export const GVISOR = {
-  release: "20261102",
-  url: "https://storage.googleapis.com/gvisor/releases/release/20261102/x86_64/gvisor.tar.bz2",
-  sha512: "2e6671bb2d033b871c5811ab57e16ac570988b0e0054c525f911cfaf191bab3ca4efb08e0a98daa4b9e7d248f9e5776ef2ef2f8a6b82d829646a42924c98bb05",
+  release: "20261116",
+  url: "https://storage.googleapis.com/gvisor/releases/release/20261116/x86_64/gvisor.tar.bz2",
+  sha512: "c87d792d5842efb70c38ee822124cfe0821a547715e7abcf3f2b14997cd02784edaa0b91e238ec5c27a25a1b9e00bf98113398eb62a0778d8d20d4e222f8b0e0",
 } as const;
 
 export const KATA = {
