@@ -1,0 +1,14 @@
+## Profile 618c64e1e795: 13th Gen Intel(R) Core(TM) i7-13800H, 20 threads, 7.7 GiB, hdd, ethernet
+
+| Runtime | W6 self-test | Isolation | Peak host memory (max over W1/W2 medians) | Eligible |
+|---|---|---|---|---|
+| runc (reference) | fail: tcp:host_lan_ip, tcp:sandbox_gateway, ping_sweep, traceroute, kernel_identity, dns_other_resolver | none | — | no |
+
+| Workload | Cache | Runtime | Runs ok/total | Median total | Min–max | vs runc | Median phases |
+|---|---|---|---|---|---|---|---|
+| W4 | C0 | runc | 1/1 | 194s | 194s–194s | — | checkout 1.2s, install 6.8s, lint 26.0s, test 159s |
+| W5 | - | runc | 3/3 | 2.0s | 1.8s–2.2s | — | runner_boot_s 0.6s, start_to_ready_s 0.8s, teardown_s 0.6s |
+
+**Decision rule (fully warm W1 + W2):**
+- no eligible runtime with fully warm W1 results yet
+

@@ -1,0 +1,28 @@
+# apt preferences for Ondřej Surý's PHP PPA (images/apt/ondrej-php.sources).
+# The PPA may supply ONLY the packages named in the first record. The second
+# record pins everything else it carries to -1, so apt never installs it: not
+# PHP 8.3 itself (that comes from Ubuntu) and none of its libraries.
+#
+#   - PHP 8.0, 8.1, 8.2, 8.4, 8.5: the CLI and exactly the extensions the repos
+#     need (docs/WP-TESTING.md 2.3). php8.X-cli depends on -readline and, up to
+#     8.4, -opcache (8.5 builds opcache in and has no -opcache package).
+#   - php8.3-xdebug, php8.3-pcov: Ubuntu's php-xdebug and php-pcov can't sit
+#     beside the PPA's (php8.X-xdebug "Breaks: php-xdebug (<< 3.5.3~)",
+#     php8.X-pcov "Breaks: php-pcov (<< 1.0.12~)"), so all six versions take
+#     Xdebug and pcov from here.
+#   - php-common: php8.4-common and php8.5-common depend on
+#     "php-common (>= 2:95~)"; Ubuntu 24.04 has 2:93ubuntu2.
+#
+# Pinned by the release's Origin field (from its signed InRelease), not by
+# host: ppa.launchpadcontent.net also serves the other PPA the runner image
+# already ships. After the install, images/php-setup.sh fails the build if any
+# installed package carries a PPA version and isn't in this list.
+# packages/mirrors/test/php-flavor.test.ts checks this file against
+# PHP_VERSIONS in images/flavors.Dockerfile.
+Package: php-common php8.0-cli php8.0-common php8.0-opcache php8.0-readline php8.0-mbstring php8.0-xml php8.0-curl php8.0-zip php8.0-gd php8.0-intl php8.0-mysql php8.0-sqlite3 php8.0-bcmath php8.0-pcov php8.0-xdebug php8.1-cli php8.1-common php8.1-opcache php8.1-readline php8.1-mbstring php8.1-xml php8.1-curl php8.1-zip php8.1-gd php8.1-intl php8.1-mysql php8.1-sqlite3 php8.1-bcmath php8.1-pcov php8.1-xdebug php8.2-cli php8.2-common php8.2-opcache php8.2-readline php8.2-mbstring php8.2-xml php8.2-curl php8.2-zip php8.2-gd php8.2-intl php8.2-mysql php8.2-sqlite3 php8.2-bcmath php8.2-pcov php8.2-xdebug php8.3-pcov php8.3-xdebug php8.4-cli php8.4-common php8.4-opcache php8.4-readline php8.4-mbstring php8.4-xml php8.4-curl php8.4-zip php8.4-gd php8.4-intl php8.4-mysql php8.4-sqlite3 php8.4-bcmath php8.4-pcov php8.4-xdebug php8.5-cli php8.5-common php8.5-readline php8.5-mbstring php8.5-xml php8.5-curl php8.5-zip php8.5-gd php8.5-intl php8.5-mysql php8.5-sqlite3 php8.5-bcmath php8.5-pcov php8.5-xdebug
+Pin: release o=LP-PPA-ondrej-php
+Pin-Priority: 500
+
+Package: *
+Pin: release o=LP-PPA-ondrej-php
+Pin-Priority: -1

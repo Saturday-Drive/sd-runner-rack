@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "profile_id": "618c64e1e795",
+  "profile": {
+    "hostname": "dev-box",
+    "cpu": {
+      "model": "13th Gen Intel(R) Core(TM) i7-13800H",
+      "arch": "x86_64",
+      "threads": 20,
+      "threads_per_core": 2,
+      "max_mhz": "",
+      "x86_level": "v3",
+      "virtualization": true
+    },
+    "ram_gib": 7.7,
+    "swap_gib": 2.0,
+    "disk": {
+      "path": "/home/dev/sdrr-bench",
+      "source": "/dev/sdd",
+      "fstype": "ext4",
+      "model": "Virtual Disk",
+      "transport": null,
+      "kind": "hdd"
+    },
+    "net": {
+      "iface": "eth0",
+      "type": "ethernet",
+      "link_mbps": 10000.0,
+      "github_download_mbps": 69.0
+    },
+    "software": {
+      "kernel": "6.18.58.1-microsoft-standard-WSL2",
+      "os": "Ubuntu 26.04.1 LTS",
+      "docker": "29.8.2",
+      "runsc": null,
+      "kata": null
+    },
+    "power": {
+      "on_ac": true,
+      "governor": null
+    },
+    "profile_id": "618c64e1e795"
+  },
+  "isolation": "none",
+  "session": "wsl-dev",
+  "reference_runtimes": [
+    "runc"
+  ],
+  "runtime": "runc",
+  "runtime_docker": "runc",
+  "runtime_flags": "",
+  "cache_state": "-",
+  "scratch": "ssd-dir",
+  "workload": "W5",
+  "workload_title": "Start-up: container ready, runner process boot, teardown",
+  "workload_commit": null,
+  "run": 1,
+  "started_at": "2026-11-18T23:00:54",
+  "link_mbps": 10000.0,
+  "status": "ok",
+  "phases": {
+    "start_to_ready_s": 0.826,
+    "runner_boot_s": 0.726,
+    "teardown_s": 0.675
+  },
+  "total_s": 2.227
+}

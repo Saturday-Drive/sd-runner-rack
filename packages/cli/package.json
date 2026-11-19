@@ -1,0 +1,24 @@
+{
+  "name": "@sdrr/cli",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The sdrr command a person runs: doctor, scan, enroll, status, pause, resume, remove, isolate --test, cache purge. Scan and enroll refuse to run without a TTY or inside CI (THREAT-MODEL rule 6).",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "sdrr": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@sdrr/agent": "0.0.0",
+    "@sdrr/isolation": "0.0.0",
+    "@sdrr/mirrors": "0.0.0",
+    "@sdrr/scanner": "0.0.0",
+    "@sdrr/shared": "0.0.0"
+  }
+}

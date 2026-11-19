@@ -1,0 +1,17 @@
+{
+  "name": "@sdrr/isolation",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Layer-1 network isolation (nftables inet sdrr for sdrr0 / sdrr-svc), the hardened job-container spec, the rack Docker Engine settings, and the discovery self-test (sdrr isolate --test). Grows out of bench/isolation and bench/container/selftest.ts.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@sdrr/shared": "0.0.0"
+  }
+}

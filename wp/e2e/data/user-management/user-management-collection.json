@@ -1,0 +1,13 @@
+{
+  "id": "user-management",
+  "label": "User Management",
+  "tests": {
+    "205-password-update": {
+      "id": "205-password-update",
+      "label": "Update password",
+      "description": "Update profile must update password on request",
+      "form-import-filename": "205-password-update",
+      "submissions-import-filename": ""
+    }
+  }
+}

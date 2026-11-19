@@ -1,0 +1,13 @@
+[
+  {
+      "test_description":"This field should use an admin label",
+      "test_notes":"This field should NOT have an admin label",
+      "listselect_many_options":["changes"]
+  },
+  {
+      "test_description":"This field should use an admin label 1",
+      "test_notes":"This field should NOT have an admin label 1",
+      "listselect_many_options":["home"]
+  }
+  
+]

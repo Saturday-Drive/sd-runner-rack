@@ -1,57 +1,117 @@
 # Adding a machine to the rack
 
-> **Planned interface.** None of these commands exist yet. This doc is the spec they'll be built against.
+> **Built, not yet run on a real machine.** Every command below is implemented and tested against fakes (no real install, nft or Docker yet; see [MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md)). Setup also needs `config/rack.json` published, which a rack admin does once the broker is deployed and the image digests are pinned (`rack_config_version` above 0): until then setup stops at the enroll step and says so, without changing anything for the rack.
+
+**You set up each machine from that machine.** Clone the repo on it and run `./setup.sh` in a terminal there. Nothing is ever set up from another computer, and no command provisions a machine you aren't sitting at (THREAT-MODEL rule 6). All machines join one rack, in one org, with one rack configuration.
 
 ## Before you start
 
-**v1 accepts Ubuntu 24.04 / 26.04 LTS machines only.** macOS and Windows hosts come in v1.1. Old Macs and PCs can join now by installing Ubuntu; see [HARDWARE.md](HARDWARE.md).
+**v1 accepts Ubuntu 24.04 / 26.04 LTS on x86_64 only.** macOS and Windows hosts come in v1.1. Old Macs and PCs can join now by installing Ubuntu; see [HARDWARE.md](HARDWARE.md).
 
 **Use a spare machine, never your daily laptop.** Jobs run code from many repos. Even with isolation in place, the machine should hold nothing you'd mind losing.
 
 You need only:
 - `sudo` on the machine;
-- **git and Node.js 20+**, to run the engine (a bootstrap script without Node may come later);
+- `git`, and read access to this repo;
 - a GitHub account in the `Saturday-Drive` org.
 
-An admin approves every new machine (step 4).
-
-**`sdrr enroll` installs everything else.** Don't install Docker yourself for the rack. If Docker is already installed, the rack leaves it alone and runs its own separate engine.
+**Setup installs everything else**, Node.js included. Don't install Docker for the rack yourself: if Docker is already installed, the rack leaves it alone and runs its own separate engine.
 
 **Strongly recommended:**
 - **Wired Ethernet.** Wi-Fi drops make jobs fail with "runner lost communication", and `doctor` warns about it.
 - **Your router's guest network**, or a VLAN if your router supports one. See [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md).
 
-## What `sdrr enroll` installs
+## Set it up
 
-Every download comes from the vendor's official source and is checked against a pinned checksum, signature or key fingerprint before use. Everything is recorded, and `sdrr remove` undoes all of it.
-
-- **Docker Engine** from Docker's official apt repo (signing key fingerprint pinned), run as a **separate rack instance** (`sdrr-docker.service`, socket `/run/sdrr/docker.sock`).
-- **The hardened runtime** chosen in M2: gVisor (`runsc`) or a micro-VM runtime.
-- **nftables rules** (table `inet sdrr`) for the `sdrr0` (jobs) and `sdrr-svc` (mirrors) bridges.
-- **The rack image flavors** (pinned digests) and the **cache mirrors** (see [CACHING.md](CACHING.md)).
-- **The `sdrr-agent` systemd service.**
-- **Host hygiene:** unattended-upgrades on, sleep and suspend off, and SSH key-only login (if sshd is installed).
-
-## 1. Get the engine
+On the machine itself, in a terminal:
 
 ```bash
 git clone https://github.com/Saturday-Drive/sd-runner-rack.git
 cd sd-runner-rack
-npm ci
-npm run build
+./setup.sh
 ```
 
-## 2. Check the machine
+`./setup.sh` walks you through five steps, says what each one does, and stops at the first problem with the fix:
+
+1. **Checks.** A person at a real terminal (it refuses without one, and inside CI), Ubuntu 24.04 or 26.04 on x86_64. Then it runs itself again with `sudo`, saying why. Then **the clone**: it must belong to you, and it and every directory above it must be writable only by you or root (group-writable only by your own private group; never world-writable, so not under `/tmp`), with no local changes and nothing hidden from `git status` (`skip-worktree`, `assume-unchanged`). Root then builds a **root-owned snapshot of exactly your HEAD commit** from git's objects in `/opt/sdrr/src/<commit>` (`git archive` runs as you; root unpacks it and checks it hashes to that commit's tree), and runs everything after this from there, never from your clone's files. It shows the commit and how it relates to `origin/main` (as your clone last fetched it); a commit that isn't on `origin/main` is flagged with a WARNING.
+2. **Node.js 22.** If the machine has a system-wide Node 22.18+ that root may run (owned by root, not group- or world-writable, nothing under `/home`), it uses it. Otherwise it installs the pinned Node 22 to `/opt/sdrr/node/<version>`. **The download is verified before use:** `SHASUMS256.txt` must carry a valid signature from a pinned Node.js release key (`images/keys/`), and the tarball's SHA-256 must match both that signed list and the pin in `images/flavors.Dockerfile` (the same Node the job images use). Never `curl | sh`, never a Node from your home folder (nvm): the agent runs as a service that can't read `/home`.
+3. **`sdrr doctor`.** Checks the [hardware requirements](HARDWARE.md), security updates, VT-x/AMD-V, disk room, sleep settings, wired vs Wi-Fi. A `FAIL` line says what to fix; nothing is installed for the rack until it passes.
+4. **`sdrr enroll`**, guided, in numbered steps:
+   1. checks again (root, terminal, not CI, doctor);
+   2. **one plan, one confirmation:** the list of what it will install. You type `yes` (there is no `--yes`);
+   3. installs it (below), recording every change;
+   4. verifies the loaded firewall rules, then runs the **full discovery self-test** in a real job container and shows each check as `PASS` or `FAIL`. The container must not reach or discover your router, your LAN or this machine, must not misuse the mirrors, and must reach GitHub. **It stops here if anything fails.**
+   5. creates this machine's key;
+   6. shows a **GitHub device code** in a box: open the link, sign in, enter the code;
+   7. starts the agent's two services.
+5. **Done.** It prints the machine id, owner, labels, slots, and that the machine is **waiting for a `runner-rack-admins` approval**. It gets no job before that.
+
+**Run it again any time.** If a step failed, fix the cause and run `./setup.sh`: it resumes where it stopped (steps already done are skipped). On a machine that's set up, it says so and shows the status.
+
+## What setup installs
+
+Every download comes from the vendor's official source and is checked against a pinned checksum, signature or key fingerprint before use. Everything is recorded, and `./setup.sh remove` undoes all of it.
+
+- **Node.js 22**, only if no usable system-wide Node is there (step 2), in `/opt/sdrr/node/<version>`, root-owned. Recorded by `setup.sh` itself in `/var/lib/sdrr-setup/manifest`, with `curl`, `gpg`, `gpgv` or `xz-utils` if it had to install them from Ubuntu's archive for the download.
+- **A locked system user, `sdrr-agent`**: a system uid with its own group, no login shell (`/usr/sbin/nologin`), a locked password, no home. Only the agent's network side runs as it. It's never a job's uid (jobs are `61000`/`61001` inside their containers). An existing `sdrr-agent` account is used only if it is exactly that; otherwise enroll stops.
+- **Docker Engine** from Docker's official apt repo (signing key fingerprint pinned), run as a **separate rack instance** (`sdrr-docker.service`, socket `/run/sdrr/docker.sock`). If the machine already has a Docker apt source, enroll uses it only when it's signed (`signed-by`) by a keyring holding exactly Docker's pinned key; otherwise it stops and says how to fix it, and never changes your file.
+- **IPv4 forwarding** (`net.ipv4.ip_forward=1`) for the rack's NAT. If it was off, enroll turns it on and the rack rules drop every forwarded packet that isn't rack traffic, so the machine doesn't start routing for anything else. If it was already on (your own Docker, VMs or a subnet router), your forwarding is left alone. Remove puts the old value back.
+- **The hardened runtime** chosen in M2: gVisor (`runsc`) or a micro-VM runtime.
+- **nftables rules** (table `inet sdrr`) for the `sdrr0` (jobs) and `sdrr-svc` (mirrors) bridges.
+- **The rack image flavors** (pinned digests) and the **cache mirrors** (see [CACHING.md](CACHING.md)).
+- **The agent, as two systemd services** running a **root-owned copy** of the agent's code and of `config/rack.json` in `/opt/sdrr/agent/<version>-<hash>/`, never your clone (see [ARCHITECTURE.md](ARCHITECTURE.md#trust-boundaries)):
+  - `sdrr-agent.service` (root): the firewall rules, the rack engine, the job containers, scratch, the mirrors. It never talks to the broker.
+  - `sdrr-agent-net.service` (the locked `sdrr-agent` user, no capabilities, read-only system): the machine key (`/etc/sdrr-agent/machine.key`, 0600, its own), the broker calls, the status file.
+
+  They talk only over a local socket (`/run/sdrr-agent/agent.sock`) that only root and the `sdrr-agent` group can open. Enroll copies the agent only from `setup.sh`'s root-owned snapshot of one commit (every directory and file in it must be root's alone; a git clone is refused when root runs it on a real machine), and the commit is written to `COMMIT` in the copy. git only ever runs as the clone's owner (no supplementary groups, no system or global config, no hooks), never as root on your repository. Your clone may sit in your home folder, which the services can't read.
+- **The installed entry point, `/usr/local/sbin/sdrr-setup`** (root-owned), and the snapshot it runs: after enroll, `./setup.sh status`, `pause`, `resume`, `test` and `remove` hand over to it (with `sudo` where needed), so day-to-day commands never run your clone's files as root. `./setup.sh update` moves it to the new commit and deletes older snapshots. Recorded in `/var/lib/sdrr-setup/manifest`.
+
+**What this protects, and what it doesn't.** Root runs only a root-owned copy of a commit, so a file changed in your clone (or by anyone who can write to it, which the checks above refuse) never reaches root, and nothing you run day to day executes your clone. `./setup.sh` and `./setup.sh update` themselves are your clone's `setup.sh` running as root (something has to bootstrap the snapshot); so is `./setup.sh remove` when enroll stopped before the installed copy existed. It does **not** protect against someone who controls your account: they control your clone, so they can make a commit there and have it installed by the next `./setup.sh` or `./setup.sh update` you run. That's why the commit and its relation to `origin/main` are printed every time: check them.
+- **Host hygiene:** unattended-upgrades on, sleep and suspend off, and SSH key-only login (if sshd is installed and some account has a key).
+
+**One rack configuration.** `config/rack.json` (reviewed by PR, version and content hash) is the only source of the rack's settings: broker, runtime, images, networks, resolvers, mirrors, limits. This machine's `/etc/sd-runner-rack/agent.json` holds only what is its own (its id and public key, its slot count from the hardware, what enroll recorded about its LAN); any other field in it is refused. The broker gives jobs only to machines on the current `config/rack.json` and at least its `min_agent_version`; any other machine is told it's **outdated** and how to fix it.
+
+## Day to day
 
 ```bash
-npx sdrr doctor
+./setup.sh status     # health, isolation, approval, versions, current jobs (no sudo: reads /run/sdrr-status/status.json, which holds no secrets)
+./setup.sh pause      # finish the current job, then take no more
+./setup.sh resume
+./setup.sh test       # verify the rules and run the full isolation self-test (changes nothing)
+./setup.sh update     # bring this machine to the rack's current version (below)
 ```
 
-This only reads. It checks the [hardware requirements](HARDWARE.md), whether the OS still gets security updates, VT-x/AMD-V, disk room for images and mirrors, sleep settings, and wired vs Wi-Fi, and runs a short benchmark. On macOS or Windows it explains the options (install Ubuntu, or wait for v1.1).
+Once the machine is enrolled, these run the **installed copy** (`/usr/local/sbin/sdrr-setup`, the snapshot of the commit you installed), not your clone: run them without `sudo`, they ask for it themselves. `sudo sdrr-setup <command>` is the same thing from any directory. Each runs the `sdrr` CLI with the verified Node (`sdrr status`, `pause`, `resume`, `isolate --test`). For `sudo sdrr cache purge` (wipe all mirrors and their cached data), use the installed copy too: `sudo <node> /opt/sdrr/src/<commit>/packages/cli/src/index.ts cache purge`, with the verified Node (`/opt/sdrr/node/<version>/bin/node`, or `/usr/bin/node` if setup used the system one); never `sudo` a CLI from your clone. `sdrr doctor` needs no root: `npx sdrr doctor` after `npm ci --ignore-scripts` is fine.
 
-## 3. (Optional) Find candidate machines on your network
+## Updating a machine
 
-From your usual computer:
+When `./setup.sh status` (or a rack admin) says the machine is **OUTDATED**, the broker gives it no jobs until you run:
+
+```bash
+./setup.sh update
+```
+
+It refuses if your clone isn't yours alone (as in step 1), has local changes or files hidden from `git status`, or isn't on `main`. Then, as you (git uses your credentials, never root on your repository): `git fetch` and a **fast-forward only** to `origin/main`. What is enforced is what git in your clone reports: the branch is `main`, your HEAD is an ancestor of the fetched `origin/main`, and afterwards it equals it. That keeps an honest clone on reviewed `main`; it can't stop someone who controls your account from rewriting the clone (see "What this protects" above). Then, as root: a new root-owned snapshot of that commit (shown, with its relation to `origin/main`), and from it (`sdrr update`) a fresh root-owned copy of the agent and `config/rack.json`, the firewall rules re-applied if the rack config changed them and verified, the **full self-test** (if it fails, it stops before restarting anything, and the agent takes no jobs until it passes), then both services restarted, and `/usr/local/sbin/sdrr-setup` moved to the new commit (if anything fails, it stays on the old one). It prints the versions before and after. A change of the rack's runtime or networks can't be applied in place: it says so, and you remove and set up again.
+
+Rack admins see every machine's version, rack-config hash, current/outdated and last-seen time with `sdrr rack` (you sign in to GitHub; org members only, read-only).
+
+## Removing a machine
+
+```bash
+./setup.sh remove
+```
+
+(No `sudo` in front: it asks for it, and runs the installed copy as root, not your clone. If enroll stopped before the installed copy existed, there is none to run: then, as for `./setup.sh` and `./setup.sh update`, your clone's own `setup.sh` is what runs as root, and it makes a root-owned snapshot of your HEAD first, as in step 1.)
+
+First `sdrr remove`: it revokes the machine with the broker and deletes its runners from GitHub, then uninstalls everything enroll installed, replaying the install manifest in reverse: both agent services, the socket directory, the `sdrr-agent` user and group, the machine key, the rack's Docker instance, runtime, images, mirrors and their data, and the firewall rules. **The firewall rules go only once nothing can still run a job:** `sdrr-agent`, `sdrr-agent-net` and `sdrr-docker` must all be stopped (`systemctl is-active`) and the rack's containerd namespace must hold no container (`ctr --namespace sdrr containers list`). If any of that fails, remove keeps the rules and everything installed before them (forwarding, runtime, packages), says why, and exits 1. Then `setup.sh` undoes what it added itself (its Node, the download tools, the snapshots in `/opt/sdrr/src`, `/usr/local/sbin/sdrr-setup`). If `sdrr remove` couldn't finish, Node is kept so you can run remove again once the cause is fixed.
+
+Afterwards, `sdrr doctor` should show nothing left behind. If the broker couldn't be reached, remove still cleans the machine, exits 1, and tells you to ask a rack admin to revoke it.
+
+Exit codes for `setup.sh` and every `sdrr` command: 0 ok, 1 problem found or failed, 2 usage error, 3 refused by a safety guard (no terminal, CI, not root, a clone that isn't yours alone, local changes, enroll stopped before registering).
+
+## (Optional) Find candidate machines on your network
+
+From your usual computer, after `npm ci --ignore-scripts` in a clone:
 
 ```bash
 npx sdrr scan
@@ -59,45 +119,16 @@ npx sdrr scan
 
 - It only reports. It never logs in or changes anything.
 - It works only on your own network, and only when you run it by hand in a terminal.
-- Next to each candidate, it prints the command to run **on** that machine.
-
-## 4. Enroll the machine (on the machine itself)
-
-```bash
-sudo npx sdrr enroll
-```
-
-What happens, in order (it stops at the first failure):
-1. It runs `doctor` again, and shows the list of what it will install. You confirm.
-2. It installs everything above and pulls the images. This takes a while the first time.
-3. It starts a test job container and runs the **discovery self-test** inside it: the container must not reach or discover your router, your LAN or this machine, must not misuse the mirrors, and must reach GitHub.
-4. It shows a code. Open the link, sign in to GitHub and enter the code. The machine then waits for **an admin's approval**, and `sdrr status` shows `pending approval`.
-5. Once approved, the agent starts and keeps one warm runner ready.
-
-## 5. Day to day
-
-```bash
-npx sdrr status          # health, isolation result, approval state, current job, cache sizes
-sudo npx sdrr pause      # finish the current job, then take no more
-sudo npx sdrr resume
-npx sdrr isolate --test  # re-run the full isolation test
-sudo npx sdrr cache purge  # wipe all mirrors and cached data
-```
-
-## 6. Removing a machine
-
-```bash
-sudo npx sdrr remove
-```
-
-This revokes the machine with the broker and deletes its runners from GitHub. It then uninstalls everything enroll installed: the agent, the rack's Docker instance, runtime, images, mirrors and their data, and the firewall rules. Afterwards, `sdrr doctor` should show nothing left behind.
+- Each candidate is then set up **on that machine**, by a person there, with `./setup.sh`.
 
 ## Troubleshooting
 
 | Symptom | First check |
 |---------|-------------|
-| `isolation: FAILED` | Did a VPN or OS update reset the firewall? Run `sdrr isolate --test` for details. |
-| `unhealthy`, no jobs | `sdrr status`. The agent refuses work until isolation passes. |
+| `OUTDATED` in `./setup.sh status` | Run `./setup.sh update`. |
+| `isolation: FAILED` | Did a VPN or OS update reset the firewall? `./setup.sh test` shows each check. |
+| `unhealthy`, no jobs | `./setup.sh status`. The agent refuses work until isolation passes. |
+| "the agent hasn't reported yet" | `systemctl status sdrr-agent sdrr-agent-net`: the network side writes the status file. No network side means no jobs. |
 | `pending approval` | Ask a rack admin. |
 | Jobs fail with "lost communication" | Wi-Fi drops. Use Ethernet. |
 | Jobs stay queued on GitHub | Is the repo in the runner group, and do the `runs-on` labels match (`linux`, `x64` vs `arm64`, `img-*`)? See [USING-THE-RACK.md](USING-THE-RACK.md). |

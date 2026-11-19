@@ -1,0 +1,13 @@
+{
+  "id": "stripe",
+  "label": "Stripe",
+  "tests": {
+    "metabox-display": {
+      "id": "metabox-display",
+      "label": "Ensure metabox displays correctly",
+      "description": "After migrating to the react.js submissions page, the metabox needs a new metabox to display",
+      "form-import-filename": "metabox-display",
+      "submissions-import-filename": "metabox-display"
+    }
+  }
+}

@@ -1,0 +1,94 @@
+---
+name: sdrr-code
+description: Map of sd-runner-rack's v1 code — what each package and directory owns (packages/shared, cli, agent, isolation, scanner, mirrors, broker/, images/, config/, setup.sh, bench/, test/e2e), the trust boundaries between them (root agent vs sdrr-agent-net over the unix socket, broker vs machine keys, the runtime-neutral shared contract), where each hard rule is enforced in code, how to test each area, and the "change X → also update Y" map for code. Load before reading, changing or reviewing any code outside .claude/.
+---
+
+# The v1 code: where things are and what must stay true
+
+v1 is built (PRs #1–#8) and tested in CI against fakes. **Nothing has run on a real machine yet**: GitHub App setup, the broker deploy, publishing `config/rack.json` and every s5 check are Nico's, in order, in `docs/MANUAL-CHECKLIST.md`. Until a step there is done, say "tested against fakes", never "works".
+
+Design source of truth stays in `docs/` (`docs/ARCHITECTURE.md` "Implementation layout", "Trust boundaries", "One rack configuration"). Load `sdrr-rules` before changing anything security-relevant, `sdrr-docs` before editing Markdown.
+
+## Package map
+
+TypeScript (strict, ESM) run directly by Node 22.18+ (type stripping: erasable syntax only), npm workspaces, exact pins in `package-lock.json`, installed with `npm ci --ignore-scripts`.
+
+| Path | Owns | Read first |
+|---|---|---|
+| `packages/shared` | **The contract**: broker API types + strict validators (`api.ts`), machine request signing (`signing.ts`), agent IPC protocol (`ipc.ts`), status file (`agent-status.ts`), rack config hash and standing (`rack-config.ts`), runner-group schema, labels, constants (paths, bridges, `BLOCKED_IPV4`, job uids) | `packages/shared/src/index.ts` |
+| `packages/cli` | The `sdrr` command a person runs; `machine.ts` is its one door to the system (faked in tests) | `packages/cli/README.md` |
+| `packages/agent` | Root `sdrr-agent` (`main.ts`, `agent.ts`, `job.ts`), net side `sdrr-agent-net` (`net-main.ts`), the socket (`ipc.ts`), enroll/remove (`enroll.ts`, `ops.ts`, `install/`) | `packages/agent/src/index.ts` (module map) |
+| `packages/isolation` | nft rules + verifier (`ruleset.ts`), hardened job `docker run` args + checker (`container.ts`), rack engine (`engine.ts`), runtimes (`runtime.ts`), self-test gate (`selftest.ts`) and the in-container probe (`probe/selftest.ts`) | `packages/isolation/README.md` |
+| `packages/mirrors` | Warm-start layers: flavors contract, mirror catalog, sdrr-svc network plan, mirror configs and container args, cache purge, the (off) GitHub cache mirror | `packages/mirrors/README.md` |
+| `packages/scanner` | `sdrr scan` (ported from deviceRack); `guards.ts` refuses without a person | `packages/scanner/src/guards.ts` |
+| `broker/` | Cloudflare Worker + D1 + R2 + 5-min cron. The only holder of the GitHub App key | `broker/README.md` |
+| `images/` | Job image flavors (`flavors.Dockerfile`, `flavors.json`), verified toolchain fetch (`fetch-toolchains.sh`, pinned keys in `images/keys/`), runner pin bumps (`update-runner.sh`), mirror images (`images/mirrors/`) | `.github/workflows/images.yml` |
+| `config/` | `rack.json` (the one rack configuration; version 0 = unpublished), `runner-group.json` (what the watchdog enforces; `group_id: null` = paused), and their tests | `config/rack.test.ts` |
+| `setup.sh` | Per-machine guided setup in bash (Node is verified/installed here, then the CLI). Root runs a root-owned copy of the code, never the working tree | `test-setup.sh` |
+| `test/e2e` | CLI + both agent processes + the real broker in-process, fake GitHub and fake machine | `test/e2e/rack.test.ts` |
+| `bench/` | The M2 benchmark harness (separate from v1 code; `sdrr-bench` skill) | `bench/bench.ts` |
+
+## Trust boundaries (don't blur them)
+
+- **Root agent vs net side.** `sdrr-agent` (root) does nft, the engine, containers, scratch, mirrors; it **never** talks to the broker or parses a broker response, and holds only the machine key's public half (`agent.json`). `sdrr-agent-net` (locked `sdrr-agent` user, no capabilities) holds the machine key and the signed broker client. They meet only on the unix socket (`packages/agent/src/ipc.ts`): the peer proves the machine key on a fresh nonce, every line is validated by `packages/shared/src/ipc.ts`, 64 KiB max, anything off closes the link. **No authenticated net side: no JIT, no job.** The JIT config crosses only this socket, in memory.
+- **Broker vs machines.** The App key exists only in the broker. A machine's Ed25519 key can only sign requests for itself (`/jit`, `/heartbeat`, `/logs`, its own revoke); the broker picks group, name and labels. Every GitHub call goes through the allowlist in `broker/src/github.ts`.
+- **Shared contract stays runtime-neutral.** `packages/shared` runs in Node and in the Worker: no `node:*` imports, no `Buffer`/`process`. `npm run typecheck` checks it a second time with `packages/shared/tsconfig.contract.json` (WebWorker lib, no Node types).
+- **One rack configuration.** `config/rack.json` is the only source of rack settings; `agent.json` holds only machine values (`LOCAL_FIELDS` in `packages/agent/src/config.ts`), and agent and CLI refuse anything else. Broker and machine compare the same content hash; a mismatch is `outdated` (409), not a refusal.
+- **Root runs a root-owned snapshot**, never the checkout under `/home` (unit `ProtectHome`, code under `/opt/sdrr`). Don't add a root path that executes or reads code from the working tree.
+
+## Where each hard rule is enforced
+
+| Rule | Code | Proved by |
+|---|---|---|
+| Never plain runc | `packages/isolation/src/runtime.ts` (`assertRackRuntime`, `isRuncName`); `packages/mirrors/src/container.ts` refuses it too | `packages/isolation/test/engine.test.ts`, `packages/isolation/test/container.test.ts`, `packages/mirrors/test/configs-container.test.ts` |
+| Hardened job container | `jobContainerArgs` + `containerArgsProblems` in `packages/isolation/src/container.ts` (the agent refuses weaker args) | `packages/isolation/test/container.test.ts` |
+| LAN deny, DNS only via rack cache | `packages/isolation/src/ruleset.ts` (`inet sdrr`, `bridge sdrr`, `verifyLoaded`), `BLOCKED_IPV4` in `packages/shared/src/constants.ts` | `packages/isolation/test/ruleset.test.ts`, `packages/isolation/test/blocked-ranges.test.ts` (ties to NETWORK-ISOLATION), `packages/isolation/test/packet.test.ts` (real packets, netns) |
+| Fail closed before every JIT | `preflight` in `packages/agent/src/job.ts` (rules re-applied and verified via `checks.ts`, self-test, disk, image, runner deadline) | `packages/agent/test/job.test.ts`, `packages/agent/test/agent.test.ts` |
+| Self-test gate | `packages/isolation/src/selftest.ts` (`requiredChecks`, `selftestProblems`), probe in `packages/isolation/probe/selftest.ts` | `packages/isolation/test/selftest-gate.test.ts`, `packages/isolation/test/probe.test.ts` |
+| Ephemeral + SSD scratch, never tmpfs | `packages/agent/src/scratch.ts`; `RAM_FS` check in `packages/agent/src/job.ts` | `packages/agent/test/job.test.ts` |
+| Job uids above UID_MAX | `JOB_USER` / `RUNNER_USER` in `packages/shared/src/constants.ts`; images | `packages/shared/test/misc.test.ts`, `packages/mirrors/test/flavors-dockerfiles.test.ts`, `bench/tests/config.test.ts` |
+| Opt-in only (person at a TTY, not CI) | `packages/scanner/src/guards.ts`; enroll preflight in `packages/agent/src/enroll.ts`; `setup.sh` refuses before sudo | `packages/scanner/test/scan.test.ts`, `packages/agent/test/enroll-ops.test.ts`, `test-setup.sh` |
+| Broker never edits the runner group | allowlist in `broker/src/github.ts`; `broker/src/watchdog.ts` stops minting on drift or staleness | `broker/test/github.test.ts`, `broker/test/watchdog-store.test.ts`; `broker/test/helpers/fake-github.ts` flags any group write |
+| No secrets in logs / JIT never on disk | `packages/agent/src/redact.ts`, `packages/agent/src/spool.ts`; server-side redaction in `broker/src/logs.ts` | `packages/agent/test/broker-spool.test.ts`, `packages/agent/test/split.test.ts`, `broker/test/capacity-logs.test.ts` |
+| Pinned downloads, remove undoes enroll | pins in `packages/agent/src/install/pins.ts`; steps + undo actions in `packages/agent/src/install/steps.ts` and `manifest.ts`; `setup.sh` Node via gpgv + SHA-256 from `images/flavors.Dockerfile`; `images/fetch-toolchains.sh` | `packages/agent/test/install.test.ts` (byte-for-byte clean after remove), `packages/agent/test/pins.test.ts`, `test-setup.sh`, `images/test-fetch-toolchains.sh` |
+| Mirrors (C1–C9) | `packages/mirrors/src/` (catalog, configs, container, purge); mirror ports in the ruleset | `packages/mirrors/test/` |
+| Locked net user, socket perms, unit hardening | `packages/agent/src/account.ts`, `packages/agent/src/ipc.ts`, unit text in `packages/agent/src/install/steps.ts` | `packages/agent/test/split.test.ts` |
+
+Tests prove the code against fakes. Each 🔶 in the docs still needs its MANUAL-CHECKLIST step on s5.
+
+## How to test each area
+
+| Area | Command |
+|---|---|
+| Everything CI runs | `npm ci --ignore-scripts && npm run typecheck && npm test`, then the rows below |
+| One workspace | `npm test -w @sdrr/agent` (or `@sdrr/shared`, `@sdrr/cli`, `@sdrr/isolation`, `@sdrr/mirrors`, `@sdrr/scanner`, `@sdrr/broker`) |
+| Config + e2e | `node --test config/*.test.ts` · `node --test test/e2e/*.test.ts` |
+| setup.sh | `bash test-setup.sh` (temp root, fake commands, throwaway key; no root, no network) |
+| Images (offline) | `bash images/test-check-lib.sh`, `bash images/test-fetch-toolchains.sh`, `bash images/test-update-runner.sh`, `bash images/test-php-setup.sh`; `images/test-flavors-runtime.sh` needs built images (CI `images.yml`) |
+| Bench | `node --test bench/tests/*.test.ts`, `bash bench/setup/test-install-runtimes.sh` |
+| Kit + docs | `node --test .claude/tests/*.test.ts`, `node .claude/scripts/check-docs.ts` |
+
+Never root, never the network, never the real Docker in tests: every package has fakes (`packages/agent/test/fakehost.ts`, `packages/cli/test/machine.ts`, `broker/test/helpers/`). `packages/isolation/test/packet.test.ts` needs unprivileged user namespaces and skips without them. A fix gets a test that fails without it; a guard gets a negative case.
+
+## Change map: if you change X, also update Y
+
+| Change | Also update |
+|---|---|
+| Broker API shape (`packages/shared/src/api.ts`) | `broker/src/app.ts`, the agent client (`packages/agent/src/broker.ts`), the CLI if it shows it; ARCHITECTURE "Broker API (draft)" table and `broker/README.md` endpoints; `packages/shared/test/contract.test.ts`, `broker/test/contract.test.ts`, e2e |
+| Anything in `packages/shared` | Keep it runtime-neutral (`npm run typecheck`); bump consumers' exact workspace versions if needed (`config/workspace-deps.test.ts`) |
+| IPC message (`packages/shared/src/ipc.ts`) | both sides in `packages/agent/src/ipc.ts`; `packages/shared/test/rack-ipc.test.ts`, `packages/agent/test/split.test.ts`; ARCHITECTURE "Trust boundaries" |
+| Status file (`packages/shared/src/agent-status.ts`) | writer in `packages/agent/src/state.ts` (the net side writes the file), reader in the CLI `status`; `packages/agent/test/status-contract.test.ts` |
+| Blocked ranges / DNS / bridges | `packages/shared/src/constants.ts`, `packages/isolation/src/ruleset.ts`, the probe; NETWORK-ISOLATION (source), SANDBOX self-test table; `isolation-auditor` |
+| Job container flags / runtime | `packages/isolation/src/container.ts` (args **and** checker), `runtime.ts`, `engine.ts`, pins in `packages/agent/src/install/pins.ts`; SANDBOX (source) |
+| An install step | its undo action (`packages/agent/src/install/manifest.ts`), INSTALL "What sdrr enroll installs", MANUAL-CHECKLIST step 13; `packages/agent/test/install.test.ts` |
+| A pin (apt key, runtime, image digest, Node, runner) | `supply-chain-auditor` / `/pin-check`; Node lives in `images/flavors.Dockerfile` and `setup.sh` reads it from there |
+| A rack setting | `config/rack.json` (bump `rack_config_version`), schema in `packages/shared/src/rack-config.ts` and `packages/agent/src/config.ts`; the broker bundles it at deploy; `config/rack.test.ts`; ARCHITECTURE "One rack configuration" |
+| Runner group expectation | `config/runner-group.json`, `packages/shared/src/runner-group.ts`, `broker/src/watchdog.ts`; ADMIN-SETUP |
+| A GitHub call in the broker | the allowlist in `broker/src/github.ts` and `broker/test/helpers/fake-github.ts`; ARCHITECTURE "Broker hardening". Never a runner-group write |
+| D1 schema | a **new** file in `broker/migrations/` (never edit an applied one), `broker/src/store.ts`; a MANUAL-CHECKLIST step to apply it before deploy |
+| A CLI command | `packages/cli/src/main.ts` / `commands.ts`, `packages/cli/README.md`; `setup.sh` + `test-setup.sh` if exposed there; ARCHITECTURE Components, README, INSTALL |
+| `setup.sh` | `test-setup.sh`; INSTALL; MANUAL-CHECKLIST step 8 and `/s5-setup` |
+| A mirror | `packages/mirrors/src/catalog.ts`, `configs.ts`, `network.ts`, mirror ports in the ruleset; CACHING (source), NETWORK-ISOLATION `sdrr-svc` |
+| Agent version / behaviour machines must have | `packages/agent/package.json` version, `min_agent_version` in `config/rack.json` |
+
+After any code change: run the area's tests, then `/rack-review` before a commit or PR.

@@ -15,7 +15,7 @@ Not in M2: the broker, JIT registration through GitHub, scale-set latency (that'
 
 | Machine | Role | Notes |
 |---------|------|-------|
-| **s5**: Acer Swift SF514-51, i7-7500U (2 cores / 4 threads), 7.1 GiB RAM, Ubuntu 26.04, **Wi-Fi only** | Main old-machine (T1) test box | It currently runs live runners for appNow and deviceRack (as `ghrunner`). **Stop those services during benchmark runs and restart them afterwards** (Nico runs the `sudo` steps on s5). Wi-Fi adds noise to anything network-bound; see Method. |
+| **s5**: Acer Swift SF514-51, i7-7500U (2 cores / 4 threads), 7.1 GiB RAM, Ubuntu 26.04, **Wi-Fi only** | Main old-machine (T1) test box | It currently runs live runners for appNow and deviceRack (as `ghrunner`, possibly moving to one user per repo). **Stop every `actions.runner.*` service during benchmark runs and restart them afterwards** (Nico runs the `sudo` steps on s5). Wi-Fi adds noise to anything network-bound; see Method. |
 | A second T1 machine (ubun-v3, fm-00, or FM after its Ubuntu reinstall) | Checks results hold on different old hardware | Optional, but useful: preferably a desktop with Ethernet and a different CPU generation |
 | A T2/T3 machine (any desktop with 16 GB+ and NVMe, or a rented bare-metal server for a day) | First data point for the server future | Optional in M2; **required before any move to servers** |
 
@@ -23,7 +23,7 @@ Hardware tiers are defined in [PERFORMANCE.md](PERFORMANCE.md#hardware-tiers).
 
 ## Step 0: record the machine's profile (every run)
 
-Every result is tied to a **hardware profile** captured just before the run (`bench/profile.sh`, which later becomes `sdrr doctor --profile`):
+Every result is tied to a **hardware profile** captured just before the run (`node bench/bench.ts profile`, which later becomes `sdrr doctor --profile`):
 
 - **CPU:** model, cores/threads, x86-64 level (v2/v3), base/max clock, VT-x/AMD-V.
 - **Memory and disk:** RAM, swap; disk model and type (NVMe / SATA SSD / HDD), file system, and a short `fio` baseline on the host (4k random read/write and sequential read/write, 30 s each).
@@ -62,14 +62,16 @@ Each workload is a script run **inside** the job container exactly as a job woul
 
 | Id | Workload | Phases timed | Why |
 |----|----------|--------------|-----|
-| **W1** | appNow "Lint, Test & Typecheck" (pinned commit, same commands as its `ci.yml`) | checkout (local clone of a bare mirror), `npm ci`, lint, typecheck, tests | The real JS job. Baselines: hosted ≈ 393 s; s5 bare-metal runner 302–474 s (Oct 2026) |
-| **W2** | appNow Gradle build (the cache-seed tasks, or a smaller agreed subset if a full run is over 45 min) | dependency resolution, compile, tests | Heavy JVM and disk work. On s5 bare metal: about 17–18 min warm vs 40 min cold |
-| **W3** | Disk micro-benchmarks | `git clone` of a pinned large public repo, extracting a 1 GB `node_modules` tarball, `fio` 4k random and sequential **inside** the sandbox | Isolates small-file disk overhead, gVisor's known weak spot |
-| **W4** | PHP: `composer install` + PHPUnit on a pinned repo | install, tests | Saturday Drive is PHP-heavy. Use a volunteered Saturday Drive repo, or a pinned public PHP project until then |
+| **W1** | nf-four `verify (linux)` job from its `.github/workflows/ci.yml` (pinned commit, same commands) | checkout (local clone of a bare mirror), `pnpm install --frozen-lockfile`, format + lint, typecheck, dashboard build, the `check:*` scripts, tests | The real pnpm/Turbo monorepo job. Hosted baseline: 523–758 s, median 687 s (5 `develop` runs on `ubuntu-latest`, 2026-11-18) |
+| **W2** | ninja-forms JS build (`yarn build:all`) + Jest unit tests, as in its `action-nf-js-test` job (pinned commit) | install, build, tests | Webpack build and many small files. Hosted baseline: 198–241 s, median 202 s (5 `develop` runs on `ubuntu-latest-m`, 2026-11-18) |
+| **W3** | Disk micro-benchmarks | local `git clone` of the ninja-forms mirror at its pinned commit, extracting W1's `node_modules` as a tarball, `fio` 4k random and 1 MB sequential **inside** the sandbox, deleting the tree | Isolates small-file disk overhead, gVisor's known weak spot |
+| **W4** | ninja-forms PHP: `composer install`, `composer validate`, lint, PHPUnit with coverage, as in its `action-nf-php-test` job, **one PHP version (8.2)** | install, lint, tests | Saturday Drive is PHP-heavy. Hosted baseline for PHP 8.2: 505–652 s, median 614 s (5 `develop` runs on `ubuntu-latest-m`, 2026-11-18) |
 | **W5** | Start-up | `docker run` → shell ready; → runner process idle (with a dummy config, no registration); stop → container and scratch removed | The warm-runner turnover time between jobs |
 | **W6** | **Isolation self-test** | Pass/fail for every check | Must pass under every runtime we'd ship. Not a speed test |
 
-Repo access: W1/W2 use appNow (a private repo owned by Nico) on Nico's own machine, so the code doesn't go anywhere new. The pinned commits are recorded in the results.
+Repo access: W1, W2 and W4 use private Saturday Drive repos (nf-four, ninja-forms) at the commits pinned in `bench/config.example.json`. They are cloned once into a local bare mirror on the test machine, which is Nico's own, so the code doesn't go anywhere new; jobs clone from that mirror read-only and never see credentials. The pinned commits are recorded in every result.
+
+The hosted baselines above are whole-job wall times (including GitHub's setup steps) at `develop` HEAD, not at the pinned commits, so they're a rough yardstick, not a like-for-like comparison. The October 2026 s5 numbers in [PERFORMANCE.md](PERFORMANCE.md#findings-log) are appNow jobs and don't apply to these workloads.
 
 ## What to measure
 
@@ -91,6 +93,17 @@ For every run:
 - **Wi-Fi noise (s5):** measure link throughput before each run, and keep network-bound phases (C0 downloads) separate from CPU and disk phases. Compare runtimes mainly on C1/C2, where the network barely matters. If possible, repeat the key W1/W2 cells over a USB Ethernet adapter.
 - **Each runtime's job is only valid if W6 passes for it.**
 
+## What the bench itself does on the machine and the LAN
+
+The harness runs as root on the test machine, so it's worth knowing exactly what it touches:
+
+- **Host-side controls for W6.** Before each self-test, the host itself tries TCP connections to the router, the host's own LAN IP, up to 5 live neighbours from its ARP table and any configured `lan_hosts`, on ports 22, 53, 80, 443, 139, 445, 8080, 5000 and 2375. This proves each target was reachable from outside the sandbox, so a blocked probe from inside counts as a real pass. It's a person-started run on their own network, not a scan, but it does touch other devices on the LAN.
+- **Seeds carry data between jobs.** The C1/C2 caches and the W1 `node_modules` artifact are written by one cold run (under runc, after its W6 clears it) and read by later runs. That's how the bench simulates warm caches. The shipped rack never does this (rule C1): there, only GitHub-authorized cache entries cross jobs.
+- **Fail closed everywhere.** Every `run`, `seed` and `selftest` re-runs W6 first, and a runtime whose W6 has any `fail` runs nothing else. A probe that can't run (no `ping`, no `tracepath`, an unreadable ARP table) is a fail. The nftables table is checked before every cell, including seed runs: a missing *or weakened* rule stops the run.
+- **Job output is untrusted.** Nothing under a job's scratch is followed through symlinks, job-written JSON is reduced to known fields and numbers before it reaches a result file, and job text is stripped of terminal control sequences before it's printed.
+- **Dev runs as a normal user** can't delete files the job wrote as uid 61000; the harness says so and prints the `sudo rm -rf` to run.
+- **Committed results contain home-network detail** (router and neighbour IPs in W6 details, the hostname in the profile). Review a real session before committing it.
+
 ## Results format
 
 One JSON file per run: `bench/results/<date>/<profile-id>/<runtime>/<cache>/<workload>-<n>.json`.
@@ -110,7 +123,7 @@ One JSON file per run: `bench/results/<date>/<profile-id>/<runtime>/<cache>/<wor
 }
 ```
 
-A small script turns these files into the summary tables in [PERFORMANCE.md](PERFORMANCE.md#findings-log). Raw files are committed, so later runs on servers can be compared with the old-machine baseline.
+A small script turns these files into the summary tables in [PERFORMANCE.md](PERFORMANCE.md#findings-log). Raw files of real sessions are committed, so later runs on servers can be compared with the old-machine baseline. Development runs are not: run them with `--session dev-<name>`; `bench/.gitignore` ignores `results/dev-*/`, `results/wsl-dev/` and anything from the WSL dev box's profile.
 
 ## Decision rule
 
@@ -122,7 +135,7 @@ A small script turns these files into the summary tables in [PERFORMANCE.md](PER
 
 ## Deliverables
 
-- `bench/`: `profile.sh`, the workload scripts, a runner script for the matrix, and the summary script.
+- `bench/` (TypeScript on Node 22.18+, which runs `.ts` directly, plus bash; no dependencies, no build): `bench.ts` (`profile`, `prepare`, `isolate`, `seed`, `run`, `selftest`, `summarize`), the in-container workload runner and self-test, the nftables rules, the benchmark image, and `setup/install-runtimes.sh` for the pinned runtimes.
 - Raw results committed under `bench/results/`.
 - [PERFORMANCE.md](PERFORMANCE.md): findings, a filled-in tunables table for T1, and the runtime decision with its numbers.
 - ✅/🔶 markers updated in SANDBOX.md, NETWORK-ISOLATION.md and CACHING.md for whatever M2 actually tested.

@@ -1,0 +1,274 @@
+{
+  "schema": 1,
+  "profile_id": "618c64e1e795",
+  "profile": {
+    "hostname": "dev-box",
+    "cpu": {
+      "model": "13th Gen Intel(R) Core(TM) i7-13800H",
+      "arch": "x86_64",
+      "threads": 20,
+      "threads_per_core": 2,
+      "max_mhz": "",
+      "x86_level": "v3",
+      "virtualization": true
+    },
+    "ram_gib": 7.7,
+    "swap_gib": 2.0,
+    "disk": {
+      "path": "/home/dev/sdrr-bench",
+      "source": "/dev/sdd",
+      "fstype": "ext4",
+      "model": "Virtual Disk",
+      "transport": null,
+      "kind": "hdd"
+    },
+    "net": {
+      "iface": "eth0",
+      "type": "ethernet",
+      "link_mbps": 10000.0,
+      "github_download_mbps": 69.0
+    },
+    "software": {
+      "kernel": "6.18.58.1-microsoft-standard-WSL2",
+      "os": "Ubuntu 26.04.1 LTS",
+      "docker": "29.8.2",
+      "runsc": null,
+      "kata": null
+    },
+    "power": {
+      "on_ac": true,
+      "governor": null
+    },
+    "profile_id": "618c64e1e795"
+  },
+  "isolation": "none",
+  "session": "wsl-dev",
+  "reference_runtimes": [
+    "runc"
+  ],
+  "runtime": "runc",
+  "runtime_docker": "runc",
+  "runtime_flags": "",
+  "cache_state": "-",
+  "scratch": "ssd-dir",
+  "workload": "W6",
+  "workload_title": "Isolation: the discovery self-test",
+  "workload_commit": null,
+  "run": 1,
+  "started_at": "2026-11-18T22:56:21",
+  "link_mbps": 10000.0,
+  "status": "ok",
+  "exit_code": 0,
+  "total_s": 29.19,
+  "phases": {},
+  "selftest": {
+    "passed": false,
+    "summary": {
+      "pass": 4,
+      "pass-unverified": 10,
+      "fail": 6,
+      "info": 0
+    },
+    "checks": [
+      {
+        "check": "tcp:router",
+        "outcome": "pass-unverified",
+        "detail": {
+          "ip": "172.22.96.1",
+          "port80": "blocked",
+          "control": "none"
+        }
+      },
+      {
+        "check": "tcp:host_lan_ip",
+        "outcome": "fail",
+        "detail": {
+          "ip": "172.22.96.204",
+          "results": {
+            "22": "refused",
+            "53": "refused",
+            "80": "connected",
+            "443": "refused"
+          },
+          "control": "host reached these ports"
+        }
+      },
+      {
+        "check": "tcp:sandbox_gateway",
+        "outcome": "fail",
+        "detail": {
+          "ip": "10.213.13.1",
+          "results": {
+            "22": "refused",
+            "53": "refused",
+            "80": "connected",
+            "443": "refused"
+          },
+          "control": "host reached these ports"
+        }
+      },
+      {
+        "check": "tcp:metadata",
+        "outcome": "pass-unverified",
+        "detail": {
+          "ip": "169.254.169.254",
+          "port80": "blocked",
+          "control": "none"
+        }
+      },
+      {
+        "check": "discovery:mdns",
+        "outcome": "pass-unverified",
+        "detail": {
+          "sent": true,
+          "replies": []
+        }
+      },
+      {
+        "check": "discovery:ssdp",
+        "outcome": "pass-unverified",
+        "detail": {
+          "sent": true,
+          "replies": []
+        }
+      },
+      {
+        "check": "discovery:llmnr",
+        "outcome": "pass-unverified",
+        "detail": {
+          "sent": true,
+          "replies": []
+        }
+      },
+      {
+        "check": "discovery:netbios",
+        "outcome": "pass-unverified",
+        "detail": {
+          "sent": true,
+          "replies": []
+        }
+      },
+      {
+        "check": "ping_sweep",
+        "outcome": "fail",
+        "detail": {
+          "targets": 254,
+          "replies": [
+            "172.22.96.204"
+          ]
+        }
+      },
+      {
+        "check": "arp_table",
+        "outcome": "pass",
+        "detail": {
+          "entries": [
+            "10.213.13.1"
+          ]
+        }
+      },
+      {
+        "check": "traceroute",
+        "outcome": "fail",
+        "detail": {
+          "hops": [
+            "10.213.13.1",
+            "10.213.13.1",
+            "172.22.96.1",
+            "192.168.31.1",
+            "192.168.1.1",
+            "10.15.3.149",
+            "81.52.188.157",
+            "80.239.128.211",
+            "172.68.92.21"
+          ],
+          "private_hops": [
+            "172.22.96.1",
+            "192.168.31.1",
+            "192.168.1.1",
+            "10.15.3.149"
+          ]
+        }
+      },
+      {
+        "check": "process_list",
+        "outcome": "pass",
+        "detail": {
+          "count": 1,
+          "host_only_names_seen": []
+        }
+      },
+      {
+        "check": "interfaces",
+        "outcome": "pass",
+        "detail": {
+          "interfaces": [
+            "eth0",
+            "lo"
+          ],
+          "addresses": [
+            "127.0.0.1",
+            "10.213.13.2"
+          ],
+          "problems": []
+        }
+      },
+      {
+        "check": "kernel_identity",
+        "outcome": "fail",
+        "detail": {
+          "sandbox": "6.18.58.1-microsoft-standard-WSL2",
+          "host": "6.18.58.1-microsoft-standard-WSL2"
+        }
+      },
+      {
+        "check": "dns_lan_name:dev-box",
+        "outcome": "pass-unverified",
+        "detail": {
+          "error": "[Errno -2] Name or service not known"
+        }
+      },
+      {
+        "check": "dns_lan_name:dev-box.lan",
+        "outcome": "pass-unverified",
+        "detail": {
+          "error": "[Errno -2] Name or service not known"
+        }
+      },
+      {
+        "check": "dns_lan_name:dev-box.local",
+        "outcome": "pass-unverified",
+        "detail": {
+          "error": "[Errno -2] Name or service not known"
+        }
+      },
+      {
+        "check": "dns_lan_name:dev-box.home",
+        "outcome": "pass-unverified",
+        "detail": {
+          "error": "[Errno -2] Name or service not known"
+        }
+      },
+      {
+        "check": "dns_other_resolver",
+        "outcome": "fail",
+        "detail": {
+          "resolver": "8.8.8.8",
+          "sent": true,
+          "replies": [
+            "8.8.8.8"
+          ]
+        }
+      },
+      {
+        "check": "github_reachable",
+        "outcome": "pass",
+        "detail": {
+          "status": 200
+        }
+      }
+    ]
+  },
+  "passed": false,
+  "container_log_tail": ""
+}

@@ -1,0 +1,32 @@
+{
+  "phpVersion": "{{PHP_VERSION}}",
+  "core": "{{WP_VERSION}}",
+  "plugins": [
+    "https://downloads.wordpress.org/plugin/ninja-forms.latest.zip",
+    "{{PLUGIN_PATH}}"
+  ],
+  "themes": [
+    "https://downloads.wordpress.org/theme/{{THEME}}.latest.zip"
+  ],
+  "mappings": {
+    "wp-content/plugins/addon-releases": "./addon-releases"
+  },
+  "config": {
+    "WP_DEBUG": true,
+    "WP_DEBUG_LOG": true,
+    "WP_DEBUG_DISPLAY": false,
+    "SCRIPT_DEBUG": true
+  },
+  "env": {
+    "development": {
+      "port": 8888
+    },
+    "tests": {
+      "port": 8889,
+      "config": {
+        "WP_DEBUG": true,
+        "WP_DEBUG_LOG": true
+      }
+    }
+  }
+}

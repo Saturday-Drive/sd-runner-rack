@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "dockerfile": "images/flavors.Dockerfile",
+  "registry": "ghcr.io/saturday-drive",
+  "runnerVersion": "2.338.2",
+  "user": "61000:61000",
+  "writablePaths": ["/home/runner/_work", "/home/runner/_diag", "/home/runner/_cfg", "/tmp"],
+  "configDir": "/home/runner/_cfg",
+  "jitConfigFiles": [".runner", ".credentials", ".credentials_rsaparams"],
+  "runnerCommand": ["/home/runner/run.sh"],
+  "flavors": [
+    { "name": "base", "target": "base", "image": "sdrr-base", "label": null, "digest": null },
+    { "name": "node", "target": "node", "image": "sdrr-node", "label": "img-node", "digest": null },
+    { "name": "php", "target": "php", "image": "sdrr-php", "label": "img-php", "digest": null }
+  ]
+}

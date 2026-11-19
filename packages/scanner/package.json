@@ -1,0 +1,17 @@
+{
+  "name": "@sdrr/scanner",
+  "version": "0.0.0",
+  "private": true,
+  "description": "sdrr scan: read-only discovery of candidate machines on the person's own network, ported from New0/deviceRack packages/scanner. Reports only; never connects with credentials or changes anything.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@sdrr/shared": "0.0.0"
+  }
+}

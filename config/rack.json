@@ -1,0 +1,4 @@
+{
+  "$comment": "The rack-wide settings every runner enforces (docs/ADMIN-SETUP.md; docs/ARCHITECTURE.md, One rack configuration). Change only by reviewed PR and bump rack_config_version with every change. rack_config_version 0 means NOT PUBLISHED: a rack admin fills it in once the broker is deployed and the image digests are pinned. Until then sdrr enroll stops before changing anything, and the broker mints no JIT config. Published, it holds rack_config_version, min_agent_version and the agent's rack fields (packages/agent/src/config.ts): broker_url, runtime, images, runner_version, runner_deadline, probe_node, network, mirrors, limits, disk_floor_gib, job_max_hours.",
+  "rack_config_version": 0
+}

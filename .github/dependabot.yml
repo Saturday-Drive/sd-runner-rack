@@ -1,0 +1,24 @@
+# Keeps pinned dependencies current (USING-THE-RACK onboarding checklist;
+# SECURITY.md). Each bump is a reviewed PR, like every other pin in this repo.
+version: 2
+updates:
+  # SHA-pinned GitHub Actions: Dependabot updates the SHA and the version
+  # comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # npm workspaces (exact versions + package-lock.json). Dev tooling only for
+  # now; grouped so a TypeScript bump and its @types land together.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    versioning-strategy: increase
+    groups:
+      dev-tooling:
+        dependency-type: development

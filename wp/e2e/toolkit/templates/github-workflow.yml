@@ -1,0 +1,78 @@
+name: E2E Tests
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+  e2e-tests:
+    name: E2E Tests (PHP ${{ matrix.php }}, WP ${{ matrix.wordpress }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        php: ['8.2', '8.1']
+        wordpress: ['latest', '6.4']
+        browser: ['chrome']
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          tools: composer
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Setup E2E testing
+        run: npx nf-e2e-setup
+        env:
+          WP_VERSION: ${{ matrix.wordpress }}
+          PHP_VERSION: ${{ matrix.php }}
+
+      - name: Start WordPress environment
+        run: npx wp-env start
+
+      - name: Wait for WordPress
+        run: |
+          echo "Waiting for WordPress to be ready..."
+          for i in {1..30}; do
+            if npx wp-env run cli wp cli version &>/dev/null; then
+              echo "WordPress is ready!"
+              break
+            fi
+            echo -n "."
+            sleep 2
+          done
+
+      - name: Run E2E tests
+        run: npx nf-e2e test --browser ${{ matrix.browser }}
+        env:
+          CYPRESS_BASE_URL: http://localhost:8888
+
+      - name: Upload test artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cypress-artifacts-php-${{ matrix.php }}-wp-${{ matrix.wordpress }}
+          path: |
+            cypress/videos
+            cypress/screenshots
+            test-results.txt
+          retention-days: 7
+
+      - name: Cleanup
+        if: always()
+        run: npx nf-e2e-cleanup --env
