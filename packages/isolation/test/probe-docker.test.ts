@@ -26,8 +26,8 @@ test("the real probe runs in a hardened, network-less container and the gate rea
     chmodSync(dir, 0o777); // the probe runs as 61001 and writes its output here
     const input = await buildSelftestInput("quick", {
       gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: null, lanHosts: [], sweep: [],
-      hostMacs: [], hostIps: [], hostKernel: "not-this-kernel", lanNames: ["sdrr-test-host.invalid"],
-    }, [], ["9.9.9.9"], async () => []);
+      hostMacs: [], hostIps: [], hostKernel: "not-this-kernel", lanNames: ["sdrr-test-host.invalid"], wan4: [],
+    }, [], ["9.9.9.9"], async () => [], ["sdrr-job-st-probe1"]);
     writeFileSync(join(dir, "input.json"), JSON.stringify(input), { mode: 0o644 });
     const r = spawnSync("docker", ["run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
       "--security-opt", "no-new-privileges", "--user", "61001:61001", "--pids-limit", "256", "--memory", "512m",

@@ -105,9 +105,10 @@ const IO_DIR = "/tmp/sdrr-selftest";
  * no result is a failed self-test.
  */
 export async function runSelftest(d: SelftestDeps, o: SelftestOptions): Promise<CheckResult & { output: unknown }> {
-  const input = await buildSelftestInput(o.mode, o.host, o.mirrors, o.resolvers, d.controls);
   const id = `st-${d.newId()}`;
   const name = `sdrr-job-${id}`;
+  // G8: its own name, and every live job's, must not resolve inside the sandbox.
+  const input = await buildSelftestInput(o.mode, o.host, o.mirrors, o.resolvers, d.controls, [name, ...d.registry.containers]);
   const scratch = makeScratch(d.scratch.root, id, RUNNER, d.scratch);
   d.registry.scratch.add(scratch);
   d.registry.containers.add(name);

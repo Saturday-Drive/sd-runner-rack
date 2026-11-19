@@ -6,7 +6,7 @@ import { generateMachineKey } from "@sdrr/shared";
 import { Agent, BACKOFF_MAX_MS, BACKOFF_MIN_MS, afterOutcome, nextBackoff, type AgentDeps } from "../src/agent.ts";
 import { loadMachineKey, parseAgentConfig, rulesetSpec } from "../src/config.ts";
 import { Docker } from "../src/docker.ts";
-import { parseDefaultRoute, parseHostIps, parsePrefix, sweepList, hostControlPorts, jobLimits } from "../src/hostfacts.ts";
+import { collectHostFacts, lanNamesFor, parseDefaultRoute, parseHostIps, parsePrefix, sweepList, hostControlPorts, jobLimits } from "../src/hostfacts.ts";
 import { ImageManager, digestOf, runnerExpired } from "../src/images.ts";
 import { cleanupAll, installSignalCleanup, newRegistry, sweepLeftovers } from "../src/registry.ts";
 import { isPaused, pathsUnder, pause, readStatus, resume, writeStatus } from "../src/state.ts";
@@ -209,3 +209,31 @@ test("state: status file is world-readable and atomic; pause survives as a root-
   resume(p);
   assert.ok(!isPaused(p));
 }));
+
+test("G2: host facts fall back to `ip route get` when the main table has no usable default; both failing leaves hostLanIp null", async () => {
+  const addr = JSON.stringify([{ ifname: "wlp2s0", addr_info: [{ family: "inet", local: "192.168.77.20", prefixlen: 24 }] }]);
+  const routeGet = JSON.stringify([{ dst: "1.1.1.1", gateway: "192.168.77.1", dev: "wlp2s0", prefsrc: "192.168.77.20" }]);
+  const answer = (over: Record<string, { code?: number; stdout?: string }>) => fakeExec((c) => {
+    const k = c.args.slice(2).join(" ");
+    return over[k] ?? (k === "addr show dev wlp2s0" ? { stdout: addr } : k === "addr" ? { stdout: addr } : { stdout: "[]" });
+  });
+  // Policy routing (WireGuard/Tailscale): no default in the main table.
+  const vpn = answer({ "route show default": { stdout: "[]" }, "route get 1.1.1.1": { stdout: routeGet } });
+  const f = await collectHostFacts(vpn, "10.213.0.1", { hosts: [], names: [] }, { hostname: "S5", wan4: ["203.0.113.99"] });
+  assert.equal(f.hostLanIp, "192.168.77.20");
+  assert.equal(f.router, "192.168.77.1");
+  assert.ok(vpn.calls.some((c) => c.args.join(" ") === "-j -4 route get 1.1.1.1"));
+  assert.deepEqual(f.wan4, ["203.0.113.99"]);
+  // G3: no names recorded at enrollment: the hostname and its home-router suffixes.
+  assert.deepEqual(f.lanNames, ["s5", "s5.lan", "s5.local", "s5.home"]);
+  // A failing `ip` (exit 1) is not parsed as data, and both lookups failing leaves null (the gate refuses it).
+  const broken = answer({ "route show default": { code: 1, stdout: routeGet }, "route get 1.1.1.1": { code: 2 } });
+  const g = await collectHostFacts(broken, "10.213.0.1", { hosts: [], names: ["s5"] }, { hostname: "s5" });
+  assert.equal(g.hostLanIp, null);
+  assert.deepEqual(g.lanNames, ["s5"], "recorded names win");
+  // The normal case doesn't need the fallback.
+  const normal = answer({ "route show default": { stdout: JSON.stringify([{ dst: "default", gateway: "192.168.77.1", dev: "wlp2s0" }]) } });
+  assert.equal((await collectHostFacts(normal, "10.213.0.1", { hosts: [], names: [] }, { hostname: "s5" })).hostLanIp, "192.168.77.20");
+  assert.ok(!normal.calls.some((c) => c.args.includes("get")));
+  assert.deepEqual(lanNamesFor([], ""), []);
+});

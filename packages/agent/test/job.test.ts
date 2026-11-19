@@ -45,7 +45,7 @@ async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { 
     broker: { jit: async (slot) => { jitCalls.push(slot); return (over.jit ?? (async () => JIT))(); } },
     scratch: { root: join(dir, "scratch"), chown: null, log },
     paths: { rulesFile: join(dir, "sdrr.nft"), spoolDir: join(dir, "spool"), probeDir: "/opt/sdrr/probe", engineConfig: writeDaemonJson(dir) },
-    host: async () => ({ gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: "192.168.77.20", lanHosts: [], sweep: [], hostMacs: [], hostIps: ["192.168.77.20"], hostKernel: "6.18.0-host", lanNames: ["s5"] }),
+    host: async () => ({ gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: "192.168.77.20", lanHosts: [], sweep: [], hostMacs: [], hostIps: ["192.168.77.20"], hostKernel: "6.18.0-host", lanNames: ["s5"], wan4: [] }),
     controls: async (_ip, ports) => (ports ? [...ports].slice(0, 1) : [22]),
     freeBytes: over.free ?? (() => 100 * GIB),
     isPaused: () => false,
@@ -217,5 +217,26 @@ test("S6 fail closed: an unsafe or missing daemon.json on disk stops jobs", () =
   d.paths.engineConfig = join(dir, "nope.json");
   const r = await runOneJob(d, CONFIG, 0);
   assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /engine: can't read/.test(p)), JSON.stringify(r));
+  assert.deepEqual(jitCalls, []);
+}));
+
+// ---------------------------------------------------------------- self-test inputs (G2, G8)
+
+test("G2 fail closed: no JIT request when the host's LAN address can't be found", () => withTmp(async (dir) => {
+  const { d, jitCalls } = await setup(dir);
+  const facts = await d.host();
+  d.host = async () => ({ ...facts, hostLanIp: null, router: null });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /self-test: the host's LAN address is unknown/.test(p)), JSON.stringify(r));
+  assert.deepEqual(jitCalls, []);
+}));
+
+test("G8: the self-test tries to resolve its own name AND every live job's; a resolving name stops jobs", () => withTmp(async (dir) => {
+  const seen: string[][] = [];
+  const { d, jitCalls } = await setup(dir, { probeIO: isolatedIO({ lookup: async (n) => { if (n.startsWith("sdrr-job-")) seen.push([n]); if (n === "sdrr-job-1-livejob1") return ["10.213.0.5"]; throw new Error("ENOTFOUND"); } }) });
+  d.registry.containers.add("sdrr-job-1-livejob1"); // another slot's running job
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(seen.flat().includes("sdrr-job-st-id1x") && seen.flat().includes("sdrr-job-1-livejob1"), JSON.stringify(seen));
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /dns_container_name:sdrr-job-1-livejob1 failed/.test(p)), JSON.stringify(r));
   assert.deepEqual(jitCalls, []);
 }));

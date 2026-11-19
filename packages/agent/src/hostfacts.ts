@@ -10,7 +10,7 @@
 
 import { readdirSync, readFileSync } from "node:fs";
 import { Socket } from "node:net";
-import { release } from "node:os";
+import { hostname as osHostname, release } from "node:os";
 import type { HostFacts } from "@sdrr/isolation";
 import type { Exec } from "./sys.ts";
 
@@ -71,15 +71,39 @@ export function hostMacs(base = "/sys/class/net"): string[] {
   return out;
 }
 
-export async function collectHostFacts(exec: Exec, gatewayIp: string, lan: { hosts: string[]; names: string[] }): Promise<HostFacts> {
-  const ip = async (args: string[]) => (await exec.run("ip", ["-j", "-4", ...args], { timeoutMs: 10_000 })).stdout;
-  const routes = await ip(["route", "show", "default"]);
+/**
+ * The names a job must not resolve when enrollment recorded none (G3):
+ * the host's own name and the suffixes home routers serve it under. Ported
+ * from the bench (bench/lib/core.ts runSelftestCell).
+ */
+export function lanNamesFor(recorded: readonly string[], hostname: string): string[] {
+  if (recorded.length) return [...recorded];
+  const h = hostname.trim().toLowerCase();
+  return h ? [h, `${h}.lan`, `${h}.local`, `${h}.home`] : [];
+}
+
+/**
+ * What the host knows about its own network. The LAN side comes from the
+ * main table's IPv4 default route; when that's missing or has no source
+ * address (policy routing by a VPN such as WireGuard or Tailscale, or a
+ * failed lookup), from `ip route get 1.1.1.1` instead: a local routing
+ * lookup that sends no packet. If both fail, hostLanIp stays null and the
+ * self-test gate refuses the machine (G2: fail closed, never a smaller test).
+ */
+export async function collectHostFacts(exec: Exec, gatewayIp: string, lan: { hosts: string[]; names: string[] },
+  o: { wan4?: readonly string[]; hostname?: string } = {}): Promise<HostFacts> {
+  const ip = async (args: string[]) => {
+    const r = await exec.run("ip", ["-j", "-4", ...args], { timeoutMs: 10_000 });
+    return r.code === 0 ? r.stdout : "";
+  };
   const addrs: Record<string, string> = {};
-  let dev: string | null = null;
-  const firstDev = (() => { try { return JSON.parse(routes || "[]")[0]?.dev ?? null; } catch { return null; } })();
-  if (firstDev) addrs[firstDev] = await ip(["addr", "show", "dev", firstDev]);
-  const [d, gw, src] = parseDefaultRoute(routes, (x) => addrs[x] ?? "");
-  dev = d;
+  const resolve = async (routes: string) => {
+    const firstDev = (() => { try { return JSON.parse(routes || "[]")[0]?.dev ?? null; } catch { return null; } })();
+    if (typeof firstDev === "string" && /^[A-Za-z0-9._@-]{1,32}$/.test(firstDev) && addrs[firstDev] === undefined) addrs[firstDev] = await ip(["addr", "show", "dev", firstDev]);
+    return parseDefaultRoute(routes, (x) => addrs[x] ?? "");
+  };
+  let [dev, gw, src] = await resolve(await ip(["route", "show", "default"]));
+  if (!dev || !src) [dev, gw, src] = await resolve(await ip(["route", "get", "1.1.1.1"]));
   return {
     gatewayIp,
     router: gw,
@@ -89,7 +113,8 @@ export async function collectHostFacts(exec: Exec, gatewayIp: string, lan: { hos
     hostMacs: hostMacs(),
     hostIps: parseHostIps(await ip(["addr"])),
     hostKernel: release(),
-    lanNames: lan.names,
+    lanNames: lanNamesFor(lan.names, o.hostname ?? osHostname()),
+    wan4: [...(o.wan4 ?? [])],
   };
 }
 

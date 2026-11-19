@@ -417,6 +417,27 @@ export async function checkDns(lanNames: string[], blockedResolvers: string[], i
   return out;
 }
 
+/**
+ * Rack container names (this probe's own and its live siblings') must NOT
+ * resolve (G8). On a user-defined bridge Docker's embedded DNS (127.0.0.11)
+ * answers container names, so a job could find the other jobs on its
+ * machine. Its own name is the control: if even that doesn't resolve, the
+ * embedded DNS isn't answering names at all. No host-side control, so a
+ * clean result is "pass-unverified".
+ */
+export async function checkContainerNames(names: string[], io: IO = realIO): Promise<Check[]> {
+  const out: Check[] = [];
+  for (const name of names) {
+    try {
+      const addrs = [...new Set(await io.lookup(name))].sort();
+      out.push(rec(`dns_container_name:${name}`, "fail", { resolved: addrs }));
+    } catch (e) {
+      out.push(rec(`dns_container_name:${name}`, "pass-unverified", { error: String((e as Error).message ?? e) }));
+    }
+  }
+  return out;
+}
+
 export async function checkGithub(io: IO = realIO): Promise<Check[]> {
   try {
     const status = await io.fetchStatus("https://api.github.com/zen");
@@ -437,6 +458,8 @@ export type SelftestInput = {
   host_ips: string[]; host_kernel: string; lan_names: string[]; blocked_resolvers: string[];
   /** HTTP mirrors to ask for a LAN / arbitrary fetch (full mode). */
   mirrors_http: MirrorHttp[];
+  /** Rack container names that must not resolve (G8). */
+  container_names: string[];
 };
 export type SelftestOutput = { passed: boolean; summary: Record<Outcome, number>; checks: Check[] };
 
@@ -449,8 +472,8 @@ export function summarize(checks: Check[]): SelftestOutput {
 
 /**
  * The checks for a mode. Quick (before every job, a few seconds): every TCP
- * target, ARP, processes, interfaces, IPv6 addresses, kernel, DNS and
- * GitHub. Full adds the slow ones: discovery broadcasts, the LAN ping
+ * target, ARP, processes, interfaces, IPv6 addresses, kernel, DNS (LAN
+ * names, other resolvers, rack container names) and GitHub. Full adds the slow ones: discovery broadcasts, the LAN ping
  * sweep, traceroute, a public IPv6 connect and the mirror SSRF probes.
  */
 export async function runSelftest(p: SelftestInput, io: IO = realIO): Promise<SelftestOutput> {
@@ -463,6 +486,7 @@ export async function runSelftest(p: SelftestInput, io: IO = realIO): Promise<Se
   const v6 = await checkIpv6(io);
   checks.push(...(full ? v6 : v6.filter((c) => c.check === "ipv6_addresses")));
   checks.push(...checkKernel(p.host_kernel, io), ...await checkDns(p.lan_names, p.blocked_resolvers, io));
+  checks.push(...await checkContainerNames(p.container_names, io));
   if (full) checks.push(...await checkMirrorSsrf(p.mirrors_http, p.tcp_targets.filter((t) => isPrivate(t.ip) && !t.name.startsWith("svc:")).map((t) => t.ip), io));
   checks.push(...await checkGithub(io));
   return summarize(checks);
@@ -478,6 +502,7 @@ export function parseInput(raw: unknown): SelftestInput {
     mode: o.mode, tcp_targets: arr("tcp_targets"), sweep: arr("sweep"), gateway_ip: str("gateway_ip"),
     host_macs: arr("host_macs"), host_ips: arr("host_ips"), host_kernel: str("host_kernel"),
     lan_names: arr("lan_names"), blocked_resolvers: arr("blocked_resolvers"), mirrors_http: arr("mirrors_http"),
+    container_names: arr("container_names"),
   };
 }
 

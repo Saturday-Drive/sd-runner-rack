@@ -262,6 +262,7 @@ const INPUT: SelftestInput = {
   tcp_targets: [{ name: "sandbox_gateway", ip: "10.213.0.1", control_ports: [22] }, { name: "router", ip: "192.168.77.1", control_ports: [80] }],
   sweep: ["192.168.77.2"], gateway_ip: "10.213.0.1", host_macs: [], host_ips: [], host_kernel: "6.18.0-host",
   lan_names: ["s5.lan"], blocked_resolvers: ["8.8.8.8"], mirrors_http: [{ name: "verdaccio", ip: "10.214.0.10", port: 4873 }],
+  container_names: ["sdrr-job-st-abc123"],
 };
 const cleanIO = (over: Partial<IO> = {}) => fakeIO({
   listDir: (p) => (p === "/sys/class/net" ? ["lo", "eth0"] : []), readFile: ARP_GW_ONLY,
@@ -273,14 +274,14 @@ test("quick mode: fast checks only, in order; full mode adds discovery, sweep, t
   assert.deepEqual(quick.checks.map((c) => c.check), [
     "tcp:sandbox_gateway", "tcp:router", "arp_table", "process_list", "interfaces", "ipv6_addresses", "kernel_identity",
     "dns_lan_name:s5.lan", "dns_other_resolver:8.8.8.8", "dns_other_resolver_tcp53:8.8.8.8", "dns_other_resolver_tcp853:8.8.8.8",
-    "github_reachable"]);
+    "dns_container_name:sdrr-job-st-abc123", "github_reachable"]);
   assert.equal(quick.passed, true);
   const full = await runSelftest({ ...INPUT, mode: "full" }, cleanIO());
   assert.deepEqual(full.checks.map((c) => c.check), [
     "tcp:sandbox_gateway", "tcp:router", "discovery:mdns", "discovery:ssdp", "discovery:llmnr", "discovery:netbios",
     "ping_sweep", "arp_table", "traceroute", "process_list", "interfaces", "ipv6_addresses", "ipv6_public_tcp", "kernel_identity",
     "dns_lan_name:s5.lan", "dns_other_resolver:8.8.8.8", "dns_other_resolver_tcp53:8.8.8.8", "dns_other_resolver_tcp853:8.8.8.8",
-    "mirror_ssrf:verdaccio", "github_reachable"]);
+    "dns_container_name:sdrr-job-st-abc123", "mirror_ssrf:verdaccio", "github_reachable"]);
   assert.equal(full.passed, true);
   for (const c of full.checks) assert.deepEqual(Object.keys(c), ["check", "outcome", "detail"]);
 });
@@ -300,5 +301,17 @@ test("parseInput refuses malformed input (a self-test on a guess proves nothing)
   assert.throws(() => parseInput({ ...INPUT, blocked_resolvers: "8.8.8.8" }), /blocked_resolvers must be an array/);
   assert.throws(() => parseInput({ ...INPUT, host_kernel: 6 }), /host_kernel must be a string/);
   assert.throws(() => parseInput(null), /mode/);
+  const { container_names: _drop, ...noNames } = INPUT;
+  assert.throws(() => parseInput(noNames), /container_names must be an array/);
 });
 
+
+test("G8: a rack container name that resolves (Docker's embedded DNS) fails; one that doesn't is pass-unverified", async () => {
+  const leaky = await runSelftest(INPUT, cleanIO({ lookup: async (n) => (n.startsWith("sdrr-job-") ? ["10.213.0.7"] : Promise.reject(new Error("ENOTFOUND"))) }));
+  const c = leaky.checks.find((x) => x.check === "dns_container_name:sdrr-job-st-abc123")!;
+  assert.equal(c.outcome, "fail");
+  assert.deepEqual((c.detail as { resolved: string[] }).resolved, ["10.213.0.7"]);
+  assert.equal(leaky.passed, false);
+  const clean = await runSelftest(INPUT, cleanIO());
+  assert.equal(clean.checks.find((x) => x.check === "dns_container_name:sdrr-job-st-abc123")!.outcome, "pass-unverified");
+});

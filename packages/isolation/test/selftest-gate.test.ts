@@ -7,14 +7,15 @@ import { MIRRORS } from "./fixtures.ts";
 const HOST: HostFacts = {
   gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: "192.168.77.20", lanHosts: ["192.168.77.40"],
   sweep: ["192.168.77.2", "192.168.77.3"], hostMacs: ["aa:bb:cc:dd:ee:ff"], hostIps: ["192.168.77.20"],
-  hostKernel: "6.18.0-host", lanNames: ["s5", "router.lan"],
+  hostKernel: "6.18.0-host", lanNames: ["s5", "router.lan"], wan4: [],
 };
+const NAMES = ["sdrr-job-st-abc123"];
 const RESOLVERS = ["9.9.9.9", "1.1.1.2"];
 // The host reaches every address on port 22 (a control exists).
 const controls = async (_ip: string, ports?: readonly number[]) => (ports ? [...ports].slice(0, 2) : [22]);
 
 test("probe input: targets with controls, mirrors' forbidden ports, every resolver blocked, no neighbour scan", async () => {
-  const quick = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls);
+  const quick = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls, NAMES);
   const names = quick.tcp_targets.map((t) => t.name);
   assert.deepEqual(names, ["router", "host_lan_ip", "sandbox_gateway", "lan_host:192.168.77.40", "metadata",
     "svc:verdaccio", "svc:apt-cacher-ng", "svc:proxpi", "svc:unbound"]);
@@ -24,7 +25,7 @@ test("probe input: targets with controls, mirrors' forbidden ports, every resolv
   assert.deepEqual(quick.mirrors_http, []);
   const verdaccio = quick.tcp_targets.find((t) => t.name === "svc:verdaccio")!;
   assert.ok(!verdaccio.control_ports!.includes(4873), "a mirror's allowed port is never a forbidden-port probe");
-  const full = await buildSelftestInput("full", HOST, MIRRORS, RESOLVERS, controls);
+  const full = await buildSelftestInput("full", HOST, MIRRORS, RESOLVERS, controls, NAMES);
   assert.deepEqual(full.sweep, HOST.sweep);
   assert.deepEqual(full.mirrors_http.map((m) => `${m.name}:${m.port}`), ["verdaccio:4873", "apt-cacher-ng:3142", "proxpi:5000"]);
 });
@@ -49,7 +50,7 @@ const isolatedIO = (over: Partial<IO> = {}): IO => ({
 });
 
 test("gate: a clean full run clears the machine, and every required check is present", async () => {
-  const input = await buildSelftestInput("full", HOST, MIRRORS, RESOLVERS, controls);
+  const input = await buildSelftestInput("full", HOST, MIRRORS, RESOLVERS, controls, NAMES);
   const out = await runSelftest(input, isolatedIO());
   assert.deepEqual(selftestProblems(out, input), []);
   const have = new Set(out.checks.map((c) => c.check));
@@ -57,7 +58,7 @@ test("gate: a clean full run clears the machine, and every required check is pre
 });
 
 test("gate: refuses a failed check, a missing check, a crashed probe, junk, and an unverified gateway (negative cases)", async () => {
-  const input = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls);
+  const input = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls, NAMES);
   // A reachable LAN host.
   const leaky = await runSelftest(input, isolatedIO({ tcp: async (ip) => (ip === "192.168.77.40" ? "connected" : "blocked") }));
   assert.ok(selftestProblems(leaky, input).some((p) => /tcp:lan_host:192\.168\.77\.40 failed/.test(p)));
@@ -69,9 +70,61 @@ test("gate: refuses a failed check, a missing check, a crashed probe, junk, and 
   assert.deepEqual(selftestProblems(null, input), ["no self-test result (the probe crashed or wrote nothing)"]);
   assert.deepEqual(selftestProblems({ checks: [{ check: "x", outcome: "maybe" }] }, input), ["malformed self-test result"]);
   // The gateway with no control: must be a verified pass.
-  const noCtl = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, async () => []);
+  const noCtl = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, async () => [], NAMES);
   const out = await runSelftest(noCtl, isolatedIO());
   assert.ok(selftestProblems(out, noCtl).some((p) => /tcp:sandbox_gateway must be a verified pass/.test(p)));
   // passed=false with no visible reason is still refused.
   assert.ok(selftestProblems({ ...clean, passed: false }, input).some((p) => /passed=false/.test(p)));
+});
+
+test("info gate: a required check that only says \"info\" is refused (negative case)", async () => {
+  const input = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls, NAMES);
+  const clean = await runSelftest(input, isolatedIO());
+  assert.deepEqual(selftestProblems(clean, input), []);
+  for (const name of ["tcp:router", "kernel_identity", "dns_lan_name:s5", "dns_container_name:sdrr-job-st-abc123"]) {
+    const softened = { ...clean, checks: clean.checks.map((c) => (c.check === name ? { ...c, outcome: "info" as const } : c)) };
+    assert.ok(selftestProblems(softened, input).some((p) => p === `check ${name} only reported "info": a required check must pass`), name);
+  }
+  // A check nobody requires may still be "info" (context only).
+  const extra = { ...clean, checks: [...clean.checks, { check: "note:runtime", outcome: "info" as const, detail: "gVisor" }] };
+  assert.deepEqual(selftestProblems(extra, input), []);
+});
+
+test("G2: an unknown host LAN address is a gate problem, never a silently smaller test (negative case)", async () => {
+  const input = await buildSelftestInput("quick", { ...HOST, hostLanIp: null, router: null }, MIRRORS, RESOLVERS, controls, NAMES);
+  assert.ok(!input.tcp_targets.some((t) => t.name === "host_lan_ip"));
+  const out = await runSelftest(input, isolatedIO());
+  const p = selftestProblems(out, input);
+  assert.ok(p.some((x) => /the host's LAN address is unknown/.test(x)), JSON.stringify(p));
+  assert.ok(p.some((x) => /check tcp:host_lan_ip didn't run/.test(x)));
+  // And a probe that leaves out the gateway or host checks never clears, whatever the input says.
+  const ok = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls, NAMES);
+  const okOut = await runSelftest(ok, isolatedIO());
+  const strippedInput = { ...ok, tcp_targets: ok.tcp_targets.filter((t) => t.name !== "sandbox_gateway") };
+  const strippedOut = { ...okOut, checks: okOut.checks.filter((c) => c.check !== "tcp:sandbox_gateway") };
+  assert.ok(selftestProblems(strippedOut, strippedInput).some((x) => /tcp:sandbox_gateway didn't run/.test(x)));
+});
+
+test("G3/G8: no LAN names or no container names to try is a gate problem (negative cases)", async () => {
+  const noLan = await buildSelftestInput("quick", { ...HOST, lanNames: [] }, MIRRORS, RESOLVERS, controls, NAMES);
+  assert.ok(selftestProblems(await runSelftest(noLan, isolatedIO()), noLan).some((x) => /no LAN names to resolve/.test(x)));
+  const noNames = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls, []);
+  assert.ok(selftestProblems(await runSelftest(noNames, isolatedIO()), noNames).some((x) => /no container names to resolve/.test(x)));
+  // A sibling that resolves fails the gate.
+  const leaky = await runSelftest(noLan.container_names.length ? { ...noLan, lan_names: ["s5"] } : noLan,
+    isolatedIO({ lookup: async (n) => (n === "sdrr-job-st-abc123" ? ["10.213.0.9"] : Promise.reject(new Error("ENOTFOUND"))) }));
+  assert.ok(selftestProblems(leaky, { ...noLan, lan_names: ["s5"] }).some((x) => /check dns_container_name:sdrr-job-st-abc123 failed/.test(x)));
+});
+
+test("G6: the home's public IP is a TCP target with a host control, and reaching it fails the gate", async () => {
+  const input = await buildSelftestInput("quick", { ...HOST, wan4: ["203.0.113.99"] }, MIRRORS, RESOLVERS, controls, NAMES);
+  const t = input.tcp_targets.find((x) => x.name === "wan4:203.0.113.99")!;
+  assert.deepEqual(t, { name: "wan4:203.0.113.99", ip: "203.0.113.99", control_ports: [22] });
+  assert.ok(requiredChecks(input).includes("tcp:wan4:203.0.113.99"));
+  const hairpin = await runSelftest(input, isolatedIO({ tcp: async (ip) => (ip === "203.0.113.99" ? "connected" : "blocked") }));
+  assert.ok(selftestProblems(hairpin, input).some((x) => /check tcp:wan4:203\.0\.113\.99 failed/.test(x)));
+  assert.deepEqual(selftestProblems(await runSelftest(input, isolatedIO()), input), []);
+  // Never used as a mirror-SSRF target (it's public).
+  const full = await buildSelftestInput("full", { ...HOST, wan4: ["203.0.113.99"] }, MIRRORS, RESOLVERS, controls, NAMES);
+  assert.ok(full.tcp_targets.some((x) => x.name === "wan4:203.0.113.99"));
 });
