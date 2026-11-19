@@ -158,7 +158,7 @@ test("assess: priority router > ssh > rdp > smb > unknown, and next steps name t
   assert.equal(assess(c({ rdp: "open", smb: "open" })).verdict, "windows");
   assert.equal(assess(c({ smb: "open" })).verdict, "file-share");
   assert.equal(assess(c({ ssh: "closed" })).verdict, "unknown");
-  assert.match(assess(c({ ssh: "open" })).next, /sudo npx sdrr enroll/);
+  assert.match(assess(c({ ssh: "open" })).next, /clone the repo and run `\.\/setup\.sh`/);
   assert.match(assess(c({ rdp: "open" })).next, /npx sdrr doctor/);
 });
 
@@ -181,7 +181,7 @@ test("formatReport: one block per machine with its next step, methods and warnin
   assert.match(text, /^sdrr scan: 5 devices found .*nothing was logged in to or changed/);
   assert.match(text, /ADDRESS\s+NAME\s+MAC\s+SSH\s+SMB\s+RDP\s+LOOKS LIKE/);
   assert.match(text, /192\.168\.77\.20\s+spare-laptop\.lan\s+aa:bb:cc:00:00:20\s+open/);
-  assert.match(text, /-> Linux or macOS with SSH\. On that machine, run `npx sdrr doctor`/);
+  assert.match(text, /-> Linux or macOS with SSH\. On that machine, clone the repo and run `\.\/setup\.sh`/);
   assert.match(text, /lan: 5 found, TCP\/22 sweep \+ ip neigh/);
   assert.ok(!text.includes("\x1b"), "no escape sequences reach the terminal");
 });

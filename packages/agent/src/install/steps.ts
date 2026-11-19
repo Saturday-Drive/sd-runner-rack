@@ -8,33 +8,51 @@
 
 import { RACK_RUNTIMES, daemonConfigProblems, engineInfoProblems, generateRuleset, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks, ENGINE_CONFIG_FILE, ENGINE_UNIT, NEEDS_KVM, type RackRuntime, type RulesetSpec } from "@sdrr/isolation";
 import { createHash } from "node:crypto";
-import { closeSync, constants as fsc, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { posix } from "node:path";
-import { PATHS } from "@sdrr/shared";
+import { IPC_SOCKET_DIR, NET_USER, PATHS } from "@sdrr/shared";
+import { accountProblems, passwdEntry } from "../account.ts";
+import type { LocalConfig } from "../config.ts";
 import { Docker } from "../docker.ts";
 import { STATUS_DIR } from "../state.ts";
 import { at, downloadVerified, fsx, pins, type InstallCtx } from "./ctx.ts";
 import { decideForwardDrop } from "../forward.ts";
 import { IP_FORWARD_KEY, StepFailed, type Manifest, type UndoAction } from "./manifest.ts";
 import { HOST_PACKAGES, RUNTIME_ROOT, gvisorDir, kataDir } from "./pins.ts";
+import { NotRegularFile, readRegularFileNoFollow, type RegularFile } from "../safe-read.ts";
 
 export interface InstallInput {
   runtime: RackRuntime;
   spec: RulesetSpec;
-  /** agent.json content (validated by the caller). */
-  agentConfigJson: string;
+  /**
+   * agent.json: this machine's own values ONLY (config.ts LOCAL_FIELDS).
+   * enroll adds machine_id and machine_public_key once the broker assigned
+   * the id; the agent step refuses to install the service without them.
+   */
+  local: LocalConfig;
+  /**
+   * config/rack.json's text, exactly as committed (the caller read it from
+   * the clean checkout and validated it): copied next to the agent's code,
+   * where the agent and the CLI read it. Part of the code's content hash.
+   */
+  rackJson: string;
   /** Pinned image refs to pre-pull on the rack engine. */
   images: string[];
   /** Where the probe files come from (the installed @sdrr/isolation probe dir). */
   probeSource: string;
   /**
-   * The checkout holding packages/{shared,isolation,mirrors,agent}. Enroll
-   * COPIES the agent from here to a root-owned /opt/sdrr/agent/<version>/
-   * (agentCodeStep): the service never runs code from the checkout, which
-   * may sit under /home (unreadable with ProtectHome=yes, and writable by
-   * a non-root user, who would then control what root runs).
+   * Where packages/{shared,isolation,mirrors,agent} come from: on a real
+   * machine, the root-owned snapshot ./setup.sh made of one commit from
+   * git's objects (/opt/sdrr/src/<commit>, marked SNAPSHOT_MARK); in tests
+   * and development, a clean git clone. Enroll COPIES the agent from here
+   * to a root-owned /opt/sdrr/agent/<version>-<hash>/ (agentCodeStep): the
+   * service never runs code from a clone, which may sit under /home
+   * (unreadable with ProtectHome=yes, and writable by a non-root user, who
+   * would then control what root runs).
    */
   agentSource: string;
+  /** Tests only: where the ownership walk above a snapshot stops (default "/"). */
+  agentSourceTop?: string;
   /** The node binary for the unit's ExecStart: absolute, root-owned, outside /home (nodeBinProblems). Its REAL path goes in the unit. */
   nodeBin: string;
   /**
@@ -76,16 +94,65 @@ const installed = async (ctx: InstallCtx, pkg: string) =>
 
 // ---------------------------------------------------------------- the steps
 
+/** The account files, as text (null = unreadable). */
+const accountFiles = (ctx: InstallCtx) => ({
+  passwd: fsx.read(ctx, "/etc/passwd")?.toString() ?? "",
+  group: fsx.read(ctx, "/etc/group")?.toString() ?? "",
+  shadow: fsx.read(ctx, "/etc/shadow")?.toString() ?? null,
+});
+
+/**
+ * The locked system user the net process runs as (account.ts): a system
+ * uid with its own group, no login shell, a locked password, no home.
+ * Created only if it isn't there; an existing `sdrr-agent` is used only if
+ * it is exactly that (otherwise enroll stops: never loosen someone's
+ * account, never take over one that isn't locked). Undo: userdel, only if
+ * enroll created it.
+ */
+export const userStep: Step = {
+  id: "user", title: `Create the locked system user ${NET_USER} (no login, no password) for the agent's network side`,
+  async apply(ctx) {
+    const undo: UndoAction[] = [];
+    if (!passwdEntry(accountFiles(ctx).passwd, NET_USER)) {
+      await run(ctx, "useradd", ["--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin",
+        "--comment", "sd-runner-rack agent, network side", NET_USER]);
+      undo.push({ op: "userdel", name: NET_USER });
+      // System accounts start locked; say so explicitly anyway.
+      await run(ctx, "usermod", ["--lock", NET_USER]);
+    } else ctx.log(`  ${NET_USER} already exists: checking it is the locked system user`);
+    const problems = accountProblems(accountFiles(ctx));
+    if (problems.length) throw new StepFailed(new Error(`the ${NET_USER} account isn't safe to run the agent's network side as: ${problems.join("; ")}`), undo);
+    return undo;
+  },
+};
+
+/** A path root-owned with group sdrr-agent (the net process may read it, never write it). */
+async function groupReadable(ctx: InstallCtx, path: string, mode: number): Promise<void> {
+  fsx.mkdir(ctx, path, mode);
+  await run(ctx, "chown", [`root:${NET_USER}`, at(ctx, path)]);
+  await run(ctx, "chmod", [mode.toString(8), at(ctx, path)]);
+}
+
 export const dirsStep: Step = {
-  id: "dirs", title: "Create the rack's root-only directories",
+  id: "dirs", title: "Create the rack's directories (root-only; the log spool readable by sdrr-agent)",
   async apply(ctx) {
     // These paths carry sdrr's name and belong to it alone, so remove always
     // takes them back (the config dir exists already: the manifest lives there).
-    for (const d of [PATHS.configDir, `${PATHS.configDir}/docker`, `${PATHS.configDir}/docker-cli`, PATHS.stateDir, PATHS.scratchDir, PATHS.logSpoolDir, "/opt/sdrr"]) {
+    for (const d of [PATHS.configDir, `${PATHS.configDir}/docker`, `${PATHS.configDir}/docker-cli`, PATHS.stateDir, PATHS.scratchDir]) {
       fsx.mkdir(ctx, d, 0o700);
     }
-    // Undo runs last-first: the state and runtime trees, then the config dir (manifest included).
-    return [{ op: "rm-tree", path: PATHS.configDir }, { op: "rm-tree", path: "/opt/sdrr" }, { op: "rm-tree", path: PATHS.stateDir }];
+    // Code and the self-test probe: readable by the net process (sdrr-agent), writable only by root.
+    fsx.mkdir(ctx, "/opt/sdrr", 0o755);
+    // The redacted runner-log spool: root writes, the net process reads and uploads.
+    await groupReadable(ctx, PATHS.logSpoolDir, 0o750);
+    // Undo runs last-first: the spool, state and the code/runtime trees, then
+    // /opt/sdrr only if empty (setup.sh's Node may live in /opt/sdrr/node: it
+    // removes that itself), then the config dir (manifest included).
+    return [
+      { op: "rm-tree", path: PATHS.configDir }, { op: "rmdir", path: "/opt/sdrr" },
+      { op: "rm-tree", path: AGENT_CODE_ROOT }, { op: "rm-tree", path: "/opt/sdrr/probe" }, { op: "rm-tree", path: RUNTIME_ROOT },
+      { op: "rm-tree", path: PATHS.stateDir }, { op: "rm-tree", path: PATHS.logSpoolDir },
+    ];
   },
 };
 
@@ -280,6 +347,8 @@ RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f ${rulesFile}
 ExecStop=-/usr/sbin/nft delete table inet sdrr
 ExecStop=-/usr/sbin/nft delete table bridge sdrr
+# Reload re-applies the file atomically (it deletes and re-adds the tables in one transaction): no gap without rules.
+ExecReload=/usr/sbin/nft -f ${rulesFile}
 
 [Install]
 WantedBy=multi-user.target
@@ -304,7 +373,16 @@ export const nftStep: Step = {
     ];
     await run(ctx, "systemctl", ["daemon-reload"]);
     await run(ctx, "systemctl", ["enable", "--now", NFT_UNIT]);
+    // A re-run (`sdrr update` with new rack settings): enable --now doesn't reload a loaded oneshot.
+    // Reload, never restart: a restart runs ExecStop (tables deleted, a gap with no rules) and stops the agent (Requires=).
+    if (done.entries.some((e) => e.step === nftStep.id)) await run(ctx, "systemctl", ["reload", NFT_UNIT]);
     return undo;
+  },
+  /** Stale when the rules file isn't what the rack settings generate now (`sdrr update` after a rack.json network change). */
+  async stale(ctx, input, done) {
+    const forward = await decideForwardDrop(ctx.exec, () => done);
+    const want = generateRuleset({ ...input.spec, dropForeignForward: forward.drop });
+    return fsx.read(ctx, `${PATHS.configDir}/sdrr.nft`)?.toString() === want ? null : "the rack settings changed the rules";
   },
 };
 
@@ -370,6 +448,9 @@ export const probeStep: Step = {
     return [{ op: "rm-tree", path: dest }];
   },
 };
+
+/** Where the rack settings sit in the checkout and in the installed copy. */
+export const RACK_FILE_REL = "config/rack.json";
 
 /** Workspace packages the agent runs on, in dependency order. */
 export const AGENT_PACKAGES = ["shared", "isolation", "mirrors", "agent"] as const;
@@ -445,15 +526,17 @@ const TEST_ROOT_NODE_FS: NodeBinFs = {
 
 /** The environment git runs with on the checkout: no system or global config, no prompts, no lock files. */
 const GIT_ENV = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", HOME: "/nonexistent" };
+/** And no hooks or fsmonitor command from the repository's own config (setup.sh's git_owner passes the same). */
+export const GIT_SAFE_ARGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"] as const;
 
 /**
- * `git <args>` in the checkout, AS THE CHECKOUT'S OWNER (setpriv), never
- * as root on a user's repository: its .git/config could name commands
- * (core.fsmonitor, ...) that git runs. Run directly when we already are
- * that user (a root-owned checkout, or tests).
+ * `git <args>` in the checkout, AS THE CHECKOUT'S OWNER (setpriv, no
+ * supplementary groups), never as root on a user's repository: its
+ * .git/config could name commands (core.fsmonitor, ...) that git runs. Run
+ * directly when we already are that user (a root-owned checkout, or tests).
  */
 async function gitInCheckout(ctx: InstallCtx, srcDir: string, owner: { uid: number; gid: number }, args: string[]) {
-  const git = ["git", "-C", srcDir, ...args];
+  const git = ["git", ...GIT_SAFE_ARGS, "-C", srcDir, ...args];
   const argv = owner.uid === process.geteuid?.() ? git : ["setpriv", `--reuid=${owner.uid}`, `--regid=${owner.gid}`, "--clear-groups", "--", ...git];
   return ctx.exec.run(argv[0]!, argv.slice(1), { timeoutMs: 60_000, env: GIT_ENV });
 }
@@ -476,32 +559,88 @@ export async function checkoutCommit(ctx: InstallCtx, srcDir: string, owner: { u
   if (head.code !== 0 || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) {
     throw new Error(`${srcDir} isn't a git checkout git can read (git rev-parse: ${(head.stderr || head.stdout).trim().split("\n")[0] ?? ""}): enroll copies the agent only from a clean clone`);
   }
-  // Exactly what collectAgentCode copies; --ignored too: an ignored file there would be copied but isn't in the commit.
-  const copied = AGENT_PACKAGES.flatMap((p) => AGENT_PARTS.map((part) => `packages/${p}/${part}`));
+  // Exactly what collectAgentCode copies (and config/rack.json, which goes with it); --ignored too: an ignored file there would be copied but isn't in the commit.
+  const copied = [...AGENT_PACKAGES.flatMap((p) => AGENT_PARTS.map((part) => `packages/${p}/${part}`)), RACK_FILE_REL];
   const st = await gitInCheckout(ctx, srcDir, owner, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--", ...copied]);
   if (st.code !== 0) throw new Error(`git status failed in ${srcDir}: ${(st.stderr || st.stdout).trim().split("\n")[0] ?? ""}`);
   const dirty = st.stdout.split("\n").filter(Boolean);
   if (dirty.length) {
-    throw new Error(`${srcDir} has uncommitted changes in the agent's packages (${dirty.slice(0, 3).map((l) => l.trim()).join(", ")}${dirty.length > 3 ? ", ..." : ""}): ` +
+    throw new Error(`${srcDir} has uncommitted changes in the agent's packages or config/rack.json (${dirty.slice(0, 3).map((l) => l.trim()).join(", ")}${dirty.length > 3 ? ", ..." : ""}): ` +
       "root would run code that isn't in any commit. Commit or stash them (git stash -u), or check out a clean main, then run enroll again");
+  }
+  // git status can't see a file marked skip-worktree or assume-unchanged: it may
+  // differ from the commit while status stays clean. `ls-files -v` tags them
+  // S (skip-worktree) or in lower case (assume-unchanged): any of them, anywhere, is refused.
+  const lf = await gitInCheckout(ctx, srcDir, owner, ["ls-files", "-v", "-z"]);
+  if (lf.code !== 0) throw new Error(`git ls-files failed in ${srcDir}: ${(lf.stderr || lf.stdout).trim().split("\n")[0] ?? ""}`);
+  const hidden = hiddenFromStatus(lf.stdout);
+  if (hidden.length) {
+    throw new Error(`${srcDir} has files git status can't see (skip-worktree or assume-unchanged: ${hidden.slice(0, 3).join(", ")}${hidden.length > 3 ? ", ..." : ""}): ` +
+      "they may differ from the commit. Clear the flags (git update-index --no-skip-worktree --no-assume-unchanged <file>), then run enroll again");
   }
   return commit;
 }
 
+/** The paths `git ls-files -v -z` tags as skip-worktree (S) or assume-unchanged (a lower-case tag). */
+export function hiddenFromStatus(lsFilesVZ: string): string[] {
+  return lsFilesVZ.split("\0").filter((e) => e.length > 2 && e[1] === " " && /^[a-zS]$/.test(e[0]!)).map((e) => e.slice(2));
+}
+
 /** A regular file's bytes, opened with O_NOFOLLOW (a symlink fails to open) and checked with fstat on that same descriptor. */
-export function readRegularNoFollow(abs: string): Buffer {
-  let fd: number;
-  try {
-    // O_NONBLOCK: a FIFO planted in the source must not hang enroll (fstat refuses it next).
-    fd = openSync(abs, fsc.O_RDONLY | fsc.O_NOFOLLOW | fsc.O_NONBLOCK);
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    throw new Error(code === "ELOOP" ? `refusing to copy ${abs}: a symlink in the agent's source` : `can't read ${abs} (${code ?? e})`);
+export function readRegularNoFollow(abs: string, check?: (fstat: { uid: number; mode: number }) => void): Buffer {
+  // safe-read.ts: O_NOFOLLOW | O_NONBLOCK (a FIFO planted in the source must not hang enroll), then fstat.
+  // `check` sees the owner and mode of the very descriptor that was read.
+  let f: RegularFile;
+  try { f = readRegularFileNoFollow(abs); } catch (e) {
+    if (!(e instanceof NotRegularFile)) throw e;
+    if (e.reason === "symlink") throw new Error(`refusing to copy ${abs}: a symlink in the agent's source`);
+    if (e.reason === "not-regular") throw new Error(`refusing to copy ${abs}: not a regular file`);
+    throw new Error(e.reason === "too-big" ? `refusing to copy ${e.message}` : e.message);
   }
-  try {
-    if (!fstatSync(fd).isFile()) throw new Error(`refusing to copy ${abs}: not a regular file`);
-    return readFileSync(fd);
-  } finally { closeSync(fd); }
+  check?.(f);
+  return f.data;
+}
+
+/**
+ * setup.sh's marker at the top of the root-owned snapshot it makes of a
+ * commit (setup.sh SNAP_MARK): the commit id, one line.
+ */
+export const SNAPSHOT_MARK = ".sdrr-source-commit";
+
+/** Who must own a snapshot: root, or the test user under a test root. */
+const codeOwner = (ctx: InstallCtx) => (ctx.root ? process.geteuid?.() : 0);
+
+/**
+ * Why `dir` and every directory above it (up to `top`, "/" on a real
+ * machine) aren't root's alone ([] = they are): each must be a real
+ * directory, owned by root and not group- or world-writable. Otherwise
+ * someone else could swap the code root is about to copy.
+ */
+export function rootOnlyPathProblems(ctx: InstallCtx, dir: string, top = "/"): string[] {
+  const owner = codeOwner(ctx);
+  const p: string[] = [];
+  for (let d = dir; ; d = posix.dirname(d)) {
+    const st = lstatSync(d, { throwIfNoEntry: false });
+    if (!st) p.push(`${d} is missing`);
+    else {
+      if (!st.isDirectory()) p.push(`${d} isn't a directory`);
+      if (st.uid !== owner) p.push(`${d} isn't owned by root`);
+      if (st.mode & 0o022) p.push(`${d} is writable by group or others`);
+    }
+    if (d === "/" || d === top) break;
+  }
+  return p;
+}
+
+/**
+ * Root copies the agent from a git clone only under a test root. On a real
+ * machine, root takes it only from the snapshot ./setup.sh made from git's
+ * objects (never from a working tree someone else may control); a clone
+ * there is refused (null = allowed).
+ */
+export function cloneSourceRefusal(ctx: InstallCtx, src: string, euid = process.geteuid?.()): string | null {
+  if (ctx.root || euid !== 0) return null;
+  return `${src} is a git clone, not the root-owned snapshot of a commit (${SNAPSHOT_MARK}): root copies the agent only from the copy ./setup.sh makes from git's objects. Run ./setup.sh (or ./setup.sh update) from your clone, not sudo sdrr from it`;
 }
 
 /** The files to copy, the commit, and the content-addressed directory they go to (the hash covers every byte and the commit). */
@@ -513,7 +652,27 @@ async function collectAgentCode(ctx: InstallCtx, input: InstallInput): Promise<{
   for (const pkg of AGENT_PACKAGES) {
     if (!lstatSync(`${realSrc}/packages/${pkg}/package.json`, { throwIfNoEntry: false })) throw new Error(`${input.agentSource} has no packages/${pkg}: not an sd-runner-rack checkout`);
   }
-  const commit = await checkoutCommit(ctx, realSrc, srcSt);
+  // Two kinds of source. (1) setup.sh's snapshot: root-owned, made from git's
+  // objects, the commit in its marker; every directory and file must be
+  // root's alone. (2) A git clone (tests, development): clean in what is
+  // copied, nothing hidden from git status, never as root on a real machine.
+  const snapshot = lstatSync(`${realSrc}/${SNAPSHOT_MARK}`, { throwIfNoEntry: false }) !== undefined;
+  const owner = codeOwner(ctx);
+  let commit: string;
+  if (snapshot) {
+    const p = rootOnlyPathProblems(ctx, realSrc, input.agentSourceTop);
+    if (p.length) throw new Error(`the snapshot ${realSrc} isn't root's alone: ${p.join("; ")}`);
+    const mark = readRegularFileNoFollow(`${realSrc}/${SNAPSHOT_MARK}`, 4096);
+    if (mark.uid !== owner || mark.mode & 0o022) throw new Error(`the snapshot's ${SNAPSHOT_MARK} isn't root's alone`);
+    commit = mark.data.toString().trim();
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) throw new Error(`the snapshot's ${SNAPSHOT_MARK} doesn't hold a commit id`);
+  } else {
+    const refusal = cloneSourceRefusal(ctx, realSrc);
+    if (refusal) throw new Error(refusal);
+    commit = await checkoutCommit(ctx, realSrc, srcSt);
+  }
+  const notRootsAlone = (abs: string, st: { uid: number; mode: number }) =>
+    snapshot && (st.uid !== owner || st.mode & 0o022) ? new Error(`refusing to copy ${abs}: in the snapshot but not root's alone (uid ${st.uid}, mode ${(st.mode & 0o7777).toString(8)})`) : null;
   const files: Array<[string, Buffer]> = [];
   const walk = (rel: string) => {
     const abs = `${realSrc}/${rel}`;
@@ -521,6 +680,8 @@ async function collectAgentCode(ctx: InstallCtx, input: InstallInput): Promise<{
     try { st = lstatSync(abs); } catch (e) { throw new Error(`can't read ${abs} (${(e as NodeJS.ErrnoException).code ?? e})`); }
     if (st.isSymbolicLink()) throw new Error(`refusing to copy ${abs}: a symlink in the agent's source`);
     if (st.isDirectory()) {
+      const bad = notRootsAlone(abs, st);
+      if (bad) throw bad;
       let names: string[];
       try { names = readdirSync(abs); } catch (e) { throw new Error(`can't list ${abs} (${(e as NodeJS.ErrnoException).code ?? e})`); }
       // Swapped for a symlink since the lstat? Its real path would differ.
@@ -528,12 +689,15 @@ async function collectAgentCode(ctx: InstallCtx, input: InstallInput): Promise<{
       for (const e of names.sort()) walk(`${rel}/${e}`);
       return;
     }
-    files.push([rel, readRegularNoFollow(abs)]);
+    const data = readRegularNoFollow(abs, (fst) => { const bad = notRootsAlone(abs, fst); if (bad) throw bad; });
+    files.push([rel, data]);
   };
   for (const pkg of AGENT_PACKAGES) {
     for (const part of AGENT_PARTS) if (lstatSync(`${realSrc}/packages/${pkg}/${part}`, { throwIfNoEntry: false })) walk(`packages/${pkg}/${part}`);
   }
   if (!files.some(([rel]) => rel === "packages/agent/src/main.ts")) throw new Error("the agent's main.ts is missing from the checkout");
+  // The rack settings go next to the code, as committed (checkoutCommit refused a modified one): what both processes enforce.
+  files.push([RACK_FILE_REL, Buffer.from(input.rackJson)]);
   const h = createHash("sha256").update(`commit ${commit}\0`);
   for (const [rel, data] of files) h.update(`${rel}\0${data.length}\0`).update(data);
   const version = (JSON.parse(files.find(([rel]) => rel === "packages/agent/package.json")![1].toString()) as { version: string }).version;
@@ -605,6 +769,12 @@ export const agentCodeStep: Step = {
   },
 };
 
+/** The rack settings the installed agent enforces (null if no code is recorded). */
+export function installedRackFile(done: Manifest): string | null {
+  const dir = installedAgentDir(done);
+  return dir ? `${dir}/${RACK_FILE_REL}` : null;
+}
+
 /** Where agentCodeStep last put the code, from the manifest (null if it isn't recorded). */
 export function installedAgentDir(done: Manifest): string | null {
   const a = done.entries.findLast((e) => e.step === AGENT_CODE_STEP)?.undo.find((u) => u.op === "rm-tree");
@@ -612,12 +782,20 @@ export function installedAgentDir(done: Manifest): string | null {
 }
 
 export const AGENT_UNIT = "sdrr-agent.service";
+export const NET_UNIT = "sdrr-agent-net.service";
+
+/**
+ * The ROOT agent: nft, the rack engine, containers, scratch, mirrors. As
+ * tight as nft and Docker allow (they need root and netlink): no home, no
+ * kernel modules/logs/clock, no realtime, no setuid files, native syscalls
+ * only. It never talks to the broker (the net unit does).
+ */
 export const agentUnit = (execStart: string) => `# Generated by sdrr enroll; removed by sdrr remove.
 [Unit]
-Description=sd-runner-rack agent (one JIT runner per job, fresh sandbox each time)
+Description=sd-runner-rack agent, root side (isolation rules, rack engine, one fresh sandbox per job)
 After=network-online.target ${NFT_UNIT} ${ENGINE_UNIT}
 Requires=${NFT_UNIT} ${ENGINE_UNIT}
-Wants=network-online.target
+Wants=network-online.target ${NET_UNIT}
 
 [Service]
 ExecStart=${execStart}
@@ -628,15 +806,78 @@ ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
 UMask=0077
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# nft speaks netlink; the self-test's host controls use TCP; docker and the agent socket are unix sockets.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
+`;
+
+/**
+ * The NET side, as the locked sdrr-agent user: the broker client and the
+ * machine key, nothing else. No capabilities at all, a read-only system,
+ * no home, no devices, only unix and IP sockets, the @system-service
+ * syscall set. Its one writable place is its RuntimeDirectory, the status
+ * file's /run/sdrr-status. MemoryDenyWriteExecute is deliberately NOT set:
+ * Node's JIT (V8) writes code to memory and then runs it, so the process
+ * wouldn't start with it.
+ */
+export const netUnit = (execStart: string) => `# Generated by sdrr enroll; removed by sdrr remove.
+[Unit]
+Description=sd-runner-rack agent, network side (broker client; runs as the locked ${NET_USER} user)
+After=network-online.target ${AGENT_UNIT}
+Wants=network-online.target
+
+[Service]
+User=${NET_USER}
+Group=${NET_USER}
+ExecStart=${execStart}
+Restart=always
+RestartSec=5
+RuntimeDirectory=sdrr-status
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# A filtered call fails with EPERM instead of killing the process (then it logs why and systemd restarts it).
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
 `;
 
 export const agentStep: Step = {
-  id: "agent", title: "Install the sdrr-agent service",
+  id: "agent", title: "Install the agent's two services (root side, and the network side as sdrr-agent)",
   async apply(ctx, input, done) {
-    const cfg = `${PATHS.configDir}/agent.json`, unit = `/etc/systemd/system/${AGENT_UNIT}`;
+    const cfg = `${PATHS.configDir}/agent.json`, unit = `/etc/systemd/system/${AGENT_UNIT}`, nunit = `/etc/systemd/system/${NET_UNIT}`;
+    // agent.json holds this machine's values only, and needs the identity the broker assigned.
+    if (!input.local.machine_id || !input.local.machine_public_key) throw new Error("no machine id yet (the broker registration didn't finish): refusing to install the services");
     // Only the root-owned copy runs, never the checkout (agentCodeStep).
     const dir = installedAgentDir(done);
     if (!dir || !fsx.exists(ctx, `${dir}/packages/agent/src/main.ts`)) throw new Error("the agent's code isn't installed under /opt/sdrr/agent (agent-code step): refusing to install the service");
@@ -646,23 +887,34 @@ export const agentStep: Step = {
     // unit: a symlink anyone could repoint later is never what root runs.
     const node = nodeBinProblems(input.nodeBin, input.nodeBinFs ?? (ctx.root ? TEST_ROOT_NODE_FS : realNodeBinFs));
     if (!node.real) throw new Error(node.problems.join("; "));
-    fsx.write(ctx, cfg, input.agentConfigJson, 0o600);
+    const local: LocalConfig = { machine_id: input.local.machine_id, machine_public_key: input.local.machine_public_key, slots: input.local.slots, lan: input.local.lan };
+    fsx.write(ctx, cfg, `${JSON.stringify(local, null, 2)}\n`, 0o600);
     fsx.write(ctx, unit, agentUnit(`${node.real} ${dir}/packages/agent/src/main.ts`), 0o644);
+    fsx.write(ctx, nunit, netUnit(`${node.real} ${dir}/packages/agent/src/net-main.ts`), 0o644);
     await run(ctx, "systemctl", ["daemon-reload"]);
+    // Root first: it opens the socket the net side connects to.
     await run(ctx, "systemctl", ["enable", "--now", AGENT_UNIT]);
+    await run(ctx, "systemctl", ["enable", "--now", NET_UNIT]);
     // A re-run (new code): enable --now doesn't restart a running service.
-    if (done.entries.some((e) => e.step === agentStep.id)) await run(ctx, "systemctl", ["restart", AGENT_UNIT]);
+    if (done.entries.some((e) => e.step === agentStep.id)) {
+      await run(ctx, "systemctl", ["restart", AGENT_UNIT]);
+      await run(ctx, "systemctl", ["restart", NET_UNIT]);
+    }
     return [
-      // Last: the status dir the agent made (after the agent is stopped).
-      { op: "rm-tree", path: STATUS_DIR },
-      { op: "rm", path: cfg }, { op: "cmd", cmd: "systemctl", args: ["daemon-reload"], tolerate: true }, { op: "rm", path: unit },
+      // Last: the status and socket dirs (after both services are stopped).
+      { op: "rm-tree", path: STATUS_DIR }, { op: "rm-tree", path: IPC_SOCKET_DIR },
+      { op: "rm", path: cfg }, { op: "cmd", cmd: "systemctl", args: ["daemon-reload"], tolerate: true }, { op: "rm", path: unit }, { op: "rm", path: nunit },
       { op: "cmd", cmd: "systemctl", args: ["disable", "--now", AGENT_UNIT], tolerate: true },
+      { op: "cmd", cmd: "systemctl", args: ["disable", "--now", NET_UNIT], tolerate: true },
     ];
   },
   async stale(ctx, _input, done) {
     const dir = installedAgentDir(done);
     const unit = fsx.read(ctx, `/etc/systemd/system/${AGENT_UNIT}`)?.toString() ?? "";
-    return dir && !unit.includes(` ${dir}/packages/agent/src/main.ts\n`) ? `the service doesn't run the latest copy (${dir})` : null;
+    const nunit = fsx.read(ctx, `/etc/systemd/system/${NET_UNIT}`)?.toString() ?? "";
+    if (!dir) return null;
+    if (!unit.includes(` ${dir}/packages/agent/src/main.ts\n`) || !nunit.includes(` ${dir}/packages/agent/src/net-main.ts\n`)) return `the services don't run the latest copy (${dir})`;
+    return null;
   },
 };
 
@@ -704,4 +956,4 @@ export const hygieneStep: Step = {
 };
 
 /** The install plan, in order. The agent unit is last: nothing runs before everything else is in place. */
-export const INSTALL_STEPS: readonly Step[] = [dirsStep, dockerRepoStep, packagesStep, runtimeStep, sysctlStep, nftStep, engineStep, probeStep, hygieneStep, agentCodeStep, agentStep];
+export const INSTALL_STEPS: readonly Step[] = [userStep, dirsStep, dockerRepoStep, packagesStep, runtimeStep, sysctlStep, nftStep, engineStep, probeStep, hygieneStep, agentCodeStep, agentStep];

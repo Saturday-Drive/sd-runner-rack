@@ -18,20 +18,8 @@ const read = (p: string) => readFileSync(join(REPO, p), "utf8");
 const contractText = read("images/flavors.json");
 const contract = parseFlavorContract(contractText);
 
-/** Dockerfile instructions with continuations joined and comments dropped. */
-export function instructions(text: string): Array<{ op: string; args: string }> {
-  const out: Array<{ op: string; args: string }> = [];
-  let buf = "";
-  for (const raw of text.split("\n")) {
-    if (/^\s*#/.test(raw)) continue;
-    buf += (buf ? " " : "") + raw.replace(/\\\s*$/, "").trim();
-    if (/\\\s*$/.test(raw)) continue;
-    const m = /^(\w+)\s+([\s\S]*)$/.exec(buf.trim());
-    if (m) out.push({ op: m[1]!.toUpperCase(), args: m[2]! });
-    buf = "";
-  }
-  return out;
-}
+import { instructions } from "./dockerfile-lib.ts";
+export { instructions };
 
 const DIGEST_REF = /@sha256:[0-9a-f]{64}$/;
 
@@ -227,7 +215,7 @@ test("flavors: the baked mirror env equals the mirror table (one source of truth
 
 test("flavors: Node and Composer pins are full SHA-256 values and the runner version matches", () => {
   const t = read("images/flavors.Dockerfile");
-  for (const k of ["NODE24_SHA256_X64", "NODE24_SHA256_ARM64", "NODE22_SHA256_X64", "NODE22_SHA256_ARM64", "COMPOSER_SHA256"]) {
+  for (const k of ["NODE24_SHA256_X64", "NODE24_SHA256_ARM64", "NODE22_SHA256_X64", "NODE22_SHA256_ARM64", "COMPOSER_SHA256", "WPCLI_SHA256"]) {
     assert.match(t, new RegExp(`ARG ${k}=[0-9a-f]{64}\\n`), k);
   }
   assert.match(t, new RegExp(`actions-runner:${contract.runnerVersion.replace(/\./g, "\\.")}@sha256:`));
@@ -255,11 +243,16 @@ export function crossFilePinProblems(dockerfiles: Record<string, string>, runtim
     ["NODE24_VERSION", /'node --version' '(v[\d.]+)'/],
     ["NODE22_VERSION", /'\/opt\/node22\/bin\/node --version' '(v[\d.]+)'/],
     ["COMPOSER_VERSION", /'Composer version ([\d.]+)'/],
+    ["WPCLI_VERSION", /'WP-CLI ([\d.]+)'/],
   ];
   for (const [k, re] of want) {
     const pinned = arg(k), expected = re.exec(runtimeTest)?.[1];
     if (!pinned || !expected || pinned !== expected) p.push(`${k}: Dockerfile ${pinned ?? "missing"}, test-flavors-runtime.sh expects ${expected ?? "nothing"}`);
   }
+  // The php flavor's version list (a quoted word list, so not matched by `arg`).
+  const versions = /^ARG PHP_VERSIONS="([^"]*)"$/m.exec(flavors)?.[1];
+  const expectedVersions = /^\tphp_versions='([^']*)'$/m.exec(runtimeTest)?.[1];
+  if (!versions || versions !== expectedVersions) p.push(`PHP_VERSIONS: Dockerfile "${versions ?? "missing"}", test-flavors-runtime.sh expects "${expectedVersions ?? "nothing"}"`);
   return p;
 }
 
@@ -282,6 +275,9 @@ test("cross-file pin checker catches each disagreement (negative cases)", () => 
     [files, rt.replace(/'node --version' 'v[\d.]+'/, "'node --version' 'v24.0.0'"), /NODE24_VERSION/],
     [files, rt.replace(/(\/opt\/node22\/bin\/node --version' )'v[\d.]+'/, "$1'v22.0.0'"), /NODE22_VERSION/],
     [files, rt.replace(/Composer version [\d.]+/, "Composer version 2.0.0"), /COMPOSER_VERSION/],
+    [files, rt.replace(/WP-CLI [\d.]+/, "WP-CLI 2.0.0"), /WPCLI_VERSION/],
+    [files, rt.replace(/^\tphp_versions=.*$/m, "\tphp_versions='8.1 8.2 8.3 8.4 8.5'"), /PHP_VERSIONS/],
+    [{ ...files, "images/flavors.Dockerfile": files["images/flavors.Dockerfile"]!.replace(/^ARG PHP_VERSIONS=.*$/m, 'ARG PHP_VERSIONS="8.0 8.1 8.2 8.3 8.4"') }, rt, /PHP_VERSIONS/],
     [{ ...files, "images/flavors.Dockerfile": files["images/flavors.Dockerfile"]!.replace(/^ARG COMPOSER_VERSION=.*$/m, "") }, rt, /COMPOSER_VERSION: Dockerfile missing/],
   ];
   for (const [f, r, want] of cases) assert.ok(crossFilePinProblems(f, r).some((p) => want.test(p)), String(want));
@@ -292,5 +288,8 @@ test("committed keyrings: fingerprint lists are well-formed", () => {
   assert.ok(fprs.length >= 5);
   for (const f of fprs) assert.match(f, /^[0-9A-F]{40}$/);
   assert.equal(read("images/keys/composer-release-key.fingerprint").trim(), "161DFBE342889F01DDAC4E61CBB3D576F2A0946F");
+  assert.equal(read("images/keys/wp-cli-release-key.fingerprint").trim(), "63AF7AA15067C05616FDDD88A3A2E8F226F0BC06");
+  assert.equal(read("images/keys/ondrej-php-ppa-key.fingerprint").trim(), "B8DC7E53946656EFBCE4C1DD71DAEAAB4AD4CAB6");
+  for (const k of ["wp-cli-release-key.asc", "ondrej-php-ppa-key.asc"]) assert.match(read(`images/keys/${k}`), /^-----BEGIN PGP PUBLIC KEY BLOCK-----/, k);
   assert.match(read("images/keys/nodejs-release-keys.asc"), /^-----BEGIN PGP PUBLIC KEY BLOCK-----/);
 });

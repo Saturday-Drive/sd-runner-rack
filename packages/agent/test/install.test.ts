@@ -21,7 +21,7 @@ import { enrollTurnedOnForwarding, loadManifest } from "../src/install/manifest.
 import { PINS, type Pins } from "../src/install/pins.ts";
 import { applyPlan, removeAll } from "../src/install/run.ts";
 import { removeMachine, rulesRemovalProblems } from "../src/ops.ts";
-import { INSTALL_STEPS, agentCodeDirProblems, agentCodeStep, agentStep, checkoutCommit, engineConfigProblems, installedAgentDir, nodeBinProblems, readRegularNoFollow, type InstallInput, type NodeBinFs } from "../src/install/steps.ts";
+import { INSTALL_STEPS, SNAPSHOT_MARK, agentCodeDirProblems, agentCodeStep, agentStep, checkoutCommit, cloneSourceRefusal, engineConfigProblems, hiddenFromStatus, installedAgentDir, nodeBinProblems, readRegularNoFollow, type InstallInput, type NodeBinFs } from "../src/install/steps.ts";
 import { StepFailed } from "../src/install/manifest.ts";
 import { realExec } from "../src/sys.ts";
 import { spawnSync } from "node:child_process";
@@ -32,7 +32,7 @@ const REPO = join(import.meta.dirname, "..", "..", "..");
 import { spec } from "../../isolation/test/fixtures.ts";
 import type { Call } from "./helpers.ts";
 import { DOCKER_FORWARD_DROP, nftChains } from "./fakehost.ts";
-import { fakeExec, quietLog, withTmp } from "./helpers.ts";
+import { fakeAccounts, fakeExec, quietLog, seedAccounts, withTmp } from "./helpers.ts";
 
 const GVISOR_BYTES = Buffer.from("fake gvisor tarball");
 const KATA_BYTES = Buffer.from("fake kata tarball");
@@ -65,6 +65,10 @@ interface SysState {
   /** The checkout's HEAD (default "a" x 40) and `git status --porcelain` output (default clean). */
   gitHead?: string;
   gitStatus?: string;
+  /** `git ls-files -v -z` output (default: nothing hidden from status). */
+  gitLsFiles?: string;
+  /** chown calls ("owner path"), recorded by the fake. */
+  chowns?: string[];
 }
 
 /** A fake Ubuntu host. Files live under `root`; commands mutate `s`. */
@@ -72,6 +76,8 @@ function fakeUbuntu(root: string, s: SysState) {
   const r = (p: string) => (p.startsWith(root) ? p : join(root, p));
   return fakeExec((c) => {
     if (s.failOn?.(c)) return { code: 1, stderr: `injected failure: ${c.cmd} ${c.args.join(" ")}` };
+    const acct = fakeAccounts(root, c, { chowns: s.chowns ?? [] });
+    if (acct) return acct;
     const a = c.args;
     switch (c.cmd) {
       case "dpkg-query": return { stdout: s.installed.has(a[2]!) ? "install ok installed" : "unknown ok not-installed" };
@@ -138,6 +144,7 @@ function fakeUbuntu(root: string, s: SysState) {
         if (a.includes("--show-toplevel")) return { stdout: `${a[a.indexOf("-C") + 1]}\n` };
         if (a.includes("rev-parse")) return { stdout: `${s.gitHead ?? "a".repeat(40)}\n` };
         if (a.includes("status")) return { stdout: s.gitStatus ?? "" };
+        if (a.includes("ls-files")) return { stdout: s.gitLsFiles ?? "" };
         return { code: 1, stderr: `unexpected git ${a.join(" ")}` };
       case "ctr":
         if (a.join(" ") === "--namespace sdrr containers list --quiet") return { stdout: (s.containers ?? []).map((x) => `${x}\n`).join("") };
@@ -171,11 +178,13 @@ function seedHost(root: string, extra: (root: string) => void = () => undefined)
   writeFileSync(join(root, "home/nico/.ssh/authorized_keys"), "ssh-ed25519 AAAA nico\n");
   writeFileSync(join(root, "usr/sbin/sshd"), "");
   writeFileSync(join(root, "etc/apt/apt.conf.d/20auto-upgrades"), 'APT::Periodic::Update-Package-Lists "0";\n');
+  seedAccounts(root);
   extra(root);
 }
 
 const INPUT = (runtime: InstallInput["runtime"] = "gvisor"): InstallInput => ({
-  runtime, spec: spec(), agentConfigJson: '{"fake":"config"}\n', images: [`ghcr.io/saturday-drive/sdrr-base@sha256:${"b".repeat(64)}`],
+  runtime, spec: spec(), local: { slots: 1, lan: { hosts: [], names: [] }, machine_id: "abcdefghij", machine_public_key: "A".repeat(43) },
+  rackJson: '{"rack_config_version":3}\n', images: [`ghcr.io/saturday-drive/sdrr-base@sha256:${"b".repeat(64)}`],
   probeSource: PROBE_DIR, agentSource: REPO, nodeBin: "/usr/bin/node",
 });
 
@@ -450,7 +459,7 @@ test("a wrong Docker key fingerprint aborts before the key is trusted; remove un
   const ctx = ctxFor(root, s);
   await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /fingerprint is 0000.*refusing it/);
   assert.ok(!readdirSync(join(root, "etc/apt/keyrings")).includes("sdrr-docker.asc"));
-  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["dirs"]);
+  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["user", "dirs"]);
   assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
   assert.deepEqual(snapshotTree(root), before);
 }));
@@ -462,7 +471,7 @@ test("a checksum mismatch deletes the download and installs nothing from it", ()
   await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), (e: unknown) => e instanceof ChecksumMismatch);
   assert.ok(!readdirSync(join(root, "opt/sdrr/runtimes")).some((n) => n.startsWith("gvisor")), "no runtime dir");
   assert.deepEqual(readdirSync(join(root, "opt/sdrr/runtimes/.dl")), [], "the bad download is gone");
-  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["dirs", "docker-apt-repo", "packages"]);
+  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["user", "dirs", "docker-apt-repo", "packages"]);
 }));
 
 test("a failure half-way, then a re-run continues; remove after a partial install is exact", () => withTmp(async (root) => {
@@ -472,7 +481,7 @@ test("a failure half-way, then a re-run continues; remove after a partial instal
   const ctx = ctxFor(root, s);
   await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /sdrr-docker\.service failed/);
   const done = loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step);
-  assert.deepEqual(done, ["dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft", "engine:partial"], "the engine's partial changes are recorded");
+  assert.deepEqual(done, ["user", "dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft", "engine:partial"], "the engine's partial changes are recorded");
   // Fixed: the re-run skips what's done and finishes.
   s.failOn = undefined;
   const m = await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
@@ -498,16 +507,16 @@ test("remove stops each unit first, then deletes its file, then reloads systemd"
   const seen: string[] = [];
   const inner = exec.run.bind(exec);
   exec.run = async (cmd, args, opts) => {
-    if (cmd === "systemctl") seen.push(`${args.join(" ")} [${["sdrr-agent.service", "sdrr-docker.service", "sdrr-nft.service"].map((u) => (statSync(unitFile(u), { throwIfNoEntry: false }) ? "1" : "0")).join("")}]`);
+    if (cmd === "systemctl") seen.push(`${args.join(" ")} [${["sdrr-agent.service", "sdrr-agent-net.service", "sdrr-docker.service", "sdrr-nft.service"].map((u) => (statSync(unitFile(u), { throwIfNoEntry: false }) ? "1" : "0")).join("")}]`);
     return inner(cmd, args, opts);
   };
   await removeAll(ctx, MANIFEST);
   assert.ok(exec.calls.length > start);
   const disables = seen.filter((l) => l.startsWith("disable --now"));
-  assert.deepEqual(disables.map((l) => l.split(" ")[2]), ["sdrr-agent.service", "sdrr-docker.service", "sdrr-nft.service"], "agent first, engine next, rules last");
-  // Each reload happens after the unit file it follows is gone: agent's reload sees [0..], etc.
+  assert.deepEqual(disables.map((l) => l.split(" ")[2]), ["sdrr-agent-net.service", "sdrr-agent.service", "sdrr-docker.service", "sdrr-nft.service"], "the net side, then root's agent, the engine next, rules last");
+  // Each reload happens after the unit files it follows are gone: the agents' reload sees [00..], etc.
   const reloads = seen.filter((l) => l.startsWith("daemon-reload"));
-  assert.deepEqual(reloads, ["daemon-reload [011]", "daemon-reload [001]", "daemon-reload [000]"]);
+  assert.deepEqual(reloads, ["daemon-reload [0011]", "daemon-reload [0001]", "daemon-reload [0000]"]);
 }));
 
 test("Kata with KVM installs and links /opt/kata; a foreign /opt/kata is refused", () => withTmp(async (root) => {
@@ -727,11 +736,12 @@ test("remove: keeps the rules (and everything older) while the agent, the engine
     assert.equal(s.forward, "1", `${name}: nothing older than the rules was undone`);
     assert.ok(s.installed.has("docker-ce"), name);
     const kept = loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step);
-    assert.deepEqual(kept.slice(0, 6), ["dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft"], `${name}: the manifest still records them`);
+    assert.deepEqual(kept.slice(0, 7), ["user", "dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft"], `${name}: the manifest still records them`);
     // Fixed: a second remove finishes the job.
     s.failOn = undefined;
     s.containers = [];
     s.enabled.delete("sdrr-agent.service");
+    s.enabled.delete("sdrr-agent-net.service");
     s.enabled.delete("sdrr-docker.service");
     const again = await removeMachine(ctx, MANIFEST, null);
     assert.deepEqual(again.errors, [], name);
@@ -746,12 +756,15 @@ test("rulesRemovalProblems: only inactive/failed/unknown units and an empty cont
     if (c.cmd === "ctr") return ctr;
     return { code: 127 };
   });
-  for (const st of ["inactive", "failed", "unknown"]) assert.deepEqual(await rulesRemovalProblems(exec({ "sdrr-agent.service": st, "sdrr-docker.service": st }, { stdout: "" })), [], st);
+  const all = (st: string) => ({ "sdrr-agent.service": st, "sdrr-agent-net.service": st, "sdrr-docker.service": st });
+  for (const st of ["inactive", "failed", "unknown"]) assert.deepEqual(await rulesRemovalProblems(exec(all(st), { stdout: "" })), [], st);
   for (const st of ["active", "activating", "deactivating", "reloading", ""]) {
-    assert.equal((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": st }, { stdout: "" }))).length, 1, JSON.stringify(st));
+    assert.equal((await rulesRemovalProblems(exec({ ...all("inactive"), "sdrr-docker.service": st }, { stdout: "" }))).length, 1, JSON.stringify(st));
+    // The net side still running counts too: it could still be handing a JIT config to a job.
+    assert.equal((await rulesRemovalProblems(exec({ ...all("inactive"), "sdrr-agent-net.service": st }, { stdout: "" }))).length, 1, `net ${JSON.stringify(st)}`);
   }
-  assert.equal((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": "inactive" }, { stdout: "a\nb\nc\nd\n" }))).length, 1);
-  assert.match((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": "inactive" }, { code: 1, stdout: "" })))[0]!, /can't list/);
+  assert.equal((await rulesRemovalProblems(exec(all("inactive"), { stdout: "a\nb\nc\nd\n" }))).length, 1);
+  assert.match((await rulesRemovalProblems(exec(all("inactive"), { code: 1, stdout: "" })))[0]!, /can't list/);
 });
 
 // ---------------------------------------------------------------- agent code: clean commit, no-follow reads, root-only dirs
@@ -788,7 +801,7 @@ test("agent code: only from a clean git checkout (real git): dirty, untracked or
   assert.equal(readFileSync(join(root, "sys", dir, "COMMIT"), "utf8"), `${head}\n`);
   // A modified tracked file.
   writeFileSync(join(src, "packages/agent/src/main.ts"), "// changed\n");
-  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /has uncommitted changes in the agent's packages \(M packages\/agent\/src\/main\.ts\)/);
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /has uncommitted changes in the agent's packages or config\/rack\.json \(M packages\/agent\/src\/main\.ts\)/);
   spawnSync("git", ["-C", src, "checkout", "--", "."]);
   // An untracked file in a copied package.
   writeFileSync(join(src, "packages/shared/src/extra.ts"), "export {};\n");
@@ -817,14 +830,14 @@ test("agent code: git runs as the checkout's owner via setpriv when that isn't u
   assert.equal(await checkoutCommit(ctx, "/home/nico/sd-runner-rack", { uid: 4242, gid: 4343 }), "b".repeat(40));
   for (const c of exec.calls) {
     assert.equal(c.cmd, "setpriv");
-    assert.deepEqual(c.args.slice(0, 6), ["--reuid=4242", "--regid=4343", "--clear-groups", "--", "git", "-C"]);
+    assert.deepEqual(c.args.slice(0, 10), ["--reuid=4242", "--regid=4343", "--clear-groups", "--", "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C"]);
     assert.equal(c.opts?.env?.GIT_CONFIG_NOSYSTEM, "1");
     assert.equal(c.opts?.env?.GIT_CONFIG_GLOBAL, "/dev/null");
   }
   // Our own checkout: git directly.
   const mine = fakeExec(fakeGit);
   await checkoutCommit({ ...ctx, exec: mine }, "/srv/x", { uid: process.geteuid!(), gid: 0 });
-  assert.ok(mine.calls.every((c) => c.cmd === "git"));
+  assert.ok(mine.calls.every((c) => c.cmd === "git" && c.args.join(" ").startsWith("-c core.hooksPath=/dev/null -c core.fsmonitor=false -C ")), "no hooks or fsmonitor either way");
   // A HEAD that isn't a commit id, or git failing: refused.
   await assert.rejects(checkoutCommit({ ...ctx, exec: fakeExec((c) => (c.args.includes("--verify") ? { stdout: "HEAD\n" } : fakeGit(c))) }, "/srv/x", { uid: 1, gid: 1 }), /isn't a git checkout/);
   await assert.rejects(checkoutCommit({ ...ctx, exec: fakeExec((c) => (c.args.includes("status") ? { code: 128, stderr: "fatal: x" } : fakeGit(c))) }, "/srv/x", { uid: 1, gid: 1 }), /git status failed/);
@@ -833,6 +846,85 @@ test("agent code: git runs as the checkout's owner via setpriv when that isn't u
   // The dirty check covers exactly what is copied, ignored files included.
   const st = exec.calls.find((c) => c.args.includes("status"))!;
   assert.ok(st.args.includes("--ignored=matching") && st.args.includes("packages/agent/src") && st.args.includes("packages/isolation/probe"));
+});
+
+test("agent code: a clone with a file hidden from git status (skip-worktree or assume-unchanged), anywhere, is refused (real git)", () => withTmp(async (root) => {
+  const src = fakeCheckout(join(root, "src"), true);
+  mkdirSync(join(root, "sys", "opt/sdrr"), { recursive: true });
+  const ctx = realCtx(join(root, "sys"));
+  const git = (...a: string[]) => assert.equal(spawnSync("git", ["-C", src, ...a]).status, 0, a.join(" "));
+  // skip-worktree, then a change root would copy: git status stays clean.
+  git("update-index", "--skip-worktree", "packages/agent/src/main.ts");
+  writeFileSync(join(src, "packages/agent/src/main.ts"), "// not in any commit\n");
+  assert.equal(spawnSync("git", ["-C", src, "status", "--porcelain"], { encoding: "utf8" }).stdout, "", "status can't see it");
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /git status can't see \(skip-worktree or assume-unchanged: packages\/agent\/src\/main\.ts\)/);
+  git("update-index", "--no-skip-worktree", "packages/agent/src/main.ts");
+  git("checkout", "--", ".");
+  // assume-unchanged on a file outside the copied packages: still refused (anywhere in the clone).
+  writeFileSync(join(src, "README.md"), "x\n");
+  git("add", "README.md");
+  git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "readme");
+  git("update-index", "--assume-unchanged", "README.md");
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /skip-worktree or assume-unchanged: README\.md/);
+  git("update-index", "--no-assume-unchanged", "README.md");
+  await agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0());
+}));
+
+test("hiddenFromStatus: only S and lower-case tags of `git ls-files -v -z`", () => {
+  assert.deepEqual(hiddenFromStatus("H a\0S b c\0h d\0s e\0M f\0C g\0"), ["b c", "d", "e"]);
+  assert.deepEqual(hiddenFromStatus(""), []);
+});
+
+/** setup.sh's snapshot of a commit, as the test user owns it: the four packages, no .git, the marker. */
+function fakeSnapshot(dir: string, commit = "d".repeat(40)): string {
+  fakeCheckout(dir);
+  writeFileSync(join(dir, SNAPSHOT_MARK), `${commit}\n`);
+  assert.equal(spawnSync("chmod", ["-R", "go-w", dir]).status, 0);
+  return dir;
+}
+
+test("agent code from setup.sh's snapshot: the marker's commit, no git at all, and only if every directory and file is root's alone (negative cases)", () => withTmp(async (root) => {
+  const sys = join(root, "sys");
+  mkdirSync(join(sys, "opt/sdrr"), { recursive: true });
+  const exec = fakeExec();
+  const ctx: InstallCtx = { exec, root: sys, log: quietLog(), now: () => new Date("2026-11-19T10:00:00Z") };
+  const snapIn = (name: string, commit?: string) => fakeSnapshot(join(root, "snaps", name), commit);
+  mkdirSync(join(root, "snaps"), { mode: 0o755 });
+  const input = (src: string) => ({ ...INPUT(), agentSource: src, agentSourceTop: root });
+  // Good: copied, COMMIT is the marker's, git never ran.
+  const undo = await agentCodeStep.apply(ctx, input(snapIn("ok")), m0());
+  assert.equal(readFileSync(join(sys, (undo[0] as { path: string }).path, "COMMIT"), "utf8"), `${"d".repeat(40)}\n`);
+  assert.ok(!exec.calls.some((c) => c.cmd === "git" || c.cmd === "setpriv"), JSON.stringify(exec.calls));
+  // A marker that isn't a commit id.
+  await assert.rejects(agentCodeStep.apply(ctx, input(snapIn("badmark", "main")), m0()), /doesn't hold a commit id/);
+  // A group-writable file inside.
+  const f = snapIn("gwfile");
+  chmodSync(join(f, "packages/shared/src/index.ts"), 0o664);
+  await assert.rejects(agentCodeStep.apply(ctx, input(f), m0()), /refusing to copy .*shared\/src\/index\.ts: in the snapshot but not root's alone \(uid \d+, mode 664\)/);
+  // A world-writable directory inside.
+  const d = snapIn("wwdir");
+  chmodSync(join(d, "packages/mirrors/src"), 0o777);
+  await assert.rejects(agentCodeStep.apply(ctx, input(d), m0()), /mirrors\/src: in the snapshot but not root's alone/);
+  // The snapshot itself, or a directory above it, writable by others.
+  const s = snapIn("gwtop");
+  chmodSync(s, 0o775);
+  await assert.rejects(agentCodeStep.apply(ctx, input(s), m0()), /isn't root's alone: .*gwtop is writable by group or others/);
+  chmodSync(s, 0o755);
+  chmodSync(join(root, "snaps"), 0o777);
+  await assert.rejects(agentCodeStep.apply(ctx, input(s), m0()), /snaps is writable by group or others/);
+  chmodSync(join(root, "snaps"), 0o755);
+  // A marker that is a symlink.
+  const l = snapIn("linkmark");
+  rmSync(join(l, SNAPSHOT_MARK));
+  symlinkSync(join(f, SNAPSHOT_MARK), join(l, SNAPSHOT_MARK));
+  await assert.rejects(agentCodeStep.apply(ctx, input(l), m0()), /is a symlink/);
+}));
+
+test("agent code: root on a real machine never copies from a git clone (only from setup.sh's snapshot); tests and non-root may", () => {
+  const real: InstallCtx = { exec: fakeExec(), root: "", log: quietLog(), now: () => new Date() };
+  assert.match(cloneSourceRefusal(real, "/home/nico/sd-runner-rack", 0) ?? "", /is a git clone, not the root-owned snapshot of a commit .*Run \.\/setup\.sh/);
+  assert.equal(cloneSourceRefusal(real, "/home/nico/sd-runner-rack", 1000), null);
+  assert.equal(cloneSourceRefusal({ ...real, root: "/tmp/test-root" }, "/home/nico/sd-runner-rack", 0), null);
 });
 
 test("agent code: files are read with O_NOFOLLOW + fstat; a symlink, a FIFO or a directory is refused", () => withTmp((dir) => {
@@ -910,4 +1002,23 @@ test("re-running enroll after the checkout moved to a new commit refreshes the c
   s.gitStatus = "";
   assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
   assert.deepEqual(snapshotTree(root), before, "both copies are gone");
+}));
+
+test("remove: an undo that fails keeps exactly that entry in the manifest (the config dir's own undo doesn't lose it); a re-run finishes", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state({ failOn: (c) => c.cmd === "userdel" });
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.match(readFileSync(join(root, "etc/passwd"), "utf8"), /^sdrr-agent:/m, "the user step ran");
+  const r = await removeAll(ctx, MANIFEST);
+  assert.ok(r.errors.some((e) => /^user: userdel sdrr-agent failed/.test(e)), JSON.stringify(r.errors));
+  // Before the fix, the dirs step's rm-tree of /etc/sd-runner-rack took the manifest with it: nothing left to re-run.
+  const kept = loadManifest(join(root, MANIFEST));
+  assert.ok(kept, "the manifest is written back");
+  assert.deepEqual(kept.entries.map((e) => e.step), ["user", "dirs"], "what didn't undo, and the entry that removes the manifest's own directory");
+  s.failOn = undefined;
+  const again = await removeAll(ctx, MANIFEST);
+  assert.deepEqual(again.errors, []);
+  assert.deepEqual(snapshotTree(root), before, "the user is gone too, and the root is as before");
 }));

@@ -5,11 +5,11 @@ description: How to edit sd-runner-rack's design docs — house style, the ✅/�
 
 # Editing the sd-runner-rack docs
 
-The repo is design-phase: **the docs are the spec**. A contradiction between two docs is a bug.
+**The docs are the design spec**, and the v1 code implements them (map: `sdrr-code` skill). A contradiction between two docs, or between a doc and the code, is a bug. The code is tested against fakes only until `docs/MANUAL-CHECKLIST.md` says otherwise, so no doc may say a mechanism works on a real host without that evidence.
 
 ## Style (match what's there)
 - Plain, short sentences. Bold the one thing a reader must not miss. Tables for comparisons and rules.
-- Say what's decided, what's open, what's untested. "Planned interface" banners stay until the code exists.
+- Say what's decided, what's open, what's untested. "Planned interface" banners stay until the code exists; once it does, name the code path.
 - No marketing, no hedging filler. Cite GitHub's own wording when a rule comes from GitHub (quote it).
 - Commit subjects: `docs: <what changed>` (see `git log`). Branch first; commit/push only when asked.
 
@@ -22,11 +22,13 @@ The repo is design-phase: **the docs are the spec**. A contradiction between two
 | Change | Also update |
 |---|---|
 | A security rule or accepted risk | THREAT-MODEL (source of truth), README "six rules", SECURITY.md, CLAUDE.md, `.claude/skills/sdrr-rules` |
-| Blocked ranges / DNS / bridges | NETWORK-ISOLATION (source), SANDBOX self-test table, `bench/isolation/*.nft`, `bench/config.example.json` `dns` |
-| Container flags / runtime | SANDBOX (source), ARCHITECTURE components, TEST-PLAN-M2 matrix, `bench/lib/core.ts` |
+| Blocked ranges / DNS / bridges | NETWORK-ISOLATION (source), SANDBOX self-test table, `packages/shared/src/constants.ts` + `packages/isolation/src/ruleset.ts` (v1), `bench/isolation/*.nft` and `bench/config.example.json` `dns` (M2 bench) |
+| Container flags / runtime | SANDBOX (source), ARCHITECTURE components, TEST-PLAN-M2 matrix, `packages/isolation/src/container.ts` and `runtime.ts` (v1), `bench/lib/core.ts` (bench) |
 | A caching rule or mirror | CACHING (source), NETWORK-ISOLATION `sdrr-svc`, USING-THE-RACK, THREAT-MODEL risks |
-| A CLI command | ARCHITECTURE components (source), README quickstart, INSTALL, SECURITY |
-| Broker API / hardening | ARCHITECTURE (source), ADMIN-SETUP, USING-THE-RACK (capacity/fallback) |
+| A CLI command | ARCHITECTURE components (source), README quickstart, INSTALL, SECURITY, `packages/cli/README.md` |
+| Broker API / hardening | ARCHITECTURE (source), ADMIN-SETUP, USING-THE-RACK (capacity/fallback), `broker/README.md`, `packages/shared/src/api.ts` |
+| `setup.sh`, enroll, remove, a manual check | INSTALL, MANUAL-CHECKLIST (with its source map), `/s5-setup` |
+| Any code change | the code change map in the `sdrr-code` skill |
 | Hardware requirement | HARDWARE (source), INSTALL, PERFORMANCE tiers |
 | A decision gets made | ROADMAP: move from "Open" to "Decided"; remove "open decision" wording everywhere else |
 | Bench harness behaviour | TEST-PLAN-M2 (commands, workloads, results format), `.claude/skills/sdrr-bench` |

@@ -14,11 +14,12 @@
  * agent finishes the current job and then asks for no more while it exists.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AGENT_STATUS_DIR, AGENT_STATUS_FILE, PATHS, agentStatus, parseAgentStatus, type AgentStatus, type SlotState } from "@sdrr/shared";
 import { ENGINE_CONFIG_FILE } from "@sdrr/isolation";
 import { safeProblem } from "./redact.ts";
+import { readRegularFileNoFollow } from "./safe-read.ts";
 
 export interface AgentPaths {
   configDir: string;
@@ -86,10 +87,16 @@ export function writeStatus(path: string, s: Status): void {
   renameSync(tmp, path);
 }
 
-/** The status file, validated with the shared contract; null if it is missing or invalid. */
+/**
+ * The status file, validated with the shared contract; null if it is
+ * missing or invalid. The net side (sdrr-agent) writes it and root's `sdrr
+ * status` reads it, so it is opened with O_NOFOLLOW | O_NONBLOCK and read
+ * only if fstat says regular file (safe-read.ts): a planted symlink or FIFO
+ * reads as "no status", never as another file, and never hangs.
+ */
 export function readStatus(path: string): Status | null {
   let text: string;
-  try { text = readFileSync(path, "utf8"); } catch { return null; }
+  try { text = readRegularFileNoFollow(path, 1024 * 1024).data.toString("utf8"); } catch { return null; }
   const r = parseAgentStatus(text);
   return r.ok ? r.value : null;
 }

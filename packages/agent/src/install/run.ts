@@ -3,8 +3,11 @@
  * remove everything a manifest records, in reverse.
  */
 
+import { posix } from "node:path";
+import { NET_USER } from "@sdrr/shared";
+import { groupEntry, passwdEntry } from "../account.ts";
 import { at, fsx, type InstallCtx } from "./ctx.ts";
-import { StepFailed, loadManifest, newManifest, saveManifest, type Manifest, type UndoAction } from "./manifest.ts";
+import { StepFailed, loadManifest, newManifest, saveManifest, type Manifest, type ManifestEntry, type UndoAction } from "./manifest.ts";
 import type { InstallInput, Step } from "./steps.ts";
 
 /**
@@ -47,6 +50,9 @@ export function recordStep(ctx: InstallCtx, manifestPath: string, step: string, 
   saveManifest(at(ctx, manifestPath), m);
 }
 
+/** The only trees an undo may remove: what carries sdrr's name. */
+export const SDRR_TREES = /^\/(etc\/sd-runner-rack|etc\/sdrr-agent|var\/lib\/sdrr|var\/lib\/sdrr-spool|opt\/sdrr|run\/sdrr|run\/sdrr-status|run\/sdrr-agent)(\/|$)/;
+
 async function undoOne(ctx: InstallCtx, a: UndoAction): Promise<void> {
   switch (a.op) {
     case "rm": fsx.rm(ctx, a.path); return;
@@ -55,13 +61,13 @@ async function undoOne(ctx: InstallCtx, a: UndoAction): Promise<void> {
       // only a plain path: a "..", "." or empty segment could climb out of
       // the prefix (/opt/sdrr/../../home) and pass the check.
       const plain = a.path.split("/").slice(1).every((s) => s !== "" && s !== "." && s !== "..");
-      if (!plain || !/^\/(etc\/sd-runner-rack|var\/lib\/sdrr|opt\/sdrr|run\/sdrr|run\/sdrr-status)(\/|$)/.test(a.path)) throw new Error(`refusing to remove ${a.path}: not an sdrr path`);
+      if (!plain || !SDRR_TREES.test(a.path)) throw new Error(`refusing to remove ${a.path}: not an sdrr path`);
       fsx.rmTree(ctx, a.path);
       return;
     }
     case "rmdir": {
       // Only directories enroll may create outside its own trees, and only when empty.
-      if (!["/etc/apt/keyrings"].includes(a.path)) throw new Error(`refusing to rmdir ${a.path}: not a directory enroll creates`);
+      if (!["/etc/apt/keyrings", "/opt/sdrr"].includes(a.path)) throw new Error(`refusing to rmdir ${a.path}: not a directory enroll creates`);
       if (fsx.exists(ctx, a.path) && fsx.list(ctx, a.path).length === 0) fsx.rmdir(ctx, a.path);
       return;
     }
@@ -78,6 +84,20 @@ async function undoOne(ctx: InstallCtx, a: UndoAction): Promise<void> {
     case "cmd": {
       const r = await ctx.exec.run(a.cmd, a.args, { timeoutMs: 300_000 });
       if (r.code !== 0 && !a.tolerate) throw new Error(`${a.cmd} ${a.args.join(" ")} failed: ${r.stderr.trim()}`);
+      return;
+    }
+    case "userdel": {
+      // Only the agent's own account, never anyone else's (a tampered manifest can't name another user).
+      if (a.name !== NET_USER) throw new Error(`refusing to delete the user ${a.name}: not the agent's own account`);
+      if (passwdEntry(fsx.read(ctx, "/etc/passwd")?.toString() ?? "", a.name)) {
+        const r = await ctx.exec.run("userdel", [a.name], { timeoutMs: 60_000 });
+        if (r.code !== 0) throw new Error(`userdel ${a.name} failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().split("\n")[0] ?? ""} (is sdrr-agent-net still running?)`);
+      }
+      // userdel removes the user's own group on Ubuntu (USERGROUPS_ENAB); if it's still there, remove it.
+      if (groupEntry(fsx.read(ctx, "/etc/group")?.toString() ?? "", a.name)) {
+        const g = await ctx.exec.run("groupdel", [a.name], { timeoutMs: 60_000 });
+        if (g.code !== 0) throw new Error(`groupdel ${a.name} failed (exit ${g.code}): ${(g.stderr || g.stdout).trim().split("\n")[0] ?? ""}`);
+      }
       return;
     }
     case "sysctl": {
@@ -109,6 +129,8 @@ export async function removeAll(ctx: InstallCtx, manifestPath: string, guard?: U
   if (!m) return { undone: 0, errors: [], stoppedAt: null };
   const errors: string[] = [];
   let undone = 0;
+  /** Entries with an action that failed: what a re-run of remove must still undo. */
+  const failed: ManifestEntry[] = [];
   for (const e of [...m.entries].reverse()) {
     const refused = guard ? await guard(e.step) : [];
     if (refused.length) {
@@ -117,10 +139,25 @@ export async function removeAll(ctx: InstallCtx, manifestPath: string, guard?: U
       return { undone, errors, stoppedAt: e.step };
     }
     ctx.log(`- undo: ${e.title}`);
+    let ok = true;
     for (const a of [...e.undo].reverse()) {
-      try { await undoOne(ctx, a); undone++; } catch (err) { errors.push(`${e.step}: ${String((err as Error).message ?? err)}`); }
+      try { await undoOne(ctx, a); undone++; } catch (err) { ok = false; errors.push(`${e.step}: ${String((err as Error).message ?? err)}`); }
     }
+    if (!ok) failed.unshift(e);
   }
   if (!errors.length) fsx.rm(ctx, manifestPath);
+  // The oldest entry (dirs) deletes the config dir, manifest included, so a
+  // failure anywhere would otherwise leave nothing to re-run: write back the
+  // entries that didn't fully undo (their actions are idempotent), so
+  // `sdrr remove` again retries exactly those (e.g. a userdel that failed
+  // while sdrr-agent-net still ran).
+  // The entry that removes the manifest's own directory goes back in too:
+  // writing the manifest re-creates that directory, and a successful re-run
+  // must take it away again.
+  else {
+    const dir = posix.dirname(manifestPath);
+    const ownsDir = (e: ManifestEntry) => e.undo.some((a) => a.op === "rm-tree" && (dir === a.path || dir.startsWith(`${a.path}/`)));
+    saveManifest(at(ctx, manifestPath), { ...m, entries: m.entries.filter((e) => failed.includes(e) || ownsDir(e)) });
+  }
   return { undone, errors, stoppedAt: null };
 }

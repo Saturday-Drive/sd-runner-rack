@@ -1,0 +1,42 @@
+{
+    "id": "pdf-submissions",
+    "label": "PDF Submissions",
+    "tests": {
+      "submission-basic": {
+        "id": "submission-basic",
+        "label": "Ensure basic form PDF exports correctly",
+        "description": "Form with single line text and paragraph",
+        "form-import-filename": "submission-basic",
+        "submissions-import-filename": "submission-basic"
+      },
+      "large-form-multi-page": {
+        "id": "large-form-multi-page",
+        "label": "Large form PDF",
+        "description": "Large form, several fields, multiple page PDF",
+        "form-import-filename": "large-form-multi-page",
+        "submissions-import-filename": "large-form-multi-page"
+      },
+      "populate-merge-tags": {
+        "id": "populate-merge-tags",
+        "label": "Ensure merge tag values are used",
+        "description": "Merge tag values are not populated; the PDF contains the string version of the merge tag, not the submission value it represents",
+        "form-import-filename": "populate-merge-tags",
+        "submissions-import-filename": "populate-merge-tags"
+      },
+      "date-in-header": {
+        "id": "date-in-header",
+        "label": "Ensure date:other in header properly populates",
+        "description": "Date as selected by {date:other} merge tag does not populate in header",
+        "form-import-filename": "date-in-header",
+        "submissions-import-filename": "date-in-header"
+      },
+      "illegal-filename": {
+        "id": "illegal-filename",
+        "label": "Ensure illegal characters in filename do not prevent form submission",
+        "description": "Illegal characters in filename, when the PDF is attached to an email, cause the form to error out and stop processing",
+        "form-import-filename": "illegal-filename",
+        "submissions-import-filename": "illegal-filename"
+      }
+    }
+  }
+  

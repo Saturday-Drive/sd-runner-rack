@@ -17,3 +17,5 @@ export * from "./signing.ts";
 export * from "./api.ts";
 export * from "./runner-group.ts";
 export * from "./keys.ts";
+export * from "./rack-config.ts";
+export * from "./ipc.ts";

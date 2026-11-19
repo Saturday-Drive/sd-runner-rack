@@ -7,10 +7,16 @@
  * config/runner-group.json is bundled at deploy time. The broker deploys
  * only from `main` (ADMIN-SETUP §6), so the watchdog compares the live group
  * with the reviewed file, never with anything a request could supply.
+ *
+ * config/rack.json is bundled the same way: /jit compares every machine's
+ * reported rack config hash and agent version with it (one rack
+ * configuration, @sdrr/shared rack-config.ts), so a machine and the broker
+ * agree only when both come from the same reviewed main.
  */
 
 import { validateRunnerGroupConfig, type RunnerGroupConfig } from "@sdrr/shared";
 import runnerGroupJson from "../../config/runner-group.json" with { type: "json" };
+import rackJson from "../../config/rack.json" with { type: "json" };
 import { Broker, type Deps } from "./app.ts";
 import { WebhookAlerter } from "./alerts.ts";
 import type { Env, ExecutionContext, ScheduledController } from "./env.ts";
@@ -50,6 +56,7 @@ export function makeDeps(env: Env, fetchFn: Fetch = globalFetch, now: () => Date
     logs: env.LOGS,
     alerts: new WebhookAlerter(env.ALERT_WEBHOOK_URL, fetchFn),
     config: loadRunnerGroupConfig(),
+    rackConfig: rackJson,
     jwks: new JwksCache(fetchFn),
     settings: {
       clientId: env.GITHUB_CLIENT_ID,

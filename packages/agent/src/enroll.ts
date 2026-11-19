@@ -10,22 +10,33 @@
  *   3. install everything (manifest recorded step by step);
  *   4. the FULL discovery self-test in a real job container. It stops here
  *      if anything fails (nothing is registered with the broker);
- *   5. generate the Ed25519 machine key (root-only file);
+ *   5. generate the Ed25519 machine key: /etc/sdrr-agent/machine.key, 0600,
+ *      owned by the locked sdrr-agent user (only the net process uses it);
  *   6. the owner signs in with GitHub's device flow; the broker checks org
  *      membership and records the machine as `pending`. The user token is
  *      used for that one call and never stored;
- *   7. the agent service is installed last; it waits for admin approval.
+ *   7. the agent's two services are installed last (agent.json then holds
+ *      the machine id and the key's PUBLIC half); they wait for approval.
+ *
+ * `d.phase` (optional) is told when each of these starts, so the CLI can
+ * number them for the person at the terminal.
  */
 
-import { RUNNER_GROUP_NAME, generateMachineKey, type EnrollStartRequest } from "@sdrr/shared";
+import { NET_USER, RUNNER_GROUP_NAME, generateMachineKey, type EnrollStartRequest } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
 import { BrokerClient, enrollmentProof, isRedirect, readCapped, type FetchLike } from "./broker.ts";
-import { fsx, type InstallCtx } from "./install/ctx.ts";
+import { KEY_FILE, NET_KEY_DIR } from "./config.ts";
+import { at, fsx, type InstallCtx } from "./install/ctx.ts";
 import { applyPlan, recordStep } from "./install/run.ts";
 import { agentStep, INSTALL_STEPS, type InstallInput, type Step } from "./install/steps.ts";
 import type { CheckResult } from "./checks.ts";
 
-export const KEY_PATH = "/etc/sd-runner-rack/machine.key";
+/** The machine key (config.ts KEY_FILE): the net process's, never root's. */
+export const KEY_PATH = KEY_FILE;
+
+/** The phases of enroll() the CLI numbers for the person (ENROLL_PHASES order). */
+export const ENROLL_PHASES = ["checks", "plan", "install", "selftest", "key", "signin", "agent"] as const;
+export type EnrollPhase = (typeof ENROLL_PHASES)[number];
 
 export class EnrollRefused extends Error {}
 
@@ -122,37 +133,68 @@ export interface EnrollDeps {
   showDeviceCode: (c: DeviceCode) => void;
   sleep: (ms: number) => Promise<void>;
   steps?: readonly Step[];
+  /** Told when each phase starts (the CLI prints "Step n/N: ..."). */
+  phase?: (p: EnrollPhase) => void;
 }
 
 export interface EnrollResult { machine_id: string; owner: string; status: "pending"; group: string }
 
+/**
+ * Write the machine key where only the net process can read it: its own
+ * directory /etc/sdrr-agent (0700) and the key (0600), both owned by
+ * sdrr-agent. Written by root first with those modes, then handed over:
+ * never readable by anyone else in between.
+ */
+export async function writeNetKey(ctx: InstallCtx, content: string): Promise<void> {
+  // A fresh directory every time: on a re-run the old one belongs to
+  // sdrr-agent, and root must never write (or chown) through a symlink it
+  // could have planted there.
+  fsx.rmTree(ctx, NET_KEY_DIR);
+  fsx.mkdir(ctx, NET_KEY_DIR, 0o700);
+  fsx.write(ctx, KEY_PATH, content, 0o600);
+  for (const path of [KEY_PATH, NET_KEY_DIR]) {
+    // -h: never follow a symlink.
+    const r = await ctx.exec.run("chown", ["-h", `${NET_USER}:${NET_USER}`, at(ctx, path)], { timeoutMs: 30_000 });
+    if (r.code !== 0) throw new Error(`chown ${NET_USER} ${path} failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().split("\n")[0] ?? ""}`);
+  }
+}
+
 export async function enroll(d: EnrollDeps, input: InstallInput): Promise<EnrollResult> {
   // Rule 6 first, and not injectable: no callback can skip it.
+  d.phase?.("checks");
   const problems = [...enrollHostProblems(d.probes ?? realEnrollProbes()), ...await d.preflight()];
   if (problems.length) throw new EnrollRefused(`this machine can't enroll yet:\n  - ${problems.join("\n  - ")}`);
   const steps = d.steps ?? INSTALL_STEPS;
   // The agent goes last, after approval-independent checks and the broker registration.
   const before = steps.filter((s) => s.id !== agentStep.id);
+  d.phase?.("plan");
   if (!(await d.confirm(steps.map((s) => ({ id: s.id, title: s.title }))))) throw new EnrollRefused("cancelled: nothing was changed");
 
+  d.phase?.("install");
   await applyPlan(d.ctx, before, input, d.manifestPath);
 
+  d.phase?.("selftest");
   const st = await d.selftest();
   if (!st.ok) {
     throw new EnrollRefused(`the discovery self-test failed, so this machine won't be registered:\n  - ${st.problems.join("\n  - ")}\n` +
       "Fix the cause (sdrr isolate --test shows details), or undo everything with: sudo sdrr remove");
   }
 
-  // The machine key: private half root-only, never leaves this machine.
+  // The machine key: private half only for the net process, never leaves this machine.
+  d.phase?.("key");
   const key = await generateMachineKey();
   const broker = new BrokerClient({ baseUrl: d.brokerUrl, fetch: d.fetch });
   const start = await broker.enrollStart({ public_key: key.publicKey, facts: d.facts, runtime: input.runtime });
-  fsx.write(d.ctx, KEY_PATH, JSON.stringify({ machine_id: start.machine_id, public_key: key.publicKey, private_key: key.privateKey }) + "\n", 0o600);
-  recordStep(d.ctx, d.manifestPath, "machine-key", "The machine key", [{ op: "rm", path: KEY_PATH }]);
+  recordStep(d.ctx, d.manifestPath, "machine-key", "The machine key", [{ op: "rm-tree", path: NET_KEY_DIR }]);
+  await writeNetKey(d.ctx, JSON.stringify({ machine_id: start.machine_id, public_key: key.publicKey, private_key: key.privateKey }) + "\n");
 
+  d.phase?.("signin");
   const userToken = await githubDeviceFlow(start.github_client_id, d.fetch, d.showDeviceCode, d.sleep);
   const fin = await broker.enrollFinish({ enrollment_id: start.enrollment_id, proof: await enrollmentProof(key.privateKey, start.enrollment_id) }, userToken);
 
-  await applyPlan(d.ctx, steps, input, d.manifestPath); // only the agent step is left
+  d.phase?.("agent");
+  // agent.json gets the identity: the id, and the PUBLIC half root checks the net process's hello with.
+  const withId: InstallInput = { ...input, local: { ...input.local, machine_id: fin.machine_id, machine_public_key: key.publicKey } };
+  await applyPlan(d.ctx, steps, withId, d.manifestPath); // only the agent step is left
   return { machine_id: fin.machine_id, owner: fin.owner, status: fin.status, group: RUNNER_GROUP_NAME };
 }

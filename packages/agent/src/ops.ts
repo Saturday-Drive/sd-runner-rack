@@ -13,7 +13,7 @@ import type { InstallCtx } from "./install/ctx.ts";
 import { loadManifest } from "./install/manifest.ts";
 import { ENGINE_UNIT } from "@sdrr/isolation";
 import { isRulesStep, removeAll } from "./install/run.ts";
-import { AGENT_UNIT } from "./install/steps.ts";
+import { AGENT_UNIT, NET_UNIT } from "./install/steps.ts";
 import type { Exec } from "./sys.ts";
 import { isPaused, pause, readStatus, resume, type AgentPaths, type Status } from "./state.ts";
 
@@ -92,7 +92,7 @@ const STOPPED_STATES = new Set(["inactive", "failed", "unknown"]);
  */
 export async function rulesRemovalProblems(exec: Exec): Promise<string[]> {
   const p: string[] = [];
-  for (const unit of [AGENT_UNIT, ENGINE_UNIT]) {
+  for (const unit of [AGENT_UNIT, NET_UNIT, ENGINE_UNIT]) {
     const r = await exec.run("systemctl", ["is-active", unit], { timeoutMs: 30_000 });
     const state = r.stdout.trim();
     if (!STOPPED_STATES.has(state)) p.push(`${unit} is ${state ? printable(state, 40) : `in an unknown state (systemctl is-active exit ${r.code})`}: stop it (sudo systemctl stop ${unit})`);
@@ -126,9 +126,13 @@ export async function removeMachine(ctx: InstallCtx, manifestPath: string, broke
   } else {
     brokerError = "no machine key: not registered with the broker, or the key is already gone";
   }
-  const stop = await ctx.exec.run("systemctl", ["stop", AGENT_UNIT], { timeoutMs: 120_000 });
-  // Reported, not fatal here: the guard below re-checks before the rules go.
-  const stopError = stop.code === 0 ? [] : [`systemctl stop ${AGENT_UNIT} failed (exit ${stop.code}): ${printable((stop.stderr || stop.stdout).trim().split("\n")[0] ?? "", 200)}`];
+  // Both processes: the net side first (it holds the key and talks to the broker), then root.
+  const stopError: string[] = [];
+  for (const unit of [NET_UNIT, AGENT_UNIT]) {
+    const stop = await ctx.exec.run("systemctl", ["stop", unit], { timeoutMs: 120_000 });
+    // Reported, not fatal here: the guard below re-checks before the rules go (and userdel refuses while sdrr-agent runs).
+    if (stop.code !== 0) stopError.push(`systemctl stop ${unit} failed (exit ${stop.code}): ${printable((stop.stderr || stop.stdout).trim().split("\n")[0] ?? "", 200)}`);
+  }
   const r = await removeAll(ctx, manifestPath, async (step) => (isRulesStep(step) ? rulesRemovalProblems(ctx.exec) : []));
   const rulesKept = r.stoppedAt ? r.errors.filter((e) => e.startsWith(`${r.stoppedAt}: `)).map((e) => e.slice(r.stoppedAt!.length + 2)) : null;
   return { revoked, brokerError, undone: r.undone, errors: [...stopError, ...r.errors], rulesKept };

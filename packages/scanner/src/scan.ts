@@ -73,7 +73,7 @@ export function assess(c: Candidate): Assessed {
     next = "your router: not a rack host.";
   } else if (open("ssh")) {
     verdict = "ssh";
-    next = "Linux or macOS with SSH. On that machine, run `npx sdrr doctor`; if it passes, `sudo npx sdrr enroll`.";
+    next = "Linux or macOS with SSH. On that machine, clone the repo and run `./setup.sh` (it runs `sdrr doctor`, then guides you through `sdrr enroll`).";
   } else if (open("rdp")) {
     verdict = "windows";
     next = "Windows. v1 hosts run Ubuntu: on that machine, run `npx sdrr doctor` to see if it qualifies (Windows 11 can join as-is from v1.1).";

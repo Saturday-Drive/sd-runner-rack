@@ -1,0 +1,71 @@
+{
+    "settings": {
+        "objectType": "Form Setting",
+        "editActive": true,
+        "title": "7879-image-resize",
+        "show_title": 1,
+        "allow_public_link": 0,
+        "embed_form": "",
+        "clear_complete": 1,
+        "hide_complete": 1,
+        "default_label_pos": "above",
+        "wrapper_class": "",
+        "element_class": "",
+        "form_title_heading_level": "3",
+        "key": "",
+        "add_submit": 0,
+        "changeEmailErrorMsg": "",
+        "changeDateErrorMsg": "",
+        "confirmFieldErrorMsg": "",
+        "fieldNumberNumMinError": "",
+        "fieldNumberNumMaxError": "",
+        "fieldNumberIncrementBy": "",
+        "formErrorsCorrectErrors": "",
+        "validateRequiredField": "",
+        "honeypotHoneypotError": "",
+        "fieldsMarkedRequired": "",
+        "currency": "",
+        "unique_field_error": "A form with this value has already been submitted.",
+        "logged_in": false,
+        "not_logged_in_msg": "",
+        "sub_limit_msg": "The form has reached its submission limit.",
+        "calculations": [],
+        "formContentData": [
+            "html_1778076086272",
+            "submit_1778076088617"
+        ],
+        "objectDomain": "display",
+        "drawerDisabled": false
+    },
+    "fields": [
+        {
+            "objectType": "Field",
+            "objectDomain": "fields",
+            "editActive": false,
+            "order": 1,
+            "idAttribute": "id",
+            "type": "html",
+            "label": "HTML",
+            "default": "",
+            "container_class": "",
+            "element_class": "",
+            "admin_label": "",
+            "key": "html_1778076086272"
+        },
+        {
+            "objectType": "Field",
+            "objectDomain": "fields",
+            "editActive": false,
+            "order": 2,
+            "idAttribute": "id",
+            "type": "submit",
+            "label": "Submit",
+            "processing_label": "Processing",
+            "container_class": "",
+            "element_class": "",
+            "key": "submit_1778076088617",
+            "admin_label": ""
+        }
+    ],
+    "actions": []
+}

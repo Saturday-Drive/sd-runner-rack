@@ -17,6 +17,10 @@
  *                  can't measure, or the  stop the mirror (fail closed: it
  *                  purge fails            never grows unchecked); jobs use
  *                                         the public registry meanwhile
+ *                  over quota, but the    stop it, never purge-and-restart:
+ *                  isolation rules aren't a mirror only (re)starts with the
+ *                  loaded as generated    rules in place (C4, C6), like
+ *                                         `sdrr cache purge`
  *                A mirror the watchdog stopped stays stopped until an
  *                operator runs `sdrr cache purge` (which restarts it empty)
  *                or the agent restarts. It is measured every round all the
@@ -74,6 +78,13 @@ export interface MirrorDeps {
   options: (m: MirrorSpec) => MirrorRunOptions;
   /** The rack engine's data root: volumes live under <root>/volumes/<name>/_data. */
   dockerDataDir: string;
+  /**
+   * Are the isolation rules loaded exactly as generated (checks.ts
+   * checkRules with the spec the last preflight applied)? Asked before a
+   * purge, which STARTS the mirror again. Required: no default, so a
+   * caller can't forget it (fail closed). A throw counts as "no".
+   */
+  rulesOk: () => Promise<{ ok: boolean; problems: string[] }>;
 }
 
 const GiB = 2 ** 30;
@@ -143,6 +154,15 @@ export async function checkQuota(d: MirrorDeps, m: MirrorSpec): Promise<QuotaOut
   // Over EITHER limit means purge.
   if (used <= m.quotaBytes && inodes <= m.quotaInodes) return { kind: "ok", mirror: m.name, ...sizes };
   const over = `${gib(used)} of ${gib(m.quotaBytes)}, ${inodes} of ${m.quotaInodes} files`;
+  // A purge starts the mirror again: only with the isolation rules loaded as
+  // generated (C4, C6), the same guard as `sdrr cache purge`. Otherwise stop
+  // it and leave it stopped (fail closed); the agent's next preflight
+  // re-applies the rules, and the next round or `sdrr cache purge` brings it back.
+  let rules: { ok: boolean; problems: string[] };
+  try { rules = await d.rulesOk(); } catch (e) { rules = { ok: false, problems: [`couldn't check them: ${printable(String((e as Error).message ?? e), 200)}`] }; }
+  if (!rules.ok) {
+    return stopped(`over its quota (${over}), but the isolation rules aren't loaded as generated (${printable(rules.problems.join("; "), 300)}): not restarting it`);
+  }
   d.log(`mirror ${m.name}: over its quota (${over}): purging it`);
   let failed: string;
   try {

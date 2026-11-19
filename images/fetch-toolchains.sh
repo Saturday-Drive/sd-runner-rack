@@ -14,20 +14,31 @@
 #   Composer  composer.phar must carry a valid .asc signature from the pinned
 #             Composer release key (fingerprint pinned), and its SHA-256 must
 #             match the pinned value.
+#   wp-cli    wp-cli-<v>.phar must carry a valid .asc signature from the pinned
+#             WP-CLI release key (fingerprint pinned), its SHA-512 must match
+#             the release's published .sha512, and its SHA-256 must match the
+#             pinned value.
+#   apt key   (no download) a committed apt signing key must hold exactly one
+#             primary key, with exactly the pinned fingerprint, not expired or
+#             revoked; only then is it written out as the apt keyring.
 #
 # Usage (sourced or executed):
 #   fetch-toolchains.sh node     <version> <arch> <sha256> <keyring.asc> <fingerprints> <dest>
 #   fetch-toolchains.sh composer <version> <sha256> <keyring.asc> <fingerprint-file> <dest-file>
+#   fetch-toolchains.sh wpcli    <version> <sha256> <keyring.asc> <fingerprint-file> <dest-file>
+#   fetch-toolchains.sh aptkey   <key.asc> <fingerprint-file> <dest-keyring.gpg>
 #
 # Download bases can be overridden for tests (file:// URLs work with curl):
 #   SDRR_NODE_DIST      default https://nodejs.org/dist
 #   SDRR_COMPOSER_DIST  default https://getcomposer.org/download
+#   SDRR_WPCLI_DIST     default https://github.com/wp-cli/wp-cli/releases/download
 
 set -euo pipefail
 shopt -s inherit_errexit
 
 NODE_DIST="${SDRR_NODE_DIST:-https://nodejs.org/dist}"
 COMPOSER_DIST="${SDRR_COMPOSER_DIST:-https://getcomposer.org/download}"
+WPCLI_DIST="${SDRR_WPCLI_DIST:-https://github.com/wp-cli/wp-cli/releases/download}"
 
 die() { printf 'fetch-toolchains: %s\n' "$*" >&2; exit 1; }
 
@@ -111,12 +122,63 @@ fetch_composer() {
 	echo "composer $version verified (signed by $signer) -> $dest"
 }
 
+# wp-cli from its GitHub release: <v>/wp-cli-<v>.phar plus .asc and .sha512.
+fetch_wpcli() {
+	local version="$1" want="$2" keyring="$3" fprfile="$4" dest="$5"
+	local work signer file published
+	[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad wp-cli version '$version'"
+	[[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "pinned sha256 must be 64 hex chars"
+	work="$(mktemp -d)"
+	file="wp-cli-$version.phar"
+	fetch "$WPCLI_DIST/v$version/$file" "$work/$file"
+	fetch "$WPCLI_DIST/v$version/$file.asc" "$work/$file.asc"
+	fetch "$WPCLI_DIST/v$version/$file.sha512" "$work/$file.sha512"
+	signer="$(verified_signer "$keyring" "$work/$file.asc" "$work/$file")"
+	require_pinned "$signer" "$fprfile"
+	# The .sha512 file holds just the hex digest (optionally followed by a name).
+	published="$(awk 'NR == 1 { print $1 }' "$work/$file.sha512")"
+	[[ "$published" =~ ^[0-9a-f]{128}$ ]] || die "published $file.sha512 is not a SHA-512 digest"
+	[ "$(sha512sum "$work/$file" | awk '{print $1}')" = "$published" ] || die "sha512 mismatch for $file (published .sha512)"
+	[ "$(sha256_of "$work/$file")" = "$want" ] || die "sha256 mismatch for $file"
+	install -D -m 0755 "$work/$file" "$dest"
+	rm -rf "$work"
+	echo "wp-cli $version verified (signed by $signer) -> $dest"
+}
+
+# A committed apt signing key -> a binary keyring for `Signed-By:`, only if it
+# is exactly the pinned key. Nothing is downloaded: the key file is in the repo.
+apt_key() {
+	local asc="$1" fprfile="$2" dest="$3" want home listing pubs fpr validity
+	[ -r "$asc" ] || die "apt key $asc missing"
+	[ -r "$fprfile" ] || die "fingerprint file $fprfile missing"
+	want="$(tr -d ' \n' < "$fprfile")"
+	[[ "$want" =~ ^[0-9A-F]{40}$ ]] || die "pinned fingerprint in $fprfile must be 40 upper-case hex chars"
+	home="$(mktemp -d)"
+	gpg --homedir "$home" --batch --quiet --import "$asc" 2>/dev/null || { rm -rf "$home"; die "cannot read apt key $asc"; }
+	listing="$(gpg --homedir "$home" --batch --with-colons --list-keys 2>/dev/null)"
+	pubs="$(printf '%s\n' "$listing" | grep -c '^pub:' || true)"
+	[ "$pubs" = 1 ] || { rm -rf "$home"; die "apt key $asc must hold exactly one primary key, found $pubs"; }
+	# The fpr line right after pub is the primary key's.
+	fpr="$(printf '%s\n' "$listing" | awk -F: '/^pub:/ { p = 1; next } /^fpr:/ && p { print $10; exit }')"
+	validity="$(printf '%s\n' "$listing" | awk -F: '/^pub:/ { print $2; exit }')"
+	[ "$fpr" = "$want" ] || { rm -rf "$home"; die "apt key fingerprint $fpr is not the pinned $want"; }
+	case "$validity" in e|r) rm -rf "$home"; die "apt key $want is expired or revoked ($validity)" ;; esac
+	mkdir -p "$(dirname "$dest")"
+	gpg --homedir "$home" --batch --export "$want" > "$dest"
+	rm -rf "$home"
+	[ -s "$dest" ] || die "could not write keyring $dest"
+	chmod 0644 "$dest"
+	echo "apt key $want verified -> $dest"
+}
+
 main() {
 	local cmd="${1:-}"; shift || true
 	case "$cmd" in
 		node) [ "$#" = 6 ] || die "usage: node <version> <arch> <sha256> <keyring> <fingerprints> <dest>"; fetch_node "$@" ;;
 		composer) [ "$#" = 5 ] || die "usage: composer <version> <sha256> <keyring> <fingerprint-file> <dest-file>"; fetch_composer "$@" ;;
-		*) die "usage: fetch-toolchains.sh node|composer ..." ;;
+		wpcli) [ "$#" = 5 ] || die "usage: wpcli <version> <sha256> <keyring> <fingerprint-file> <dest-file>"; fetch_wpcli "$@" ;;
+		aptkey) [ "$#" = 3 ] || die "usage: aptkey <key.asc> <fingerprint-file> <dest-keyring.gpg>"; apt_key "$@" ;;
+		*) die "usage: fetch-toolchains.sh node|composer|wpcli|aptkey ..." ;;
 	esac
 }
 

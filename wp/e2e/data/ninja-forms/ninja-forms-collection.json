@@ -1,0 +1,147 @@
+{
+  "id": "ninja-forms",
+  "label": "Ninja Forms core",
+  "tests": {
+    "0-contact-me": {
+      "id": "0-contact-me",
+      "label": "Contact Me",
+      "description": "Default Contact Me form",
+      "form-import-filename": "0-contact-me"
+    },
+    "multiple-csv-headers": {
+      "id": "multiple-csv-headers",
+      "label": "Export CSV with additional headers",
+      "description": "When exporting a CSV, the 'extra' data is missing.  For example, PayPal Express and Stripe have payment details that should be added in additional columns.",
+      "form-import-filename": "3-multiple-csv-headers",
+      "submissions-import-filename": "3-multiple-csv-headers"
+    },
+    "admin-labels-not-displaying": {
+      "id": "admin-labels-not-displaying",
+      "label": "Use adminLabels for CSV",
+      "description": "When exporting a CSV, if a field has an admin label, that label must be in the header, not the field label",
+      "form-import-filename": "1-admin-labels-not-displaying",
+      "submissions-import-filename": "1-admin-labels-not-displaying"
+    },
+    "xss-injection-on-import": {
+      "id": "xss-injection-on-import",
+      "label": "Test against XSS attack via form import",
+      "description": "When importing a form, scripts must be disabled",
+      "form-import-filename": "4-xss-injection-on-import",
+      "submissions-import-filename": ""
+    },
+    "listselect-row-height": {
+      "id": "listselect-row-height",
+      "label": "Ensure row height is not excessive when displaying list selects",
+      "description": "When importing a form, scripts must be disabled",
+      "form-import-filename": "2-listselect-row-height",
+      "submissions-import-filename": "2-listselect-row-height"
+    },
+    "all-fields-default-behavior": {
+      "id": "all-fields-default-behavior",
+      "label": "Ensure default behavior is functional for all fields",
+      "description": "For each field displayed on a form, ensure that it functions as expected",
+      "form-import-filename": "5-all-fields-form",
+      "submissions-import-filename": ""
+    },
+    "7838-repeater-security": {
+      "id": "7838-repeater-security",
+      "label": "Merge Tag Injection Security",
+      "description": "Tests that merge tags submitted as user input are NOT resolved, preventing unauthenticated information disclosure via repeater fields",
+      "form-import-filename": "7838-repeater-security",
+      "submissions-import-filename": ""
+    },
+    "submissions-table-public-access": {
+      "id": "submissions-table-public-access",
+      "label": "Contact Form with Public Submissions",
+      "description": "Basic contact form (ID 1) with 10 test submissions for public display testing - validates token scoping and public access",
+      "form-import-filename": "contact-form",
+      "submissions-import-filename": "contact-form"
+    },
+    "submissions-table-token-scoping": {
+      "id": "submissions-table-token-scoping",
+      "label": "Event Registration Form (Restricted)",
+      "description": "Event registration form (ID 4) with 5 submissions to test token scoping restrictions and cross-page validation",
+      "form-import-filename": "event-registration",
+      "submissions-import-filename": "event-registration"
+    },
+    "7858-html-sanitized": {
+      "id": "7858-html-sanitized",
+      "label": "7858 HTML Sanitized",
+      "description": "Ensure HTML is not sanitized out of HTML field",
+      "form-import-filename": "7858-html-sanitized"
+    },
+    "submissions-page-basic": {
+      "id": "submissions-page-basic",
+      "label": "Submissions page test 30-submissions-page",
+      "description": "Create a form with two submissions for testing",
+      "form-import-filename": "submissions-page-basic",
+      "submissions-import-filename": "submissions-page-basic"
+    },
+    "front-end-to-submission": {
+      "id": "front-end-to-submission",
+      "label": "Front end submission to submission page continuity",
+      "description": "Form that contains most fields and saves submission for verification",
+      "form-import-filename": "front-end-to-submission"
+    },
+    "6373-rich-text-escape-html": {
+      "id": "6373-rich-text-escape-html",
+      "label": "Rich text editor escapes paragraph HTML",
+      "description": "Tests that rich text editor does not escape HTML",
+      "form-import-filename": "6373-rich-text-escape-html"
+    },
+    "7923-alignment-button-inline-styles": {
+      "id": "7923-alignment-button-inline-styles",
+      "label": "Alignment buttons add classes only",
+      "description": "Tests that alignment buttons add inline-styles not just classes",
+      "form-import-filename": "7923-alignment-button-inline-styles"
+    },
+    "7937-ul-content-stripped": {
+      "id": "7937-ul-content-stripped",
+      "label": "UL content stripped from HTML",
+      "description": "Tests that ul elements are not stripped from HTML field",
+      "form-import-filename": "7937-ul-content-stripped"
+    },
+    "7879-image-resize": {
+      "id": "7879-image-resize",
+      "label": "Image resizing handles",
+      "description": "Tests that image handle for resize are present",
+      "form-import-filename": "7879-image-resize"
+    },
+    "7769-decimal-precision-loss": {
+      "id": "7769-decimal-precision-loss",
+      "label": "Ensure no loss of decimal precision on builder save",
+      "description": "Decimal precision must be maintained after builder save and refresh",
+      "form-import-filename": "7769-decimal-precision-loss"
+    },
+    "7631-time-only-submission-display": {
+      "id": "7631-time-only-submission-display",
+      "label": "7631-time-only-submission-display",
+      "description": "Ensure time only displays correctly on single submission edit",
+      "form-import-filename": "7631-time-only-submission-display"
+    },
+    "7911-date-only-submission-display": {
+      "id": "7911-date-only-submission-display",
+      "label": "7911-date-only-submission-display",
+      "description": "Ensure date only displays correctly on single submission edit",
+      "form-import-filename": "7911-date-only-submission-display"
+    },
+    "7908-blank-unchecked-merge-tag": {
+      "id": "7908-blank-unchecked-merge-tag",
+      "label": "7908-blank-unchecked-merge-tag",
+      "description": "Ensure unchecked checkboxes do not appear in fields_table merge tag",
+      "form-import-filename": "7908-blank-unchecked-merge-tag"
+    },
+    "5914-date-time-required-validation": {
+      "id": "5914-date-time-required-validation",
+      "label": "5914-date-time-required-validation",
+      "description": "Ensure unselected time on date/time triggers validation error when required",
+      "form-import-filename": "5914-date-time-required-validation"
+    },
+    "6233-html-field-merge-tags": {
+      "id": "6233-html-field-merge-tags",
+      "label": "6233-html-field-merge-tags",
+      "description": "Ensure field merge tags in HTML field href attributes resolve without span corruption",
+      "form-import-filename": "6233-html-field-merge-tags"
+    }
+  }
+}

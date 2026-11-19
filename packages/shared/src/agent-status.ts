@@ -24,7 +24,8 @@
 import { FLAVORS, type Flavor } from "./constants.ts";
 import { MACHINE_ID_RE, MAX_SLOTS, parseRunnerName } from "./labels.ts";
 import { MACHINE_STATUSES, type MachineStatus } from "./status.ts";
-import { array, bool, err, int, literal, nullable, object, ok, parseJson, str, type Result, type Validator } from "./validate.ts";
+import { AGENT_VERSION_RE, COMMIT_RE, RACK_HASH_RE } from "./rack-config.ts";
+import { array, bool, err, int, literal, nullable, object, objectWithOptional, ok, parseJson, str, type Result, type Validator } from "./validate.ts";
 
 /** World-readable, secret-free: only status.json lives here (never inside the root-only /run/sdrr). */
 export const AGENT_STATUS_DIR = "/run/sdrr-status";
@@ -48,7 +49,22 @@ export interface AgentStatus {
   runtime: string;
   flavors: Flavor[];
   slots: AgentSlotStatus[];
+  /**
+   * What this machine runs: the agent version and commit, and the rack
+   * config it enforces (config/rack.json version and hash). Optional only so
+   * a status file from an older agent still reads.
+   */
+  versions?: AgentVersions;
 }
+
+export interface AgentVersions { agent: string; commit: string | null; rack_config_version: number; rack_config_hash: string }
+
+export const agentVersions: Validator<AgentVersions> = object({
+  agent: str({ min: 5, max: 14, pattern: AGENT_VERSION_RE }),
+  commit: nullable(str({ min: 40, max: 64, pattern: COMMIT_RE })),
+  rack_config_version: int({ min: 1, max: 1_000_000 }),
+  rack_config_hash: str({ min: 64, max: 64, pattern: RACK_HASH_RE }),
+});
 
 /** Longest problem line accepted (the agent cuts them at 300 printable chars; redaction markers can add a little). */
 export const MAX_PROBLEM_CHARS = 1000;
@@ -103,7 +119,7 @@ const slotV: Validator<AgentSlotStatus> = object({
 });
 
 export const agentStatus: Validator<AgentStatus> = (v, path) => {
-  const r = object({
+  const r = objectWithOptional({
     schema: literal(1),
     updated_at: isoTime,
     machine_id: str({ pattern: MACHINE_ID_RE }),
@@ -115,7 +131,8 @@ export const agentStatus: Validator<AgentStatus> = (v, path) => {
     runtime: str({ min: 1, max: 32, pattern: /^[a-z0-9-]+$/ }),
     flavors: array(literal(...FLAVORS), { max: FLAVORS.length, unique: true }) as Validator<Flavor[]>,
     slots: array(slotV, { max: MAX_SLOTS }),
-  })(v, path);
+    versions: agentVersions,
+  }, ["versions"])(v, path);
   if (!r.ok) return r;
   // Each slot once, in order (0, 1, ...): what the agent writes.
   if (r.value.slots.some((s, i) => s.slot !== i)) return err(`${path ? `${path}.` : ""}slots: must be numbered 0..n-1 in order`);

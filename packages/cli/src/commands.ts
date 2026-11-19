@@ -9,6 +9,12 @@
  *   remove          revoke at the broker, then undo the install manifest
  *   isolate --test  rules check + the FULL discovery self-test
  *   cache purge     wipe and restart every mirror (only with the rules loaded)
+ *   update          after ./setup.sh fast-forwarded the checkout to main:
+ *                   refresh the root-owned agent copy and rack.json,
+ *                   re-apply and verify the rules, full self-test, restart
+ *                   both services, show before/after versions
+ *   rack            the admin view: every machine's status, versions and
+ *                   rack-config standing (GET /machines, GitHub sign-in)
  *
  * Everything that touches the system goes through sys.machine (machine.ts),
  * so tests run each command against fakes. Errors are thrown and mapped to
@@ -17,15 +23,16 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ADMIN_TEAM, type AgentStatus } from "@sdrr/shared";
+import { ADMIN_TEAM, NET_USER, OUTDATED_FIX, deriveLabels, type AgentStatus, type HardwareFacts, type MachineSummary } from "@sdrr/shared";
 import { printable, type RulesetSpec } from "@sdrr/isolation";
 import {
-  BrokerClient, CONFIG_FILE, Docker, EnrollRefused, KEY_PATH, cachePurge, checkRules, defaultPaths, enroll, enrollHostProblems,
-  isolateTest, jobLimits, loadAgentConfig, loadManifest, loadMachineKey, newRegistry, pauseMachine, realEnrollProbes, removeMachine,
-  mirrorOptions, resumeMachine, rulesetSpec, rulesetSpecNow, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type InstallCtx,
-  type InstallInput,
+  AGENT_UNIT, BrokerClient, CONFIG_FILE, Docker, ENROLL_PHASES, EnrollRefused, INSTALL_STEPS, KEY_PATH, NET_UNIT, agentCodeStep, agentStep, applyPlan,
+  buildAgentConfig as buildFromRack, cachePurge, checkRules, defaultPaths, enroll, enrollHostProblems, githubDeviceFlow, installedAgentDir, installedRackFile,
+  isolateTest, jobLimits, loadAgentConfig, loadManifest, loadMachineKey, newRegistry, nftStep, passwdEntry, pauseMachine, realEnrollProbes, removeMachine,
+  mirrorOptions, resumeMachine, rulesetSpec, rulesetSpecNow, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type EnrollPhase,
+  type InstallCtx, type InstallInput, type LoadedConfig, type Step,
 } from "@sdrr/agent";
 import { mirrorCatalog } from "@sdrr/mirrors";
 import { runDoctor } from "./doctor/index.ts";
@@ -50,18 +57,46 @@ const safe = (s: unknown, max = 300) => printable(String(s), max);
 
 /** Commands that change the machine need root. Refused (exit 3) before anything is read or changed. */
 function requireRoot(m: Machine, cmd: string): void {
-  if (m.uid() !== 0) throw new GuardRefused(`sdrr ${cmd} changes this machine's rack setup: run it as root (sudo npx sdrr ${cmd})`);
+  if (m.uid() !== 0) throw new GuardRefused(`sdrr ${cmd} changes this machine's rack setup: run it as root, through the installed copy (./setup.sh asks for sudo itself; sudo sdrr-setup ${cmd} is the same), never sudo with a CLI from a clone`);
 }
 
-/** agent.json, or a clear "not enrolled" problem. */
-function enrolledConfig(m: Machine): AgentConfig {
+/**
+ * The configuration the agent on this machine enforces: agent.json (this
+ * machine's own values ONLY: a rack setting in it is refused, config.ts
+ * parseLocalConfig) and the rack.json installed next to the agent's code
+ * (never the checkout's, which may be ahead of what was installed).
+ */
+async function enrolledConfig(m: Machine): Promise<LoadedConfig> {
   const path = at(m, CONFIG_FILE);
-  if (!existsSync(path)) throw new Error(`this machine isn't enrolled (no ${CONFIG_FILE}): run sudo npx sdrr enroll first`);
-  return loadAgentConfig(path);
+  if (!existsSync(path)) throw new Error(`this machine isn't enrolled (no ${CONFIG_FILE}): run ./setup.sh first`);
+  const manifest = loadManifest(m.paths.manifestFile);
+  const rack = manifest ? installedRackFile(manifest) : null;
+  if (!rack) throw new Error("this machine's agent code isn't recorded in the install manifest: run ./setup.sh again");
+  return await loadAgentConfig({ localFile: path, rackFile: at(m, rack) });
+}
+
+/** One self-test check as the person sees it. */
+export interface CheckLine { check: string; ok: boolean }
+
+/** The probe's checks from its output (only well-formed entries; anything else shows up in the problems). */
+export function checkLines(output: unknown): CheckLine[] {
+  const checks = (output as { checks?: unknown } | null)?.checks;
+  if (!Array.isArray(checks)) return [];
+  return checks.filter((c): c is { check: string; outcome: string } => typeof c?.check === "string" && typeof c?.outcome === "string")
+    .filter((c) => c.outcome !== "info").map((c) => ({ check: printable(c.check, 80), ok: c.outcome === "pass" || c.outcome === "pass-unverified" }));
+}
+
+/** A PASS/FAIL list: every check, then every problem that isn't already a failed check. */
+export function formatSelftest(r: CheckResult & { checks?: CheckLine[] }): string {
+  const lines = [`Self-test: ${r.ok ? "PASS" : "FAIL"}`];
+  for (const c of r.checks ?? []) lines.push(`  ${c.ok ? "PASS" : "FAIL"}  ${c.check}`);
+  const failed = new Set((r.checks ?? []).filter((c) => !c.ok).map((c) => `check ${c.check} failed`));
+  for (const p of r.problems) if (![...failed].some((f) => p.endsWith(f))) lines.push(`  FAIL  ${printable(p, 300)}`);
+  return lines.join("\n");
 }
 
 /** The FULL discovery self-test in a real job container on the rack engine (checks.runSelftest). */
-async function fullSelftest(m: Machine, c: AgentConfig, spec: RulesetSpec): Promise<CheckResult> {
+async function fullSelftest(m: Machine, c: AgentConfig, spec: RulesetSpec): Promise<CheckResult & { checks: CheckLine[] }> {
   const limits = { ...jobLimits(c.limits, c.slots, m.memTotalGib, m.cpuCount), pids: c.limits.pids };
   const r = await runSelftest(
     { docker: new Docker(m.exec), registry: newRegistry(), scratch: { root: m.paths.scratchRoot, chown: m.chown, log: m.log },
@@ -69,7 +104,7 @@ async function fullSelftest(m: Machine, c: AgentConfig, spec: RulesetSpec): Prom
     { mode: "full", runtime: c.runtime, image: c.images.base, probeNode: c.probe_node, dnsIp: c.network.dns_cache_ip,
       host: await m.hostFacts(c), mirrors: spec.mirrors, resolvers: spec.resolvers, limits, probeDir: m.paths.probeDir },
   );
-  return { ok: r.ok, problems: r.problems };
+  return { ok: r.ok, problems: r.problems, checks: checkLines(r.output) };
 }
 
 /**
@@ -81,11 +116,34 @@ async function fullSelftest(m: Machine, c: AgentConfig, spec: RulesetSpec): Prom
  * system Docker was just removed), this FAILS until the agent's next
  * preflight re-applies them, which is the truth: until then the host routes.
  */
-async function isolation(m: Machine, c: AgentConfig): Promise<CheckResult> {
+async function isolation(m: Machine, c: AgentConfig): Promise<CheckResult & { checks: CheckLine[] }> {
   const { spec, forward } = await rulesetSpecNow(c, m.exec, at(m, MANIFEST));
-  const r = await isolateTest(() => checkRules(m.exec, spec), () => fullSelftest(m, c, spec));
+  let checks: CheckLine[] = [];
+  let rulesOk = false;
+  const r = await isolateTest(async () => { const x = await checkRules(m.exec, spec); rulesOk = x.ok; return x; },
+    async () => { const x = await fullSelftest(m, c, spec); checks = x.checks; return x; });
+  const all = [{ check: "isolation rules loaded exactly as generated", ok: rulesOk }, ...checks];
   // Say which way the drop was decided when the rules don't match: that's the first thing to look at.
-  return r.ok ? r : { ok: false, problems: [...r.problems, `(foreign forwarding expected ${forward.drop ? "dropped" : "left alone"}: ${forward.reason})`] };
+  return r.ok ? { ...r, checks: all } : { ok: false, checks: all, problems: [...r.problems, `(foreign forwarding expected ${forward.drop ? "dropped" : "left alone"}: ${forward.reason})`] };
+}
+
+/** The titles of enroll's phases, numbered for the person ("Step 3/7: ..."). */
+export const PHASE_TITLES: Record<EnrollPhase, string> = {
+  checks: "Check this machine (a person at a terminal, root, not CI, doctor)",
+  plan: "Review the install plan (one confirmation)",
+  install: "Install (every change is recorded, so remove undoes it)",
+  selftest: "Run the full isolation self-test in a real job container",
+  key: "Create this machine's key (owned by the locked sdrr-agent user)",
+  signin: "Sign in to GitHub and register with the broker",
+  agent: "Start the agent's two services",
+};
+
+/** The GitHub device code, impossible to miss. */
+export function deviceCodeBox(uri: string, code: string, minutes: number): string {
+  const rows = [`Open:  ${uri}`, `Code:  ${code}`, `(valid for ${minutes} min)`];
+  const w = Math.max(...rows.map((r) => r.length)) + 4;
+  const bar = `  +${"-".repeat(w)}+`;
+  return ["", "  Sign in to GitHub to register this machine:", bar, ...rows.map((r) => `  |  ${r.padEnd(w - 2)}|`), bar, "  Waiting for you to enter the code...", ""].join("\n");
 }
 
 function helpOnly(f: Record<string, string | true>, io: Out, help: string): boolean {
@@ -109,12 +167,12 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
   if (early.length) throw new EnrollRefused(`refused:\n  - ${early.join("\n  - ")}`);
 
   const report = await runDoctor(sys, { bench: false });
-  const built = buildAgentConfig(m.rackSettings(), report.facts);
+  const built = await buildAgentConfig(m.rackSettings(), report.facts);
   if (!built.ok) { io.err(`sdrr enroll: ${safe(built.error, 500)}\nNothing was changed.\n`); return EXIT_PROBLEM; }
-  const c = built.value;
+  const c = built.value.config;
   const input: InstallInput = {
     // The nft step replaces dropForeignForward with forward.ts's decision (true here is only the fail-closed placeholder).
-    runtime: c.runtime, spec: rulesetSpec(c, true), agentConfigJson: `${JSON.stringify(c, null, 2)}\n`,
+    runtime: c.runtime, spec: rulesetSpec(c, true), local: built.value.local, rackJson: built.value.rack.text,
     images: Object.values(c.images).filter((x): x is string => typeof x === "string"),
     probeSource: m.probeSource, agentSource: m.agentSource, nodeBin: m.nodeBin,
   };
@@ -122,35 +180,49 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
     ctx: ctxOf(m), manifestPath: MANIFEST,
     preflight: async () => report.checks.filter((x) => x.status === "fail").map((x) => `${x.title}: ${x.detail}`),
     ...(m.enrollProbes ? { probes: m.enrollProbes } : {}),
+    phase: (ph) => io.out(`\nStep ${ENROLL_PHASES.indexOf(ph) + 1}/${ENROLL_PHASES.length}: ${PHASE_TITLES[ph]}\n`),
     confirm: async (plan) => {
-      io.out(`sdrr enroll will set up this machine for the rack (runtime ${c.runtime}, ${c.slots} slot${c.slots > 1 ? "s" : ""}, broker ${c.broker_url}):\n`);
+      io.out(`This sets up the machine for the rack (runtime ${c.runtime}, ${c.slots} slot${c.slots > 1 ? "s" : ""}, rack config version ${built.value.rack.version}, broker ${c.broker_url}):\n`);
       plan.forEach((s, i) => io.out(`  ${i + 1}. ${s.title}\n`));
       io.out("Then it runs the full isolation self-test, creates this machine's key, and asks you to sign in to GitHub.\n");
-      io.out("Everything is recorded; sudo npx sdrr remove undoes all of it.\n");
+      io.out("Everything is recorded; ./setup.sh remove undoes all of it.\n");
+      // One confirmation, and only the word itself: there is no --yes (rule 6).
       const answer = await m.ask("Install all of this and enroll this machine? Type yes to continue: ");
-      return answer !== null && /^\s*y(es)?\s*$/i.test(answer);
+      return answer !== null && /^\s*yes\s*$/i.test(answer);
     },
-    selftest: () => isolation(m, c),
+    selftest: async () => { const r = await isolation(m, c); io.out(`${formatSelftest(r)}\n`); return r; },
     brokerUrl: c.broker_url, fetch: m.fetch, facts: report.facts,
-    showDeviceCode: (d) => io.out(`\nSign in to GitHub to finish: open ${safe(d.verification_uri, 100)} and enter the code ${safe(d.user_code, 20)} ` +
-      `(valid for ${Math.max(1, Math.round(d.expires_in / 60))} min). Waiting...\n`),
+    showDeviceCode: (d) => io.out(`${deviceCodeBox(safe(d.verification_uri, 100), safe(d.user_code, 20), Math.max(1, Math.round(d.expires_in / 60)))}\n`),
     sleep: m.sleep,
     ...(m.steps ? { steps: m.steps } : {}),
   };
   try {
     const r = await enroll(deps, input);
-    io.out(`\nEnrolled: machine ${r.machine_id} (owner ${safe(r.owner, 39)}), runner group ${r.group}.\n` +
-      `It is pending approval: a rack admin (${ADMIN_TEAM}) must approve it before it gets any job.\n` +
-      "The agent is installed and waits for that. Check with: npx sdrr status\n");
+    io.out(enrollSummary(r, report.facts, c.slots));
     return EXIT_OK;
   } catch (e) {
     // Something may already be installed: say how to undo it (unless the message already does).
     const msg = String((e as Error).message ?? e);
-    if (existsSync(at(m, MANIFEST)) && !msg.includes("sdrr remove")) {
-      (e as Error).message = `${msg}\nSome of it was already installed. Undo all of it with: sudo npx sdrr remove`;
+    if (existsSync(at(m, MANIFEST)) && !/(sdrr|setup\.sh) remove/.test(msg)) {
+      (e as Error).message = `${msg}\nSome of it was already installed. Undo all of it with: ./setup.sh remove`;
     }
     throw e;
   }
+}
+
+/** What the person needs at the end: who, what, what happens next, how to check and undo. */
+export function enrollSummary(r: { machine_id: string; owner: string; group: string }, facts: HardwareFacts, slots: number): string {
+  return [
+    "", "Done. This machine is enrolled:",
+    `  machine id:  ${r.machine_id}`,
+    `  owner:       ${safe(r.owner, 39)}`,
+    `  labels:      ${deriveLabels(facts).join(", ")}`,
+    `  slots:       ${slots}`,
+    `  group:       ${r.group}`,
+    `  status:      waiting for a ${ADMIN_TEAM} approval (it gets no job before that)`,
+    "Check it:  ./setup.sh status",
+    "Undo it:   ./setup.sh remove", "",
+  ].join("\n");
 }
 
 // ---------------------------------------------------------------- status
@@ -158,18 +230,24 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
 const APPROVAL: Record<string, string> = { approved: "approved", pending: "pending approval", unhealthy: "approved, reported unhealthy", revoked: "REVOKED" };
 
 export function formatStatus(r: { enrolled: boolean; paused: boolean; agent: AgentStatus | null; problems: string[] }, fileState: "ok" | "missing" | "invalid"): string {
-  if (!r.enrolled) return "sdrr status: this machine isn't enrolled. To add it: sudo npx sdrr enroll";
+  if (!r.enrolled) return "sdrr status: this machine isn't enrolled. To add it: ./setup.sh";
   const out: string[] = [];
   const a = r.agent;
   if (!a) {
-    out.push("sdrr status: enrolled, but the agent hasn't reported yet" + (fileState === "invalid" ? " (its status file is INVALID: not shown)" : ""));
-    if (r.paused) out.push("  paused: yes (sudo npx sdrr resume)");
+    out.push("sdrr status: enrolled, but the agent hasn't reported yet" + (fileState === "invalid" ? " (its status file is INVALID: not shown)" : "") +
+      `. The network side writes it: systemctl status ${NET_UNIT} ${AGENT_UNIT}`);
+    if (r.paused) out.push("  paused: yes (./setup.sh resume)");
     return out.join("\n");
   }
   out.push(`sdrr status: machine ${a.machine_id}`);
   out.push(`  approval:  ${a.broker_status ? APPROVAL[a.broker_status] : "unknown (no heartbeat answer yet)"}`);
   out.push(`  health:    ${a.health}, isolation ${a.isolation === "ok" ? "ok" : a.isolation === "failed" ? "FAILED" : "not checked yet"}, runtime ${a.runtime}`);
   out.push(`  paused:    ${r.paused ? "yes" : "no"}`);
+  if (a.versions) {
+    out.push(`  agent:     ${a.versions.agent}${a.versions.commit ? ` (commit ${a.versions.commit.slice(0, 12)})` : ""}`);
+    out.push(`  rack:      config version ${a.versions.rack_config_version} (${a.versions.rack_config_hash.slice(0, 12)})`);
+  }
+  if (a.problems.some((p) => p.startsWith("OUTDATED"))) out.push(`  OUTDATED:  the broker gives this machine no jobs: ${OUTDATED_FIX}`);
   out.push(`  images:    ${a.flavors.length ? a.flavors.join(", ") : "none ready yet"}`);
   for (const s of a.slots) out.push(`  slot ${s.slot}:    ${s.state}${s.runner_name ? ` (${s.runner_name})` : ""} since ${s.since}`);
   if (r.problems.length) {
@@ -208,7 +286,7 @@ export async function pauseCmd(rest: string[], sys: Sys, io: Out, help: string):
   requireRoot(sys.machine, "pause");
   requireEnrolled(sys.machine, "pause");
   pauseMachine(sys.machine.paths);
-  io.out("Paused: the agent finishes the current job, then asks for no more. Resume with: sudo npx sdrr resume\n");
+  io.out("Paused: the agent finishes the current job, then asks for no more. Resume with: ./setup.sh resume\n");
   return EXIT_OK;
 }
 
@@ -226,8 +304,8 @@ export async function resumeCmd(rest: string[], sys: Sys, io: Out, help: string)
 // ---------------------------------------------------------------- remove
 
 /** The broker URL to revoke at: agent.json's, else the rack settings' (enroll stopped before the agent step). */
-function brokerUrlFor(m: Machine): string | null {
-  try { return enrolledConfig(m).broker_url; } catch { /* fall through */ }
+async function brokerUrlFor(m: Machine): Promise<string | null> {
+  try { return (await enrolledConfig(m)).config.broker_url; } catch { /* fall through */ }
   try {
     const s = JSON.parse(m.rackSettings() ?? "null") as { broker_url?: unknown } | null;
     return typeof s?.broker_url === "string" ? s.broker_url : null;
@@ -242,9 +320,13 @@ export async function removeCmd(rest: string[], sys: Sys, io: Out, help: string)
   const keyPath = at(m, KEY_PATH);
   let identity: { machineId: string; privateKey: string } | null = null;
   const problems: string[] = [];
-  if (existsSync(keyPath)) {
+  // lstat, not exists: a symlink planted where the key was (even a dangling one) is
+  // reported by loadMachineKey below, never followed.
+  if (lstatSync(keyPath, { throwIfNoEntry: false })) {
     try {
-      const k = loadMachineKey(keyPath, m.keyStat(keyPath));
+      // The key belongs to the locked net user (or root, on a machine enrolled before the split).
+      const netUid = passwdEntry(readText(at(m, "/etc/passwd")), NET_USER)?.uid;
+      const k = loadMachineKey(keyPath, netUid === undefined ? [0] : [0, netUid], m.keyFile);
       identity = { machineId: k.machine_id, privateKey: k.private_key };
     } catch (e) { problems.push(`machine key: ${safe((e as Error).message)}`); }
   }
@@ -253,7 +335,7 @@ export async function removeCmd(rest: string[], sys: Sys, io: Out, help: string)
     io.out("Nothing to remove: this machine isn't enrolled (no install manifest, no machine key).\n");
     return EXIT_OK;
   }
-  const url = identity ? brokerUrlFor(m) : null;
+  const url = identity ? await brokerUrlFor(m) : null;
   if (identity && !url) problems.push("no broker URL (agent.json and config/rack.json are both missing): couldn't revoke");
   let broker: BrokerClient | null = null;
   if (identity && url) {
@@ -268,15 +350,15 @@ export async function removeCmd(rest: string[], sys: Sys, io: Out, help: string)
   io.out(`Undid ${r.undone} recorded change${r.undone === 1 ? "" : "s"}.\n`);
   if (r.rulesKept) {
     // Fail closed: a job may still run, so the LAN stays blocked.
-    problems.push(`the isolation rules were KEPT, with everything installed before them, because a job might still be running:\n      ${r.rulesKept.map((p) => safe(p)).join("\n      ")}\n    Once that's fixed, run sudo npx sdrr remove again`);
+    problems.push(`the isolation rules were KEPT, with everything installed before them, because a job might still be running:\n      ${r.rulesKept.map((p) => safe(p)).join("\n      ")}\n    Once that's fixed, run ./setup.sh remove again`);
   }
   for (const e of r.errors) if (!r.rulesKept?.some((p) => e.endsWith(p))) problems.push(`couldn't undo: ${safe(e)}`);
   if (problems.length) {
     io.err(`sdrr remove: not everything was undone:\n  - ${problems.join("\n  - ")}\n` +
-      (r.errors.length ? "The manifest is kept: fix the cause and run sudo npx sdrr remove again.\n" : ""));
+      (r.errors.length ? "The manifest is kept: fix the cause and run ./setup.sh remove again.\n" : ""));
     return EXIT_PROBLEM;
   }
-  io.out("Everything sdrr enroll installed is removed. npx sdrr doctor should show nothing left behind.\n");
+  io.out(`Everything sdrr enroll installed is removed, the ${NET_USER} user and both services included. npx sdrr doctor should show nothing left behind.\n`);
   return EXIT_OK;
 }
 
@@ -288,9 +370,10 @@ export async function isolateCmd(rest: string[], sys: Sys, io: Out, help: string
   if (!f.test) throw new UsageError("use: sdrr isolate --test (it only tests: it never changes the rules)");
   const m = sys.machine;
   requireRoot(m, "isolate --test");
-  const c = enrolledConfig(m);
+  const c = (await enrolledConfig(m)).config;
   io.out("Checking the isolation rules, then running the full discovery self-test in a job container...\n");
   const r = await isolation(m, c);
+  io.out(`${formatSelftest(r)}\n`);
   if (r.ok) { io.out("Isolation OK: the rules are loaded as generated and the full self-test passed.\n"); return EXIT_OK; }
   io.err(`Isolation FAILED (the agent takes no jobs until this passes):\n  - ${r.problems.map((p) => safe(p)).join("\n  - ")}\n`);
   return EXIT_PROBLEM;
@@ -306,7 +389,7 @@ export async function cacheCmd(rest: string[], sys: Sys, io: Out, help: string):
   if (helpOnly(f, io, help)) return EXIT_OK;
   const m = sys.machine;
   requireRoot(m, "cache purge");
-  const c = enrolledConfig(m);
+  const c = (await enrolledConfig(m)).config;
   // The purge STARTS mirrors again: never without the isolation rules (C4,
   // C6: lan-deny and the sdrr-svc rules apply to mirrors too). Verified,
   // never re-applied, with the agent's spec (rulesetSpecNow). Fail closed.
@@ -314,7 +397,7 @@ export async function cacheCmd(rest: string[], sys: Sys, io: Out, help: string):
   const rules = await checkRules(m.exec, spec);
   if (!rules.ok) {
     throw new GuardRefused(`the isolation rules aren't loaded as generated, so no mirror is (re)started:\n  - ${rules.problems.map((p) => safe(p)).join("\n  - ")}\n` +
-      "Nothing was purged. Check with sudo npx sdrr isolate --test (the agent re-applies the rules before its next job)");
+      "Nothing was purged. Check with ./setup.sh test (the agent re-applies the rules before its next job)");
   }
   // The same purge the agent's quota watchdog uses: each mirror's container
   // and its data volume (sdrr-mirror-<name>-data) go, and the mirrors that
@@ -325,5 +408,129 @@ export async function cacheCmd(rest: string[], sys: Sys, io: Out, help: string):
   for (const x of mirrors) if (!failed.some((e) => e.startsWith(`${x.name}:`))) io.out(`- ${x.name}: cache emptied\n`);
   if (failed.length) { io.err(`sdrr cache purge: failed:\n  - ${failed.map((e) => safe(e)).join("\n  - ")}\n`); return EXIT_PROBLEM; }
   io.out("Cache purged.\n");
+  return EXIT_OK;
+}
+
+/** A file's text, or "" when it can't be read. */
+function readText(path: string): string {
+  try { return readFileSync(path, "utf8"); } catch { return ""; }
+}
+
+// ---------------------------------------------------------------- update
+
+/** The steps `sdrr update` may re-apply (each only when its stale() says so), in install order. */
+export const UPDATE_STEPS: readonly string[] = [nftStep.id, agentCodeStep.id, agentStep.id];
+
+/** "0.0.0 (commit c0ffee...), rack config version 3 (abcdef...)" for the before/after lines. */
+function versionLine(dir: string | null, rootDir: string, l: LoadedConfig | null): string {
+  let agent = "?", commit = "no commit";
+  if (dir) {
+    try { agent = (JSON.parse(readText(join(rootDir, dir, "packages/agent/package.json")) || "{}") as { version?: string }).version ?? "?"; } catch { /* shown as ? */ }
+    const c = readText(join(rootDir, dir, "COMMIT")).trim();
+    if (c) commit = `commit ${c.slice(0, 12)}`;
+  }
+  return `agent ${safe(agent, 20)} (${commit}), rack config ${l ? `version ${l.rack.version} (${l.rack.hash.slice(0, 12)})` : "?"}`;
+}
+
+/**
+ * `sudo sdrr update`: run by ./setup.sh update after it fast-forwarded the
+ * checkout to origin/main (that part is git, as the checkout's owner). Here:
+ *   1. the new rack.json from the clean checkout, with this machine's own
+ *      values kept (agent.json); a runtime or rack-network change is
+ *      refused (that needs remove + setup, the engine is built for them);
+ *   2. re-apply what is stale: the rules (if rack.json changed them) and
+ *      the root-owned agent copy (new commit or rack.json);
+ *   3. verify the rules and run the FULL self-test; on a failure stop here
+ *      (the agent's own preflight refuses jobs too: fail closed);
+ *   4. the services (re-written when the copy moved), then both restarted;
+ *   5. before/after versions.
+ */
+export async function updateCmd(rest: string[], sys: Sys, io: Out, help: string): Promise<number> {
+  const f = parseFlags(rest, ["help"]);
+  if (helpOnly(f, io, help)) return EXIT_OK;
+  const m = sys.machine;
+  requireRoot(m, "update");
+  // Rule 6: an update installs new root code and restarts the services, so only a person at a terminal runs it (never a timer or CI).
+  const person = enrollHostProblems(m.enrollProbes ?? realEnrollProbes());
+  if (person.length) throw new GuardRefused(`refused:\n  - ${person.join("\n  - ")}`);
+  requireEnrolled(m, "update");
+  const before = await enrolledConfig(m);
+  const manifest0 = loadManifest(m.paths.manifestFile)!;
+  const beforeLine = versionLine(installedAgentDir(manifest0), m.root, before);
+  const built = await buildFromRack(m.rackSettings(), before.local);
+  if (!built.ok) { io.err(`sdrr update: ${safe(built.error, 500)}\nNothing was changed.\n`); return EXIT_PROBLEM; }
+  const c = built.value.config;
+  const changed = (what: string, a: string, b: string) => {
+    throw new GuardRefused(`the rack's ${what} changed (${a} -> ${b}): the rack engine was built for the old one. Nothing was changed. Run ./setup.sh remove, then ./setup.sh`);
+  };
+  if (c.runtime !== before.config.runtime) changed("runtime", before.config.runtime, c.runtime);
+  for (const k of ["job_subnet", "svc_subnet"] as const) if (c.network[k] !== before.config.network[k]) changed(`network ${k}`, before.config.network[k], c.network[k]);
+  const input: InstallInput = {
+    runtime: c.runtime, spec: rulesetSpec(c, true), local: before.local, rackJson: built.value.rack.text,
+    images: Object.values(c.images).filter((x): x is string => typeof x === "string"),
+    probeSource: m.probeSource, agentSource: m.agentSource, nodeBin: m.nodeBin,
+  };
+  const all: readonly Step[] = m.steps ?? INSTALL_STEPS;
+  const pick = (ids: readonly string[]) => all.filter((s) => ids.includes(s.id));
+  io.out("Step 1/4: Refresh the rules and the root-owned agent copy (only what changed)\n");
+  await applyPlan(ctxOf(m), pick(UPDATE_STEPS.filter((id) => id !== agentStep.id)), input, MANIFEST);
+  io.out("Step 2/4: Verify the rules and run the full isolation self-test\n");
+  const r = await isolation(m, c);
+  io.out(`${formatSelftest(r)}\n`);
+  if (!r.ok) {
+    io.err(`sdrr update: the self-test FAILED: the services were NOT restarted on the new version, and the agent takes no jobs until this passes:\n  - ${r.problems.map((p) => safe(p)).join("\n  - ")}\n`);
+    return EXIT_PROBLEM;
+  }
+  io.out("Step 3/4: Point both services at the new copy and restart them\n");
+  await applyPlan(ctxOf(m), pick([agentStep.id]), input, MANIFEST);
+  for (const unit of [AGENT_UNIT, NET_UNIT]) {
+    const x = await m.exec.run("systemctl", ["restart", unit], { timeoutMs: 120_000 });
+    if (x.code !== 0) { io.err(`sdrr update: systemctl restart ${unit} failed (exit ${x.code}): ${safe((x.stderr || x.stdout).trim(), 200)}\n`); return EXIT_PROBLEM; }
+  }
+  const after = await enrolledConfig(m);
+  io.out(`Step 4/4: Done.\n  before: ${beforeLine}\n  after:  ${versionLine(installedAgentDir(loadManifest(m.paths.manifestFile)!), m.root, after)}\n`);
+  return EXIT_OK;
+}
+
+// ---------------------------------------------------------------- rack (admin view)
+
+/** One row per machine, for people. */
+export function formatRack(ms: MachineSummary[]): string {
+  if (!ms.length) return "No machines are enrolled.";
+  const rows = [["MACHINE", "OWNER", "STATUS", "RACK CONFIG", "AGENT", "RUNNER", "LAST SEEN", "LABELS"],
+    ...ms.map((x) => [x.machine_id, x.owner, x.status, x.rack_config, `${x.agent_version ?? "?"}${x.agent_commit ? ` ${x.agent_commit.slice(0, 7)}` : ""}`,
+      x.runner_version ?? "?", x.last_seen ?? "never", x.labels.join(",")])].map((r) => r.map((v) => printable(String(v), 80)));
+  const w = rows[0]!.map((_, i) => Math.max(...rows.map((r) => r[i]!.length)));
+  const out = rows.map((r) => r.map((v, i) => (i === r.length - 1 ? v : v.padEnd(w[i]!))).join("  "));
+  const outdated = ms.filter((x) => x.rack_config === "outdated" && x.status !== "revoked");
+  if (outdated.length) out.push("", `${outdated.length} machine${outdated.length > 1 ? "s get" : " gets"} no jobs until updated (${outdated.map((x) => x.machine_id).join(", ")}): ${OUTDATED_FIX}`);
+  if (ms.some((x) => x.rack_config === "no_rack_config")) out.push("", "The broker has no published config/rack.json: no machine gets jobs.");
+  return out.join("\n");
+}
+
+/**
+ * `sdrr rack`: every machine of the rack as the broker sees it (GET
+ * /machines): owner, status, labels, versions, current/outdated, last
+ * seen. Read-only; org members only (the broker checks the GitHub user
+ * token from the device flow, used for this one call and never stored).
+ * The broker URL comes from rack.json: the installed copy on an enrolled
+ * machine, else the checkout's.
+ */
+export async function rackCmd(rest: string[], sys: Sys, io: Out, help: string): Promise<number> {
+  const f = parseFlags(rest, ["json", "help"]);
+  if (helpOnly(f, io, help)) return EXIT_OK;
+  const m = sys.machine;
+  let url: string | null = null;
+  try { url = (await enrolledConfig(m)).config.broker_url; } catch {
+    const b = await buildFromRack(m.rackSettings(), { slots: 1, lan: { hosts: [], names: [] } });
+    if (b.ok) url = b.value.config.broker_url;
+    else { io.err(`sdrr rack: ${safe(b.error, 500)}\n`); return EXIT_PROBLEM; }
+  }
+  const broker = new BrokerClient({ baseUrl: url, fetch: m.fetch });
+  const { github_client_id } = await broker.clientId();
+  const token = await githubDeviceFlow(github_client_id, m.fetch,
+    (d) => io.err(`${deviceCodeBox(safe(d.verification_uri, 100), safe(d.user_code, 20), Math.max(1, Math.round(d.expires_in / 60)))}\n`), m.sleep);
+  const r = await broker.machines(token);
+  io.out(f.json ? `${JSON.stringify(r, null, 2)}\n` : `${formatRack(r.machines)}\n`);
   return EXIT_OK;
 }

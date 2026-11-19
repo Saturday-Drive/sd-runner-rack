@@ -25,6 +25,8 @@ export type UndoAction =
   | { op: "cmd"; cmd: string; args: string[]; tolerate: boolean }
   /** Remove a directory enroll created, only if it's empty (e.g. /etc/apt/keyrings). */
   | { op: "rmdir"; path: string }
+  /** Delete the system user enroll created (and its group), only the agent's own (sdrr-agent). Absent = done. */
+  | { op: "userdel"; name: string }
   /** Put a sysctl back to its previous value. */
   | { op: "sysctl"; key: string; value: string };
 

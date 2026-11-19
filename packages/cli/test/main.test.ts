@@ -36,7 +36,7 @@ test("unknown command: exit 2, control characters never echoed", async () => {
 });
 
 test("every machine command is wired (nothing says \"not implemented\" any more)", async () => {
-  assert.deepEqual(Object.keys(MACHINE_COMMANDS), ["enroll", "status", "pause", "resume", "remove", "isolate", "cache"]);
+  assert.deepEqual(Object.keys(MACHINE_COMMANDS), ["enroll", "status", "pause", "resume", "remove", "isolate", "cache", "update", "rack"]);
   for (const cmd of Object.keys(MACHINE_COMMANDS)) {
     assert.match(HELP, new RegExp(`^  ${cmd} `, "m"), `${cmd} is in --help`);
     assert.doesNotMatch(HELP, /not in this build/);

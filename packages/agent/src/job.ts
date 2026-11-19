@@ -92,6 +92,8 @@ export interface JobDeps {
    * the drop is kept.
    */
   forwardDrop?: () => Promise<ForwardDecision>;
+  /** The sdrr-agent group: spooled logs become root:<group> 0640 so the net process can read (never write) them. Unset/null: root-only (tests). */
+  spoolGroup?: number | null;
 }
 
 export type JobOutcome =
@@ -262,7 +264,7 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
     let spooled = false;
     if (!gone) d.log(`slot ${slot}: ${name} couldn't be removed: its logs aren't read and its scratch is kept`);
     else {
-      try { spooled = spoolDiag(scratch, d.paths.spoolDir, jit.runner_name, d.now(), d.log) !== null; } catch (e) { d.log(`slot ${slot}: couldn't spool logs: ${String((e as Error).message)}`); }
+      try { spooled = spoolDiag(scratch, d.paths.spoolDir, jit.runner_name, d.now(), d.log, d.spoolGroup ?? null) !== null; } catch (e) { d.log(`slot ${slot}: couldn't spool logs: ${String((e as Error).message)}`); }
     }
     if (d.registry.halt) return { kind: "unhealthy", problems: [...d.registry.halt, `(${jit.runner_name} was stopped: the rules changed while it ran)`] };
     return { kind: "done", runner: jit.runner_name, exit, disk, spooled };

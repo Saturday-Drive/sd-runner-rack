@@ -65,7 +65,8 @@ const CASES: Array<[string, Validator<unknown>, unknown, unknown[]]> = [
     { machine_id: "abcdefgh23", status: "revoked", runners_deleted: -1 },
   ]],
   ["machinesResponse", machinesResponse as Validator<unknown>, { machines: [
-    { machine_id: "abcdefgh23", owner: "New0", status: "pending", labels: ["self-hosted"], runtime: "gvisor", last_seen: null, enrolled_at: iso },
+    { machine_id: "abcdefgh23", owner: "New0", status: "pending", labels: ["self-hosted"], runtime: "gvisor", last_seen: null, enrolled_at: iso,
+      agent_version: null, agent_commit: null, rack_config_hash: null, runner_version: null, rack_config: "outdated" },
   ] }, [
     { machines: [{ machine_id: "abcdefgh23", owner: "New0", status: "pending", labels: [], runtime: "gvisor", last_seen: "never", enrolled_at: iso }] },
   ]],

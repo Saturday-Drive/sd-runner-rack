@@ -24,6 +24,8 @@ export type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 const API = "https://api.github.com";
 const ORG_SEG = encodeURIComponent(ORG);
 const TEAM_SEG = encodeURIComponent(ADMIN_TEAM);
+/** A repo name segment: GitHub's charset, 1-100 chars, never "." or ".." (".github" is fine). Same rule as runner-group.ts. */
+const REPO_NAME = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 
 /** [method, path regex, credential] — the complete list of GitHub calls the broker may make. */
 const ALLOWED: ReadonlyArray<readonly [string, RegExp, "app-jwt" | "installation" | "user"]> = [
@@ -35,6 +37,10 @@ const ALLOWED: ReadonlyArray<readonly [string, RegExp, "app-jwt" | "installation
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/actions/runner-groups/\\d+$`), "installation"],
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/actions/runner-groups/\\d+/repositories\\?per_page=100&page=\\d{1,3}$`), "installation"],
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/actions/runners/deprecations/\\d+\\.\\d+\\.\\d+$`), "installation"],
+  // The watchdog: is each workflow-only repo (runner-group.json
+  // workflow_repositories) still a private org repo? Read-only (Metadata:
+  // read). The name rule refuses "." / ".." and anything with a slash.
+  ["GET", new RegExp(`^/repos/${ORG_SEG}/(?!\\.{1,2}$)[A-Za-z0-9._-]{1,100}$`), "installation"],
   // The daily "is the owner still in the org?" check (needs Members: read on the App).
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/members/[A-Za-z0-9-]{1,39}$`), "installation"],
   // A person's user token is used for exactly one call: who are you? Membership
@@ -63,6 +69,8 @@ export interface RunnerGroup {
   restricted_to_workflows: boolean; selected_workflows: string[];
 }
 export interface GroupRepo { full_name: string; private: boolean }
+/** An org repo as GET /repos answers it (only the fields the watchdog checks). */
+export interface OrgRepo { full_name: string; private: boolean; visibility: string; owner_login: string }
 export interface Deprecation { runner_version: string; registration_deprecates_at: string | null; runtime_deprecates_at: string | null }
 
 /** What the broker needs from GitHub. The real implementation is below; tests use it with a fake fetch. */
@@ -74,6 +82,8 @@ export interface GitHubApp {
   deleteRackRunner(id: number): Promise<"deleted" | "gone">;
   getRunnerGroup(id: number): Promise<RunnerGroup>;
   listRunnerGroupRepos(id: number): Promise<GroupRepo[]>;
+  /** A repo in the org by name, or null when GitHub says 404 (missing, or not visible to the App). */
+  getOrgRepo(name: string): Promise<OrgRepo | null>;
   runnerDeprecation(version: string): Promise<Deprecation>;
   /** Is this login an org member right now? (installation token: the owner isn't there to lend a token). */
   isOrgMemberLogin(login: string): Promise<boolean>;
@@ -156,12 +166,16 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
     return await signAppJwt(this.key, this.o.appId, this.nowS());
   }
 
-  /** Cached until a minute before it expires; scoped to self-hosted runners only. */
+  /**
+   * Cached until a minute before it expires; scoped to self-hosted runners
+   * plus read-only repository metadata (the watchdog's workflow-repository
+   * check, GET /repos).
+   */
   private async installationToken(): Promise<string> {
     const now = this.nowS();
     if (this.token && this.token.expiresAtS - 60 > now) return this.token.value;
     const r = await this.call("POST", `/app/installations/${this.o.installationId}/access_tokens`, "app-jwt",
-      { permissions: { organization_self_hosted_runners: "write" } });
+      { permissions: { organization_self_hosted_runners: "write", metadata: "read" } });
     if (r.status !== 201) throw new GitHubError(r.status, "refused an installation token");
     const j = (await r.json()) as { token?: unknown; expires_at?: unknown };
     if (typeof j.token !== "string" || typeof j.expires_at !== "string") throw new GitHubError(r.status, "returned a malformed installation token");
@@ -243,6 +257,22 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
       if (batch.length < 100) break;
     }
     return out;
+  }
+
+  async getOrgRepo(name: string): Promise<OrgRepo | null> {
+    if (!REPO_NAME.test(name)) throw new GitHubRefused("refused: bad repository name");
+    const r = await this.call("GET", `/repos/${ORG_SEG}/${name}`, "installation");
+    if (r.status === 404) return null;
+    if (r.status !== 200) throw new GitHubError(r.status, "refused the repository lookup");
+    const j = (await r.json()) as Record<string, unknown>;
+    const owner = j["owner"] as Record<string, unknown> | null | undefined;
+    if (typeof j["full_name"] !== "string" || typeof j["private"] !== "boolean" || typeof owner?.["login"] !== "string") {
+      throw new GitHubError(200, "returned an unexpected repository shape");
+    }
+    return {
+      full_name: j["full_name"], private: j["private"],
+      visibility: typeof j["visibility"] === "string" ? j["visibility"] : "", owner_login: owner["login"],
+    };
   }
 
   async runnerDeprecation(version: string): Promise<Deprecation> {

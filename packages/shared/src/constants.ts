@@ -24,7 +24,8 @@ export const PATHS = {
   stateDir: "/var/lib/sdrr",
   dockerDataDir: "/var/lib/sdrr/docker",
   scratchDir: "/var/lib/sdrr/scratch",
-  logSpoolDir: "/var/lib/sdrr/spool",
+  /** Root writes redacted runner logs here; the net process (group sdrr-agent) may read, never write: root:sdrr-agent 0750. Outside /var/lib/sdrr (root-only, 0700). */
+  logSpoolDir: "/var/lib/sdrr-spool",
 } as const;
 
 export const NETWORK = {

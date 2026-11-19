@@ -200,3 +200,89 @@ test("policy: a write job without the main guard is caught (negative cases)", ()
   const two = job("    if: github.ref == 'refs/heads/main'\n") + "  other:\n    runs-on: ubuntu-24.04\n    permissions:\n      packages: write\n    steps:\n      - run: echo hi\n";
   assert.deepEqual(writeJobProblems(two), ["job other grants write permissions but its if: doesn't require github.ref == 'refs/heads/main' (as a top-level && term)"]);
 });
+
+// ---------------------------------------------------------------- actions/ (our own actions)
+
+/**
+ * Our own actions (actions/<name>/action.yml) are called from other repos'
+ * workflows, pick-runner with an id-token in scope. Each must:
+ *   - pin every `uses:` to a full commit SHA (same rule as workflows), and
+ *     use no local `./` action (that resolves against the CALLER's checkout);
+ *   - be a composite action (no build step, no committed bundles);
+ *   - never put a `${{ }}` expression inside a `run:` body: inputs go
+ *     through `env:`, so an input value can't become shell code.
+ */
+export function actionProblems(text: string): string[] {
+  const problems: string[] = [];
+  for (const m of text.matchAll(/^\s*-?\s*uses:\s*['"]?([^'"\s#]+)/gm)) {
+    const ref = m[1]!;
+    if (ref.startsWith("docker://")) {
+      if (!/@sha256:[0-9a-f]{64}$/.test(ref)) problems.push(`docker action not pinned by digest: ${ref}`);
+    } else if (ref.startsWith("./")) {
+      problems.push(`local action ${ref} (resolves against the caller's checkout, not this repo)`);
+    } else if (!/@[0-9a-f]{40}$/.test(ref)) problems.push(`action not pinned to a full commit SHA: ${ref}`);
+  }
+  if (!/^\s+using:\s*['"]?composite['"]?\s*$/m.test(text)) problems.push("not a composite action");
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(\s*)(?:-\s+)?run:\s*(.*)$/.exec(lines[i]!);
+    if (!m) continue;
+    const body = [m[2]!];
+    const indent = m[1]!.length;
+    for (let j = i + 1; j < lines.length; j++) {
+      const l = lines[j]!;
+      if (/^\s*$/.test(l)) continue;
+      if (/^(\s*)/.exec(l)![1]!.length <= indent) break;
+      body.push(l);
+    }
+    if (body.some((l) => l.includes("${{"))) problems.push(`expression inside a run: body (line ${i + 1}); pass it through env:`);
+  }
+  return problems;
+}
+
+const ACTIONS_DIR = join(REPO, "actions");
+
+test("every action in actions/ follows the action policy", () => {
+  assert.ok(existsSync(ACTIONS_DIR), "actions/ is missing");
+  const dirs = readdirSync(ACTIONS_DIR).filter((d) => existsSync(join(ACTIONS_DIR, d, "action.yml")));
+  assert.ok(dirs.includes("pick-runner"), "actions/pick-runner/action.yml is missing");
+  for (const d of dirs) assert.deepEqual(actionProblems(readFileSync(join(ACTIONS_DIR, d, "action.yml"), "utf8")), [], d);
+  // No action.yaml twin that GitHub might read instead.
+  for (const d of readdirSync(ACTIONS_DIR)) assert.ok(!existsSync(join(ACTIONS_DIR, d, "action.yaml")), `${d}/action.yaml`);
+});
+
+const GOOD_ACTION = `name: x
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@${"b".repeat(40)} # v7
+    - shell: bash
+      env:
+        X: \${{ inputs.x }}
+      run: bash "$GITHUB_ACTION_PATH/x.sh"
+    - shell: bash
+      run: |
+        echo "$X"
+        echo done
+`;
+
+test("action policy: a compliant action passes", () => {
+  assert.deepEqual(actionProblems(GOOD_ACTION), []);
+});
+
+test("action policy: each violation is caught (negative cases)", () => {
+  const cases: Array<[string, RegExp]> = [
+    [GOOD_ACTION.replace(/@b{40}/, "@v7"), /not pinned to a full commit SHA/],
+    [GOOD_ACTION.replace(/@b{40}/, "@main"), /not pinned to a full commit SHA/],
+    [GOOD_ACTION.replace(/@b{40}/, `@${"b".repeat(39)}`), /not pinned to a full commit SHA/],
+    [GOOD_ACTION.replace(/actions\/setup-node@b{40}/, "docker://alpine:3"), /not pinned by digest/],
+    [GOOD_ACTION.replace(/actions\/setup-node@b{40}/, "./actions/other"), /local action/],
+    [GOOD_ACTION.replace("using: composite", "using: node20"), /not a composite action/],
+    [GOOD_ACTION.replace('run: bash "$GITHUB_ACTION_PATH/x.sh"', "run: echo ${{ inputs.x }}"), /expression inside a run/],
+    [GOOD_ACTION.replace("        echo done", "        echo ${{ github.head_ref }}"), /expression inside a run/],
+  ];
+  for (const [text, want] of cases) {
+    const problems = actionProblems(text);
+    assert.ok(problems.some((p) => want.test(p)), `expected ${want} in ${JSON.stringify(problems)}`);
+  }
+});

@@ -13,7 +13,7 @@ The rack broker (option A, docs/ARCHITECTURE.md): a Cloudflare Worker with D1 (s
 | `src/store.ts` | All SQL (D1). `migrations/0001_init.sql` is the schema |
 | `src/jwt.ts`, `src/oidc.ts` | App JWT (RS256 via WebCrypto) and GitHub Actions OIDC verification |
 | `src/logs.ts` | `_diag` uploads: hash check, gzip-bomb cap, server-side token redaction |
-| `src/keys.ts` | Refuses small-order / unimportable Ed25519 machine keys at enrollment |
+| `packages/shared/src/keys.ts` (shared, not in `src/`) | Refuses small-order / unimportable Ed25519 machine keys at enrollment |
 | `src/alerts.ts` | Slack-compatible webhook alerts |
 
 No runtime or dev dependencies beyond the workspace's TypeScript: the Worker bindings are typed in `src/env.ts`, and `tsconfig.worker.json` type-checks `src/` with Web Worker globals and no Node types.

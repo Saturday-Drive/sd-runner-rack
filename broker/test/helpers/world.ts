@@ -6,7 +6,7 @@
  */
 
 import {
-  fromBase64Url, generateMachineKey, signRequest, toBase64Url, utf8, validateRunnerGroupConfig,
+  fromBase64Url, generateMachineKey, rackConfigHash, signRequest, toBase64Url, utf8, validateRunnerGroupConfig,
   type HardwareFacts, type MachineKeyPair, type RunnerGroupConfig,
 } from "@sdrr/shared";
 import { Broker, type Deps } from "../../src/app.ts";
@@ -74,6 +74,14 @@ export async function mintJwt(header: Record<string, unknown>, claims: Record<st
   return `${signed}.${toBase64Url(sig)}`;
 }
 
+/**
+ * A published config/rack.json as the broker sees it (it only hashes it and
+ * reads the version fields; the agent validates the rest).
+ */
+export const TEST_RACK = { rack_config_version: 3, min_agent_version: "1.0.0", runtime: "gvisor", broker_url: ORIGIN };
+export const TEST_AGENT_VERSION = "1.0.0";
+export const TEST_COMMIT = "c0ffee".repeat(6) + "abcd";
+
 export interface Machine { id: string; key: MachineKeyPair }
 
 export class World {
@@ -86,6 +94,8 @@ export class World {
   deps!: Deps;
   nowMs = Date.parse("2026-11-19T12:00:00.000Z");
   config: RunnerGroupConfig = CONFIG;
+  /** rackConfigHash(the rack config): what a current machine reports. */
+  rackHash = "";
 
   static async create(overrides: Partial<Deps> = {}): Promise<World> {
     const w = new World();
@@ -98,12 +108,13 @@ export class World {
     w.gh.users.set("tok-bob", { login: "bob", member: true, admin: false });
     const client = new GitHubClient({ appId: APP_ID, installationId: "99", privateKeyPem: await pkcs8Pem(app.privateKey), fetch: w.gh.fetch, nowS: () => Math.floor(w.nowMs / 1000) });
     w.deps = {
-      store: w.store, github: client, users: client, logs: w.r2, alerts: w.alerts, config: w.config,
+      store: w.store, github: client, users: client, logs: w.r2, alerts: w.alerts, config: w.config, rackConfig: TEST_RACK,
       jwks: new JwksCache(w.gh.fetch),
       settings: { clientId: "Iv1.testclient", audience: "sdrr-broker", orgId: ORG_ID, maxRackRunners: 50 },
       now: () => new Date(w.nowMs), ...overrides,
     };
     w.broker = new Broker(w.deps);
+    try { w.rackHash = await rackConfigHash(w.deps.rackConfig); } catch { /* a test feeding a broken rack config */ }
     return w;
   }
 
@@ -135,10 +146,22 @@ export class World {
     return { id: start.machine_id, key };
   }
 
+  /** A healthy heartbeat body from a current agent (the rack's config hash, the minimum agent version). */
+  hb(over: Record<string, unknown> = {}): Record<string, unknown> {
+    return { healthy: true, isolation: "ok", detail: "", runner_version: "2.338.2", flavors: ["base"],
+      agent_version: TEST_AGENT_VERSION, agent_commit: TEST_COMMIT, rack_config_hash: this.rackHash, ...over };
+  }
+
+  /**
+   * Enrolled, approved, and one current heartbeat sent (as the real agent
+   * does before its first /jit), so the machine is on the rack config.
+   */
   async approved(token = "tok-member", facts: HardwareFacts = FACTS): Promise<Machine> {
     const m = await this.enroll(token, facts);
     const a = await this.req("POST", `/machines/${m.id}/approve`, { headers: { authorization: "Bearer tok-admin" } });
     if (a.status !== 200) throw new Error(`approve ${a.status}`);
+    const h = await this.signed(m, "POST", "/heartbeat", this.hb({ flavors: facts.flavors }));
+    if (h.status !== 200) throw new Error(`heartbeat ${h.status}`);
     return m;
   }
 

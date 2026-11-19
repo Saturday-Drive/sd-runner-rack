@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FetchLike } from "../src/broker.ts";
 import { BrokerClient, BrokerError, MAX_RESPONSE, ResponseTooLarge, readCapped } from "../src/broker.ts";
@@ -92,14 +92,18 @@ function enrollDeps(root: string, over: Partial<EnrollDeps> = {}) {
   };
   return { d, web };
 }
-const INPUT = { runtime: "gvisor" as const, spec: spec(), agentConfigJson: "{}", images: [], probeSource: "/x", agentSource: "/x", nodeBin: "/usr/bin/node" };
+const INPUT = { runtime: "gvisor" as const, spec: spec(), local: { slots: 1, lan: { hosts: [], names: [] } }, rackJson: "{}", images: [], probeSource: "/x", agentSource: "/x", nodeBin: "/usr/bin/node" };
 
 test("enroll: install, full self-test, key (0600), device flow, pending; the agent goes in last; remove undoes all", () => withTmp(async (root) => {
   const { d, web } = enrollDeps(root);
   const r = await enroll(d, INPUT);
   assert.deepEqual(r, { machine_id: "abcdefghij", owner: "nico", status: "pending", group: "sd-runner-rack" });
-  const key = join(root, "etc/sd-runner-rack/machine.key");
+  const key = join(root, "etc/sdrr-agent/machine.key");
   assert.equal(statSync(key).mode & 0o777, 0o600);
+  assert.equal(statSync(join(root, "etc/sdrr-agent")).mode & 0o777, 0o700);
+  // Handed to the locked net user (key and its directory), never left to root alone or to anyone else.
+  const chowns = (d.ctx.exec as ReturnType<typeof fakeExec>).calls.filter((c) => c.cmd === "chown").map((c) => `${c.args.slice(0, -1).join(" ")} ${c.args.at(-1)!.slice(root.length)}`);
+  assert.deepEqual(chowns, ["-h sdrr-agent:sdrr-agent /etc/sdrr-agent/machine.key", "-h sdrr-agent:sdrr-agent /etc/sdrr-agent"]);
   assert.equal(JSON.parse(readFileSync(key, "utf8")).machine_id, "abcdefghij");
   const m = loadManifest(join(root, d.manifestPath))!;
   assert.deepEqual(m.entries.map((e) => e.step), ["dirs", "engine", "machine-key", "agent"], "the agent is installed after registration");
@@ -108,6 +112,16 @@ test("enroll: install, full self-test, key (0600), device flow, pending; the age
   assert.ok(!JSON.stringify(m).includes("gho_user_token_x"), "the user token is never written anywhere");
   assert.deepEqual((await removeAll(d.ctx, d.manifestPath)).errors, []);
   assert.ok(!existsSync(key));
+}));
+
+test("enroll re-run: a symlink planted in the net user's key directory is never written through", () => withTmp(async (root) => {
+  const { d } = enrollDeps(root);
+  writeFileSync(join(root, "victim"), "root's file\n");
+  mkdirSync(join(root, "etc/sdrr-agent"), { recursive: true });
+  symlinkSync(join(root, "victim"), join(root, "etc/sdrr-agent/machine.key"));
+  await enroll(d, INPUT);
+  assert.equal(readFileSync(join(root, "victim"), "utf8"), "root's file\n", "the link target is untouched");
+  assert.ok(!lstatSync(join(root, "etc/sdrr-agent/machine.key")).isSymbolicLink(), "a fresh regular key file");
 }));
 
 test("enroll refuses (nothing changed) on preflight problems or no confirmation", () => withTmp(async (root) => {
@@ -122,7 +136,7 @@ test("enroll stops before registering when the full self-test fails (and says ho
   const { d, web } = enrollDeps(root, { selftest: async () => ({ ok: false, problems: ["check tcp:router failed"] }) });
   await assert.rejects(enroll(d, INPUT), /self-test failed[\s\S]*tcp:router[\s\S]*sudo sdrr remove/);
   assert.ok(!web.seen.some((s) => s.url.includes("/enroll/")), "nothing sent to the broker");
-  assert.ok(!existsSync(join(root, "etc/sd-runner-rack/machine.key")), "no key created");
+  assert.ok(!existsSync(join(root, "etc/sdrr-agent/machine.key")), "no key created");
   assert.ok(!loadManifest(join(root, d.manifestPath))!.entries.some((e) => e.step === "agent"), "no agent installed");
 }));
 

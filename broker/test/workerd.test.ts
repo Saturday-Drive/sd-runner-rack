@@ -6,8 +6,10 @@
  * The Worker is loaded from the actual TypeScript sources: types are
  * stripped with Node's built-in module.stripTypeScriptTypes (no bundler
  * dependency) and `@sdrr/shared` is rewritten to its relative path. Only
- * the JSON config import is replaced, with an inline copy that has a group
- * id (the committed file has `group_id: null`, which keeps the rack paused).
+ * the JSON config imports are replaced: runner-group.json with an inline
+ * copy that has a group id (the committed file has `group_id: null`, which
+ * keeps the rack paused), rack.json with a published test rack config (the
+ * committed one is `rack_config_version: 0`, which mints nothing).
  *
  * Redirects: workerd rejects `redirect: "error"` outright, so this suite is
  * also what proves the broker's fetches work there. A redirected GitHub
@@ -24,9 +26,9 @@ import { stripTypeScriptTypes } from "node:module";
 import { gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { Miniflare } from "miniflare";
-import { generateMachineKey, signRequest, capacityResponse, enrollStartResponse, jitResponse, machinesResponse, revokeResponse, heartbeatResponse, logsResponse } from "@sdrr/shared";
+import { clientIdResponse, generateMachineKey, rackConfigHash, signRequest, capacityResponse, enrollStartResponse, jitResponse, machinesResponse, revokeResponse, heartbeatResponse, logsResponse } from "@sdrr/shared";
 import { FakeGitHub } from "./helpers/fake-github.ts";
-import { APP_ID, ORG_ID, FACTS, mintJwt, oidcSigningKey, pkcs8Pem, proofFor, rsaKeyPair } from "./helpers/world.ts";
+import { APP_ID, ORG_ID, FACTS, TEST_AGENT_VERSION, TEST_COMMIT, TEST_RACK, mintJwt, oidcSigningKey, pkcs8Pem, proofFor, rsaKeyPair } from "./helpers/world.ts";
 import { OIDC_ISSUER } from "../src/oidc.ts";
 
 const BROKER = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -48,13 +50,15 @@ function workerModules(): Array<{ type: "ESModule"; path: string; contents: stri
     code = code.replace(/from "@sdrr\/shared"/g, `from "${toShared.startsWith(".") ? toShared : "./" + toShared}"`);
     code = code.replace(/import runnerGroupJson from "[^"]+" with \{ type: "json" \};/,
       `const runnerGroupJson = ${JSON.stringify({ ...cfg, group_id: 7 })};`);
+    code = code.replace(/import rackJson from "[^"]+" with \{ type: "json" \};/, `const rackJson = ${JSON.stringify(TEST_RACK)};`);
     return { type: "ESModule" as const, path: file, contents: code };
   });
 }
 
-/** D1 schema: the real migration file, one statement at a time. */
+/** D1 schema: every migration file in order, one statement at a time. */
 function migrationStatements(): string[] {
-  const sql = readFileSync(join(BROKER, "migrations", "0001_init.sql"), "utf8")
+  const files = readdirSync(join(BROKER, "migrations")).filter((f) => f.endsWith(".sql")).sort();
+  const sql = files.map((f) => readFileSync(join(BROKER, "migrations", f), "utf8")).join("\n")
     .split("\n").map((l) => l.replace(/--.*$/, "")).join("\n");
   return sql.split(";").map((s) => s.trim()).filter(Boolean);
 }
@@ -130,6 +134,21 @@ test("workerd: every endpoint and the cron, end to end", async () => {
   const worker = (await mf.getWorker()) as unknown as { scheduled(o: { cron: string }): Promise<unknown> };
   await worker.scheduled({ cron: "*/5 * * * *" });
 
+  // /client-id (for sdrr rack's device flow)
+  const cid = await call("GET", "/client-id");
+  assert.equal(cid.status, 200);
+  assert.ok(clientIdResponse(await cid.json()).ok);
+
+  // An agent from before the version check: no versions in its heartbeat, so /jit says outdated.
+  const old = { healthy: true, isolation: "ok", detail: "", runner_version: "2.338.2", flavors: ["base", "node"] };
+  assert.equal((await signed(m, "POST", "/heartbeat", old)).status, 200);
+  const o = await signed(m, "POST", "/jit", { slot: 0 });
+  assert.equal(o.status, 409);
+  assert.equal(((await o.json()) as { error: string }).error, "outdated");
+  // The current agent's heartbeat (the bundled rack config's hash), then /jit.
+  const current = { ...old, agent_version: TEST_AGENT_VERSION, agent_commit: TEST_COMMIT, rack_config_hash: await rackConfigHash(TEST_RACK) };
+  assert.equal((await signed(m, "POST", "/heartbeat", current)).status, 200);
+
   // /jit
   const j = await signed(m, "POST", "/jit", { slot: 0 });
   assert.equal(j.status, 201, await j.clone().text());
@@ -139,7 +158,7 @@ test("workerd: every endpoint and the cron, end to end", async () => {
   assert.equal(jit.value.runner_name, `sdrr-${m.id}-0-1`);
 
   // /heartbeat
-  const hb = await signed(m, "POST", "/heartbeat", { healthy: true, isolation: "ok", detail: "", runner_version: "2.338.2", flavors: ["base", "node"] });
+  const hb = await signed(m, "POST", "/heartbeat", current);
   assert.equal(hb.status, 200);
   assert.ok(heartbeatResponse(await hb.json()).ok);
 
@@ -156,7 +175,8 @@ test("workerd: every endpoint and the cron, end to end", async () => {
   // /machines and /health
   const list = await call("GET", "/machines", { headers: { authorization: "Bearer tok-member" } });
   assert.equal(list.status, 200);
-  assert.ok(machinesResponse(await list.json()).ok);
+  const listed = machinesResponse(await list.json());
+  assert.ok(listed.ok && listed.value.machines[0]?.rack_config === "current" && listed.value.machines[0]?.agent_version === TEST_AGENT_VERSION);
   assert.equal((await call("GET", "/health", { headers: { authorization: "Bearer tok-member" } })).status, 200);
 
   // /capacity with an Actions OIDC token (JWKS fetched through workerd)

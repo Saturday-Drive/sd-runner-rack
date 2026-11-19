@@ -12,7 +12,7 @@ import { AGENT_ENFORCED_QUOTAS, JOB_ENV, mirrorCatalog, notRunnable, volumeName,
 import { Agent, type AgentDeps } from "../src/agent.ts";
 import { Docker } from "../src/docker.ts";
 import { ENFORCED_BY_AGENT, MirrorManager, QUOTA_POLL_MS, checkQuota, measureVolume, mirrorOptions, type MirrorDeps } from "../src/mirrors.ts";
-import { dockerCalls, fakeExec, quietLog, type Call } from "./helpers.ts";
+import { TEST_VERSIONS, dockerCalls, fakeExec, quietLog, type Call } from "./helpers.ts";
 
 const GiB = 2 ** 30;
 const DATA = PATHS.dockerDataDir;
@@ -29,6 +29,8 @@ interface Knobs {
   inodes?: Record<string, number>;
   /** Overrides any call (return a result to replace the default). */
   fail?: (c: Call) => { code: number; stdout?: string; stderr?: string } | undefined;
+  /** What the isolation rules check answers (default: loaded as generated). */
+  rules?: () => Promise<{ ok: boolean; problems: string[] }>;
 }
 
 /** A fake rack engine + du. Volumes live where the rack engine keeps them. */
@@ -51,8 +53,10 @@ function fakeEngine(k: Knobs = {}) {
     return undefined;
   });
   const log = quietLog();
-  const d: MirrorDeps = { exec, docker: new Docker(exec), log, options: mirrorOptions("gvisor"), dockerDataDir: DATA };
-  return { exec, d, log };
+  const rulesChecks: number[] = [];
+  const rulesOk = async () => { rulesChecks.push(1); return k.rules ? await k.rules() : { ok: true, problems: [] }; };
+  const d: MirrorDeps = { exec, docker: new Docker(exec), log, options: mirrorOptions("gvisor"), dockerDataDir: DATA, rulesOk };
+  return { exec, d, log, rulesChecks };
 }
 
 // ---------------------------------------------------------------- the catalog declaration is real
@@ -135,6 +139,37 @@ test("quota: over it, the mirror is purged (stop, rm, volume rm, fresh start) wi
     assert.ok(run.join(" ").includes(want), want);
   }
   assert.ok(log.lines.some((l) => /over its quota \(15\.0 GiB of 15\.0 GiB, 1000 of 2000000 files\): purging it/.test(l)));
+});
+
+test("quota: over it with the isolation rules NOT loaded -> stopped, never purged or restarted (task 4: like cache purge)", async () => {
+  const cases: Array<[string, Knobs["rules"]]> = [
+    ["rules differ", async () => ({ ok: false, problems: ["table inet sdrr is missing"] })],
+    ["the check throws", async () => { throw new Error("nft: permission denied"); }],
+  ];
+  for (const [name, rules] of cases) {
+    const { d, exec, rulesChecks } = fakeEngine({ used: { "sdrr-mirror-npm-data": 15 * GiB + 1 }, rules });
+    const o = await checkQuota(d, npm());
+    assert.equal(o.kind, "stopped", name);
+    assert.ok(o.kind === "stopped" && /isolation rules aren't loaded as generated/.test(o.reason) && /not restarting it/.test(o.reason), `${name}: ${JSON.stringify(o)}`);
+    assert.equal(rulesChecks.length, 1, `${name}: asked once, before the purge`);
+    const docker = dockerCalls(exec.calls);
+    assert.ok(!docker.some((a) => a[0] === "run"), `${name}: never started again`);
+    assert.ok(!docker.some((a) => a[0] === "volume" && a[1] === "rm"), `${name}: its cache isn't purged either (no restart without the rules)`);
+    assert.ok(docker.some((a) => a[0] === "stop" && a.at(-1) === "sdrr-mirror-npm"), `${name}: stopped`);
+  }
+  // Under quota the rules aren't asked at all (nothing is started).
+  const under = fakeEngine({ used: { "sdrr-mirror-npm-data": 1 * GiB }, rules: async () => ({ ok: false, problems: ["x"] }) });
+  assert.equal((await checkQuota(under.d, npm())).kind, "ok");
+  assert.equal(under.rulesChecks.length, 0);
+});
+
+test("quota: the manager remembers a mirror stopped for missing rules; jobs then use the public registry", async () => {
+  const { d } = fakeEngine({ used: { "sdrr-mirror-npm-data": 15 * GiB + 1 }, rules: async () => ({ ok: false, problems: ["chain sdrr-fwd differs"] }) });
+  const mm = new MirrorManager(d, catalog());
+  const out = await mm.checkQuotas();
+  assert.ok(out.some((o) => o.kind === "stopped" && o.mirror === "npm"));
+  assert.ok(mm.stopped.has("npm"));
+  assert.equal(mm.isUp(npm()), false);
 });
 
 test("quota: millions of tiny files (apparent size small, allocated over quota) -> purged", async () => {
@@ -272,7 +307,7 @@ test("agent: the quota round reports purges and stops in the status file and hea
     heartbeat: async (r: never) => { beats.push(r); return { status: "approved", paused_by_watchdog: false }; },
     mirrors: { checkQuotas: async () => round },
   } as unknown as AgentDeps;
-  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", config: { runtime: "gvisor" } as never });
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", versions: TEST_VERSIONS, config: { runtime: "gvisor" } as never });
   await agent.quotaOnce();
   assert.ok(statuses.at(-1)!.problems.some((p) => /mirror npm was over its quota \(16\.0 GiB of 15\.0 GiB, 10 of 2000000 files\): purged and restarted/.test(p)));
   round = [{ kind: "ok", mirror: "npm", used: 1 * GiB, quota: 15 * GiB, inodes: 10, quotaInodes: 2_000_000 }];

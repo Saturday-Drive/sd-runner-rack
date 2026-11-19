@@ -7,7 +7,9 @@
  * every link to it. Commit 2344c35 fixed one of these by hand.
  *
  * What it checks, for every *.md in the repo (minus .git, node_modules,
- * dist, bench/results, .claude/worktrees):
+ * dist, bench/results, .claude/worktrees, and the imported E2E snapshots
+ * wp/e2e/toolkit and wp/e2e/data, which are byte-exact copies of other repos
+ * and never edited here; docs/WP-TESTING.md 2.5):
  *   1. Relative link targets exist:          [x](docs/SANDBOX.md)
  *   2. #anchors exist in the target file:    [x](SANDBOX.md#the-runtime-...)
  *   3. In-page anchors exist:                [x](#layer-1-...)
@@ -27,12 +29,12 @@
  */
 
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "__pycache__", "worktrees"]);
-const SKIP_PREFIXES = [join("bench", "results")];
+const SKIP_PREFIXES = [join("bench", "results"), join("wp", "e2e", "toolkit"), join("wp", "e2e", "data")];
 
 // [text](target) and ![alt](target), one level of nested brackets in the text.
 const LINK_RE = /!?\[(?:[^[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
@@ -52,7 +54,8 @@ export function slugify(text: string): string {
 
 function* mdFiles(root: string, dir = root): Generator<string> {
   const rel = relative(root, dir);
-  if (SKIP_PREFIXES.some((p) => rel.startsWith(p))) return;
+  // Whole path segments only: wp/e2e/toolkit is skipped, wp/e2e/toolkit-notes is not.
+  if (SKIP_PREFIXES.some((p) => rel === p || rel.startsWith(p + sep))) return;
   for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (e.isDirectory()) {
       if (!SKIP_DIRS.has(e.name)) yield* mdFiles(root, join(dir, e.name));
