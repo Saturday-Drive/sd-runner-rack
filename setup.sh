@@ -17,10 +17,24 @@
 # and Node is the `sdrr` CLI (TypeScript), run with the system-wide Node
 # this script verified or installed. Never curl|sh, never a Node under /home.
 #
+# Root never runs files from the clone's working tree. `install` and
+# `update` (the only two that take new code from the clone) check that the
+# clone is yours alone, then build a ROOT-OWNED SNAPSHOT of exactly one
+# commit from git's objects (`git archive`, run as you; the bytes captured
+# and unpacked by root into /opt/sdrr/src/<commit>, then checked to hash to
+# that commit's tree), and run the CLI, the Node download and its pinned
+# keys from there. After enroll, /usr/local/sbin/sdrr-setup runs that
+# snapshot's copy of this script: pause, resume, test, status and remove
+# hand over to it, so they never run the clone either. What this does NOT
+# stop: whoever controls your account controls your clone, so they can
+# commit something and have it installed by the next install or update you
+# run. The commit and how it relates to origin/main are shown each time.
+#
 # What this script itself adds is recorded in /var/lib/sdrr-setup/manifest
-# (Node, if it installed it; apt packages it needed for that), and
-# `./setup.sh remove` undoes exactly that, after `sdrr remove` undid the
-# enrollment (which deletes the sdrr-agent user and both services itself).
+# (Node, if it installed it; apt packages it needed for that; the snapshots;
+# the entry point), and `./setup.sh remove` undoes exactly that, after
+# `sdrr remove` undid the enrollment (which deletes the sdrr-agent user and
+# both services itself).
 #
 # Tests: bash test-setup.sh (sources this file; nothing runs on source).
 
@@ -29,18 +43,32 @@ shopt -s inherit_errexit
 
 # ---------------------------------------------------------------- where things are
 
-SETUP_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+# -P: the physical path (no symlink on the way), which is what the ownership walk checks.
+SETUP_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
 REPO="$(dirname "$SETUP_SH")"
 # A filesystem root prefix: "" on a real machine. Only tests change it (after sourcing).
 R=""
-# The uid that must own a system Node (tests: their own uid).
+# The uid that must own a system Node and the snapshots (tests: their own uid).
 ROOT_OWNER=0
+# Where the ownership walk above the clone stops: "/" on a real machine (tests: their temp dir).
+PATH_CHECK_TOP="/"
 # The Node pins come from ONE place, images/flavors.Dockerfile (what the job
 # images use too), and the release keys from images/keys/. Set by node_pins.
 NODE_VERSION="" NODE_SHA256=""
 NODE_KEYRING="" NODE_FPRS=""
 NODE_MIN="22.18.0"
 SETUP_MANIFEST_REL="/var/lib/sdrr-setup/manifest"
+# Root-owned snapshots of one commit each, and the marker at the top of one
+# (packages/agent/src/install/steps.ts SNAPSHOT_MARK: the agent copy checks it).
+SNAP_BASE_REL="/opt/sdrr/src"
+SNAP_MARK=".sdrr-source-commit"
+# The root-owned entry point installed after enroll: runs the snapshot's setup.sh.
+ENTRY_REL="/usr/local/sbin/sdrr-setup"
+# The snapshot root runs code from (absolute, under $R), and its commit. Set by
+# make_snapshot, or at start when this script IS a snapshot's copy.
+SNAP="" COMMIT=""
+# The workspaces the CLI resolves through node_modules/@sdrr (no other runtime dependency).
+WORKSPACES="shared scanner isolation mirrors agent cli"
 # Tools the Node download needs, and the Ubuntu package for each.
 NEEDED_TOOLS="curl gpg gpgv xz"
 # The Node found or installed (absolute path), set by ensure_node / find_node.
@@ -48,6 +76,8 @@ NODE=""
 # Env vars that mean "an automated environment, not a person at a terminal".
 # The same list as packages/agent/src/enroll.ts CI_ENV_VARS (test-setup.sh checks they match).
 CI_VARS="CI GITHUB_ACTIONS GITLAB_CI BUILDKITE JENKINS_URL TF_BUILD TEAMCITY_VERSION CIRCLECI"
+# The only PATH any command run for root or for the owner gets.
+SAFE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # ---------------------------------------------------------------- output
 
@@ -65,6 +95,8 @@ refuse() {
 	[ -n "${2:-}" ] && printf '  %s\n' "$2" >&2
 	exit 3
 }
+# Hand this process over to another program (tests replace it to see what would run).
+hand_over() { exec "$@"; }
 
 # ---------------------------------------------------------------- step 1: checks
 
@@ -104,35 +136,320 @@ ensure_root() {
 	exec sudo -- "$SETUP_SH" "$@"
 }
 
-# ---------------------------------------------------------------- the checkout's owner
+# ---------------------------------------------------------------- the clone and its owner
 
-# The checkout belongs to a person; git runs as them, never as root on their repository.
+# The clone belongs to a person; git runs as them, never as root on their repository.
 owner_uid()  { stat -c %u "$REPO"; }
 owner_gid()  { stat -c %g "$REPO"; }
 owner_home() { getent passwd "$(owner_uid)" | cut -d: -f6; }
 
-# Run a command as the checkout's owner (their git config and credentials, never root's).
+# Run a command as the clone's owner: their uid and primary group, NO
+# supplementary groups, and a scrubbed environment (nothing of root's).
 as_owner() {
 	local uid
 	uid="$(owner_uid)"
 	if [ "$(my_uid)" = "$uid" ]; then "$@"; return; fi
-	[ "$(my_uid)" = 0 ] || die "can't act as the checkout's owner (uid $uid)" "Run ./setup.sh as that user (or with sudo)."
-	setpriv --reuid="$uid" --regid="$(owner_gid)" --init-groups -- env HOME="$(owner_home)" "$@"
+	[ "$(my_uid)" = 0 ] || die "can't act as the clone's owner (uid $uid)" "Run ./setup.sh as that user (or with sudo)."
+	setpriv --reuid="$uid" --regid="$(owner_gid)" --clear-groups -- env -i PATH="$SAFE_PATH" HOME="$(owner_home)" LANG=C.UTF-8 "$@"
+}
+
+# git on the clone, as its owner: no system or global config, no hooks, no
+# fsmonitor command, no prompts (packages/agent/src/install/steps.ts runs git
+# the same way). git_fetch keeps the owner's global config and prompts: the
+# fetch needs their credentials.
+GIT_SAFE_OPTS=(-c core.hooksPath=/dev/null -c core.fsmonitor=false)
+git_owner() {
+	as_owner env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 \
+		git "${GIT_SAFE_OPTS[@]}" -C "$REPO" "$@"
+}
+git_fetch() { as_owner env GIT_CONFIG_NOSYSTEM=1 git "${GIT_SAFE_OPTS[@]}" -C "$REPO" "$@"; }
+
+# "<uid> <gid> <octal mode>" of a path, not following a final symlink (tests replace it to fake an owner).
+path_meta() { stat -c '%u %g %a' -- "$1"; }
+
+# private_group <gid> <uid>: that group is the user's own: it has the user's
+# name, lists no members, and no other account has it as its primary group.
+# Read from /etc/passwd and /etc/group only (an NSS/LDAP group isn't seen,
+# so it doesn't count as private: refused, never assumed).
+private_group() {
+	local gid="$1" uid="$2" user gname members
+	user="$(awk -F: -v u="$uid" '$3 == u { print $1; exit }' "$R/etc/passwd" 2>/dev/null || true)"
+	IFS=: read -r gname _ _ members <<<"$(awk -F: -v g="$gid" '$3 == g { print; exit }' "$R/etc/group" 2>/dev/null || true)"
+	[ -n "$user" ] && [ "$gname" = "$user" ] && [ -z "$members" ] || return 1
+	[ -z "$(awk -F: -v g="$gid" -v u="$uid" '$4 == g && $3 != u { print $1; exit }' "$R/etc/passwd")" ]
+}
+
+# writers_problem <path> <uid>: why someone other than root or <uid> could
+# change <path> ("" = only they can). World-writable is refused, sticky or
+# not (a /tmp-like parent); group-writable only for <uid>'s private group.
+writers_problem() {
+	local p="$1" uid="$2" o g m
+	read -r o g m <<<"$(path_meta "$p")"
+	if [ "$o" != "$ROOT_OWNER" ] && [ "$o" != "$uid" ]; then echo "$p belongs to uid $o, not to you or root"; return; fi
+	if (( 8#$m & 8#002 )); then echo "$p is writable by everyone (mode $m)"; return; fi
+	if (( 8#$m & 8#020 )) && ! private_group "$g" "$uid"; then echo "$p is writable by group $g, which isn't yours alone (mode $m)"; return; fi
+	return 0
+}
+
+# Why the clone isn't safe to take code from ("" = it is): it must belong to
+# the person who ran sudo (or to root, without sudo), and it and EVERY
+# directory above it must be writable only by them or root, or anyone who can
+# write there could swap the commit root installs. Its .git must be a plain
+# directory of its own (no worktree pointer, no borrowed objects), and nothing
+# in it may belong to or be writable by anyone else.
+clone_problems() {
+	local want="${SUDO_UID:-0}" real d o g pg bad
+	real="$(realpath -e -- "$REPO" 2>/dev/null)" || { echo "$REPO can't be resolved"; return; }
+	read -r o _ _ <<<"$(path_meta "$real")"
+	[ "$o" = "$want" ] || echo "the clone $real belongs to uid $o, but you are uid $want: run ./setup.sh as the clone's owner (it uses sudo itself)"
+	d="$real"
+	while :; do
+		writers_problem "$d" "$want"
+		[ "$d" = / ] || [ "$d" = "$PATH_CHECK_TOP" ] && break
+		d="$(dirname "$d")"
+	done
+	if [ ! -d "$real/.git" ] || [ -L "$real/.git" ]; then
+		echo "$real/.git isn't a directory (a worktree or submodule checkout): use a plain clone"; return
+	fi
+	[ ! -e "$real/.git/objects/info/alternates" ] || echo "$real/.git borrows objects from another repository (objects/info/alternates): use a plain clone"
+	# Group-writable files in .git are fine only with the owner's private group (umask 002 on Ubuntu).
+	pg=()
+	read -r _ g _ <<<"$(path_meta "$real")"
+	if private_group "$g" "$want"; then pg=(! -gid "$g"); fi
+	bad="$(find "$real/.git" -xdev \( \( ! -uid "$want" ! -uid "$ROOT_OWNER" \) -o \( ! -type l -perm -0002 \) -o \( ! -type l -perm -0020 "${pg[@]}" \) \) -print -quit 2>/dev/null || true)"
+	[ -z "$bad" ] || echo "$bad (in the clone's .git) can be changed by someone other than you"
+}
+
+check_clone() {
+	local p
+	p="$(clone_problems)"
+	[ -z "$p" ] || refuse "this clone isn't yours alone, so root won't take code from it:
+$(printf '%s\n' "$p" | head -n 10 | sed 's/^/      /')" \
+		"Clone the repo into a directory only you (and root) can write, e.g. under your home folder, and run ./setup.sh there."
+}
+
+# No local changes, and nothing hidden from git status. Only a commit is ever
+# installed (the snapshot comes from git's objects), so this is about what you
+# see being what runs: a modified file would NOT be installed, silently.
+check_clean() {
+	local dirty hidden
+	dirty="$(git_owner status --porcelain --untracked-files=normal)" || die "git status failed in $REPO" "Is this a clone of the repo?"
+	[ -z "$dirty" ] || refuse "this clone has local changes:
+$(printf '%s\n' "$dirty" | head -n 10 | sed 's/^/      /')" \
+		"Setup installs exactly a commit (root runs a root-owned copy made from git's objects, never your files), so what you see must be that commit. Commit or stash them (git stash -u), then run ./setup.sh again."
+	# skip-worktree (S) and assume-unchanged (lower-case tag): git status can't see them.
+	hidden="$(git_owner ls-files -v | awk 'substr($0, 1, 1) ~ /^[a-zS]$/ && substr($0, 2, 1) == " " { print substr($0, 3) }' | head -n 10)"
+	[ -z "$hidden" ] || refuse "files in this clone are hidden from git status (skip-worktree or assume-unchanged):
+$(printf '%s\n' "$hidden" | sed 's/^/      /')" \
+		"They may differ from the commit. Clear the flags (git update-index --no-skip-worktree --no-assume-unchanged <file>), then run ./setup.sh again."
+}
+
+# ---------------------------------------------------------------- the root-owned snapshot
+
+snap_base() { printf '%s' "$R$SNAP_BASE_REL"; }
+
+# Root's own git on root's own temporary repository (never the clone's):
+# the tree id of a plain directory, as git would record it.
+tree_id_of() {
+	local dir="$1" gd id
+	local g=(env -i PATH="$SAFE_PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.autocrlf=false -c core.hooksPath=/dev/null)
+	gd="$(mktemp -d)"
+	if "${g[@]}" --git-dir="$gd" init -q && "${g[@]}" --git-dir="$gd" --work-tree="$dir" add -A -f && id="$("${g[@]}" --git-dir="$gd" write-tree)"; then
+		rm -rf -- "$gd"; printf '%s' "$id"; return 0
+	fi
+	rm -rf -- "$gd"; return 1
+}
+
+# mkdir_recorded </abs/path>: create a root-owned 0755 directory if it isn't there, and record it.
+mkdir_recorded() {
+	[ -d "$R$1" ] && return 0
+	mkdir -p -- "$R$1"; chmod 755 -- "$R$1"; record rmdir "$1"
+}
+
+# Why a snapshot isn't root's alone ("" = it is): the marker, the snapshot and
+# every directory above it root-owned and not group/world-writable, nothing
+# inside owned by anyone else or writable by others, and no symlink but the
+# workspace links.
+snapshot_problem() {
+	local s="$1" d o m bad
+	[ -f "$s/$SNAP_MARK" ] && [ ! -L "$s/$SNAP_MARK" ] || { echo "$s isn't a snapshot (no $SNAP_MARK)"; return; }
+	d="$s"
+	while :; do
+		[ -d "$d" ] && [ ! -L "$d" ] || { echo "$d isn't a directory"; return; }
+		read -r o _ m <<<"$(path_meta "$d")"
+		[ "$o" = "$ROOT_OWNER" ] || { echo "$d isn't owned by root"; return; }
+		(( 8#$m & 8#022 )) && { echo "$d is writable by group or others"; return; }
+		[ "$d" = / ] || [ "$d" = "${R:-/}" ] || [ "$d" = "$R" ] && break
+		d="$(dirname "$d")"
+	done
+	bad="$(find "$s" \( ! -uid "$ROOT_OWNER" -o \( ! -type l -perm /022 \) \) -print -quit)"
+	[ -z "$bad" ] || { echo "$bad (in the snapshot) isn't root's alone"; return; }
+	bad="$(find "$s" -type l ! -path "$s/node_modules/@sdrr/*" -print -quit)"
+	[ -z "$bad" ] || { echo "$bad (in the snapshot) is a symlink"; return; }
+	check_links_in "$s" >/dev/null || { echo "$s/node_modules/@sdrr isn't exactly the workspace links"; return; }
+}
+
+# Build /opt/sdrr/src/<commit> from the clone's HEAD, root-owned:
+#   1. as the owner: HEAD's commit and tree ids, and only plain files in it
+#      (a symlink or a submodule is refused);
+#   2. as the owner, `git archive` of that commit, written to a file ROOT
+#      opened in root's own directory; unpacked by root (no owners, no modes
+#      from the archive);
+#   3. root's own git checks the unpacked tree hashes to the commit's tree id
+#      (an export-subst or export-ignore attribute, or a filter that changed
+#      bytes, is refused): the snapshot is exactly that commit;
+#   4. the workspace links, root-owned, nothing group/world-writable, then
+#      moved into place and recorded (./setup.sh remove deletes it).
+make_snapshot() {
+	local commit tree kinds base dest part got
+	commit="$(git_owner rev-parse --verify --quiet 'HEAD^{commit}')" || die "git can't read HEAD in $REPO" "Is this a clone of the repo?"
+	tree="$(git_owner rev-parse --verify --quiet "$commit^{tree}")" || die "git can't read the tree of $commit" "Run git fsck in $REPO."
+	[[ "$commit" =~ ^[0-9a-f]{40}$ ]] && [[ "$tree" =~ ^[0-9a-f]{40}$ ]] || die "git gave an odd commit id '${commit:0:80}'" "Is this a clone of the repo?"
+	kinds="$(git_owner ls-tree -r --full-tree "$commit" | awk '$1 != "100644" && $1 != "100755" { print "      " $1 " " $4; if (++n == 5) exit }')"
+	[ -z "$kinds" ] || refuse "commit ${commit:0:12} holds something other than plain files (a symlink or submodule):
+$kinds" "Root installs only plain files. Check out a commit of the repo (main) and run ./setup.sh again."
+	mkdir_recorded /opt/sdrr
+	mkdir_recorded "$SNAP_BASE_REL"
+	base="$(snap_base)"; dest="$base/$commit"; part="$dest.partial"
+	rm -rf -- "$part" "$part.tar"
+	mkdir -m 700 -- "$part"
+	if ! git_owner archive --format=tar "$commit" >"$part.tar"; then
+		rm -rf -- "$part" "$part.tar"; die "git archive of $commit failed" "Run git fsck in $REPO, then ./setup.sh again."
+	fi
+	if ! tar -x --no-same-owner --no-same-permissions -f "$part.tar" -C "$part"; then
+		rm -rf -- "$part" "$part.tar"; die "couldn't unpack the snapshot of $commit" "Check the disk (df -h /opt), then ./setup.sh again."
+	fi
+	rm -f -- "$part.tar"
+	got="$(tree_id_of "$part")" || { rm -rf -- "$part"; die "couldn't hash the snapshot of $commit" "Is git installed (apt install git)?"; }
+	if [ "$got" != "$tree" ]; then
+		rm -rf -- "$part"
+		refuse "the unpacked snapshot isn't exactly commit ${commit:0:12} (its tree is $got, the commit's is $tree)" \
+			"Something (a .gitattributes export-subst/export-ignore, or a filter in the clone's git config) changed the files. Use a plain clone of the repo."
+	fi
+	printf '%s\n' "$commit" >"$part/$SNAP_MARK"
+	mkdir -p -- "$part/node_modules/@sdrr"
+	local p
+	for p in $WORKSPACES; do ln -s "../../packages/$p" "$part/node_modules/@sdrr/$p"; done
+	chown -R 0:0 -- "$part"
+	chmod -R go-w -- "$part"
+	chmod 755 -- "$part"
+	rm -rf -- "$dest"
+	mv -- "$part" "$dest"
+	grep -qxF "tree $SNAP_BASE_REL/$commit" "$(manifest)" 2>/dev/null || record tree "$SNAP_BASE_REL/$commit"
+	p="$(snapshot_problem "$dest")"
+	[ -z "$p" ] || die "the snapshot isn't root's alone: $p" "Run sudo ./setup.sh remove, then ./setup.sh again."
+	SNAP="$dest" COMMIT="$commit"
+}
+
+# How the installed commit relates to origin/main, as this clone last fetched it.
+commit_relation() {
+	local om n
+	om="$(git_owner rev-parse --verify --quiet refs/remotes/origin/main)" || { echo "this clone has no origin/main to compare it with"; return 0; }
+	if [ "$om" = "$COMMIT" ]; then echo "it is origin/main, as this clone last fetched it"; return 0; fi
+	if git_owner merge-base --is-ancestor "$COMMIT" "$om"; then
+		n="$(git_owner rev-list --count "$COMMIT..$om")"
+		echo "it is on origin/main, $n commit(s) behind it, as this clone last fetched it"; return 0
+	fi
+	n="$(git_owner rev-list --count "$om..$COMMIT")"
+	echo "WARNING: it is NOT on origin/main: $n commit(s) exist only in this clone and were never reviewed on main"
+}
+
+show_commit() {
+	say "  Root will run commit $COMMIT"
+	say "  ($(commit_relation)),"
+	say "  from a root-owned copy in $SNAP_BASE_REL/$COMMIT, never from this clone's files."
+}
+
+# Delete every snapshot but the current one (after a successful update).
+prune_snapshots() {
+	local d
+	for d in "$(snap_base)"/*; do
+		[ -e "$d" ] || continue
+		[ "$d" = "$SNAP" ] && continue
+		[[ "$(basename "$d")" =~ ^[0-9a-f]{40}(\.partial(\.tar)?)?$ ]] && rm -rf -- "$d"
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------- the installed entry point
+
+entry() { printf '%s' "$R$ENTRY_REL"; }
+
+# Point /usr/local/sbin/sdrr-setup at the current snapshot's setup.sh (root-owned, 0755).
+install_entry() {
+	local e tmp
+	e="$(entry)"; tmp="$e.new"
+	[ -d "$(dirname "$e")" ] || die "$(dirname "$e") is missing" "It is part of every Ubuntu install: sudo mkdir -p $(dirname "$ENTRY_REL"), then ./setup.sh again."
+	printf '#!/bin/bash\n# Generated by sd-runner-rack ./setup.sh; ./setup.sh remove deletes it.\n# Runs the root-owned copy of commit %s (never a clone).\nexec /bin/bash %s "$@"\n' "$COMMIT" "$SNAP/setup.sh" >"$tmp"
+	chown 0:0 -- "$tmp"
+	chmod 755 -- "$tmp"
+	mv -f -- "$tmp" "$e"
+	grep -qxF "file $ENTRY_REL" "$(manifest)" 2>/dev/null || record file "$ENTRY_REL"
+	say "  $ENTRY_REL now runs commit ${COMMIT:0:12}: pause, resume, test, status and remove use it, not this clone."
+}
+
+# The snapshot the entry point runs ("" if it isn't one of ours).
+entry_target() {
+	local t
+	t="$(sed -n 's|^exec /bin/bash \(.*\)/setup\.sh "\$@"$|\1|p' "$(entry)" 2>/dev/null | head -n 1)"
+	[[ "$t" =~ ^"$R$SNAP_BASE_REL"/[0-9a-f]{40}$ ]] && printf '%s' "$t"
+	return 0
+}
+
+# Why the entry point isn't safe to run as root ("" = it is).
+entry_problem() {
+	local e d o m t
+	e="$(entry)"
+	[ -f "$e" ] && [ ! -L "$e" ] || { echo "$ENTRY_REL isn't a regular file"; return; }
+	d="$e"
+	while :; do
+		read -r o _ m <<<"$(path_meta "$d")"
+		[ "$o" = "$ROOT_OWNER" ] || { echo "$d isn't owned by root"; return; }
+		(( 8#$m & 8#022 )) && { echo "$d is writable by group or others"; return; }
+		[ "$d" = / ] || [ "$d" = "${R:-/}" ] || [ "$d" = "$R" ] && break
+		d="$(dirname "$d")"
+	done
+	t="$(entry_target)"
+	[ -n "$t" ] || { echo "$ENTRY_REL doesn't run a snapshot in $SNAP_BASE_REL"; return; }
+	snapshot_problem "$t"
+}
+
+# Run <cmd> with the installed copy instead of this clone. Returns 1 when
+# there is none (or when this script already IS that copy).
+use_installed() {
+	local cmd="$1" e p
+	[ -z "$SNAP" ] || return 1
+	e="$(entry)"
+	[ -e "$e" ] || [ -L "$e" ] || return 1
+	p="$(entry_problem)"
+	[ -z "$p" ] || refuse "the installed $ENTRY_REL isn't safe to run as root: $p" "Run ./setup.sh from your clone to reinstall it, or ask a rack admin."
+	if [ "$cmd" = status ] || [ "$(my_uid)" = 0 ]; then hand_over "$e" "$cmd"; return 0; fi
+	say "This needs root: running the installed copy ($ENTRY_REL) with sudo, not this clone. You may be asked for your password."
+	hand_over sudo -- "$e" "$cmd"
 }
 
 # ---------------------------------------------------------------- step 2: Node
+
+# The directory code and pins come from: the snapshot; the clone only when not root.
+code_dir() {
+	if [ -n "$SNAP" ]; then printf '%s' "$SNAP"; return 0; fi
+	[ "$(my_uid)" != 0 ] || refuse "root would use files from the clone" "This is a bug in setup.sh (it makes the root-owned snapshot first): please report it."
+	printf '%s' "$REPO"
+}
 
 # The pinned Node 22: version and x64 checksum from images/flavors.Dockerfile, keys from images/keys/.
 node_pins() {
 	# Already set (tests set fake pins after sourcing; on a real run they start empty, above).
 	[ -n "$NODE_VERSION" ] && return 0
-	local df="$REPO/images/flavors.Dockerfile"
-	[ -r "$df" ] && [ -r "$REPO/images/keys/nodejs-release-keys.asc" ] && [ -r "$REPO/images/keys/nodejs-release-keys.fingerprints" ] \
+	local src df
+	src="$(code_dir)" || exit $?
+	df="$src/images/flavors.Dockerfile"
+	[ -r "$df" ] && [ -r "$src/images/keys/nodejs-release-keys.asc" ] && [ -r "$src/images/keys/nodejs-release-keys.fingerprints" ] \
 		|| die "can't read the pinned Node 22 version and checksum from images/flavors.Dockerfile, or the release keys in images/keys/" "Use a clean clone of the repo (git status should be clean)."
 	NODE_VERSION="$(sed -n 's/^ARG NODE22_VERSION=\(v[0-9.]*\)$/\1/p' "$df")"
 	NODE_SHA256="$(sed -n 's/^ARG NODE22_SHA256_X64=\([0-9a-f]\{64\}\)$/\1/p' "$df")"
-	NODE_KEYRING="$REPO/images/keys/nodejs-release-keys.asc"
-	NODE_FPRS="$REPO/images/keys/nodejs-release-keys.fingerprints"
+	NODE_KEYRING="$src/images/keys/nodejs-release-keys.asc"
+	NODE_FPRS="$src/images/keys/nodejs-release-keys.fingerprints"
 	[[ "$NODE_VERSION" =~ ^v22\.[0-9]+\.[0-9]+$ ]] && [[ "$NODE_SHA256" =~ ^[0-9a-f]{64}$ ]] \
 		|| die "can't read the pinned Node 22 version and checksum from images/flavors.Dockerfile" "Use a clean clone of the repo (git status should be clean)."
 }
@@ -211,16 +528,18 @@ ensure_tools() {
 # Install the pinned Node 22 to /opt/sdrr/node/<version>: SHASUMS256.txt
 # verified with gpgv against the pinned release keys (fingerprints pinned),
 # then the tarball's SHA-256 against both the signed list and the pin
-# (images/fetch-toolchains.sh: the same verification the images use).
+# (images/fetch-toolchains.sh: the same verification the images use; root
+# runs the snapshot's copy of it, with the snapshot's keys).
 # Unpacked root-owned, never group/world-writable, and recorded.
 install_node() {
-	local base="$R/opt/sdrr" dest="$R/opt/sdrr/node/$NODE_VERSION" part
+	local base="$R/opt/sdrr" dest="$R/opt/sdrr/node/$NODE_VERSION" part src
+	src="$(code_dir)" || exit $?
 	part="$dest.partial"
 	ensure_tools
 	if [ ! -d "$base" ]; then mkdir -p "$base"; chmod 755 "$base"; record rmdir /opt/sdrr; fi
 	if [ ! -d "$base/node" ]; then mkdir -p "$base/node"; chmod 755 "$base/node"; record rmdir /opt/sdrr/node; fi
 	rm -rf "$part"
-	if ! bash "$REPO/images/fetch-toolchains.sh" node "$NODE_VERSION" x64 "$NODE_SHA256" "$NODE_KEYRING" "$NODE_FPRS" "$part"; then
+	if ! bash "$src/images/fetch-toolchains.sh" node "$NODE_VERSION" x64 "$NODE_SHA256" "$NODE_KEYRING" "$NODE_FPRS" "$part"; then
 		rm -rf "$part"
 		die "the Node $NODE_VERSION download didn't verify (signature or checksum), so nothing was installed from it" \
 			"Check the network and run ./setup.sh again. If it keeps failing, don't work around it: tell a rack admin (the pins live in images/flavors.Dockerfile)."
@@ -243,32 +562,43 @@ ensure_node() {
 	say "  Installed $NODE ($("$NODE" --version)), signature and checksum verified."
 }
 
-# The CLI resolves @sdrr/* through node_modules/@sdrr: link the workspaces
-# if `npm ci` never ran in this clone. As the checkout's owner (it's their
-# tree), only symlinks to ../../packages/<name>; nothing is downloaded.
+# A clone run as its owner (status before anything is installed) resolves
+# @sdrr/* through node_modules/@sdrr: link the workspaces if `npm ci` never
+# ran. Only symlinks to ../../packages/<name>; nothing is downloaded. Never
+# for root (the snapshot has its own root-owned links).
 ensure_links() {
+	[ -z "$SNAP" ] || return 0
+	[ "$(my_uid)" != 0 ] || return 0
 	[ -e "$REPO/node_modules/@sdrr/cli/package.json" ] && return 0
 	local p
-	as_owner mkdir -p "$REPO/node_modules/@sdrr"
-	for p in shared scanner isolation mirrors agent cli; do
-		[ -e "$REPO/node_modules/@sdrr/$p" ] || as_owner ln -s "../../packages/$p" "$REPO/node_modules/@sdrr/$p"
+	mkdir -p "$REPO/node_modules/@sdrr"
+	for p in $WORKSPACES; do
+		[ -e "$REPO/node_modules/@sdrr/$p" ] || ln -s "../../packages/$p" "$REPO/node_modules/@sdrr/$p"
 	done
 }
 
-# Root runs the CLI from this clone: node_modules/@sdrr/* must be exactly the
-# relative workspace links (node_modules is git-ignored, so the clean-tree
-# checks never see it). Anything else, and nothing runs.
-check_links() {
+# check_links_in <dir>: node_modules/@sdrr/* there must be exactly the
+# relative workspace links (node_modules is git-ignored, so no clean-tree
+# check sees it). Prints the first wrong one; returns 1 if there is one.
+check_links_in() {
 	local p t
-	for p in shared scanner isolation mirrors agent cli; do
-		t="$(readlink "$REPO/node_modules/@sdrr/$p" 2>/dev/null || true)"
-		[ "$t" = "../../packages/$p" ] || refuse "node_modules/@sdrr/$p isn't the workspace link (../../packages/$p)" \
-			"Remove $REPO/node_modules (rm -rf node_modules) and run ./setup.sh again: it recreates the links."
+	for p in $WORKSPACES; do
+		t="$(readlink "$1/node_modules/@sdrr/$p" 2>/dev/null || true)"
+		[ "$t" = "../../packages/$p" ] || { printf '%s\n' "$p"; return 1; }
 	done
 }
 
-# The sdrr CLI with the verified system-wide Node.
-sdrr() { check_links; "$NODE" "$REPO/packages/cli/src/index.ts" "$@"; }
+# The sdrr CLI with the verified system-wide Node: from the snapshot, or (only
+# when not root) from the clone.
+sdrr() {
+	local src p
+	src="$(code_dir)" || exit $?
+	if ! p="$(check_links_in "$src")"; then
+		refuse "node_modules/@sdrr/$p isn't the workspace link (../../packages/$p)" \
+			"Remove $src/node_modules (rm -rf node_modules) and run ./setup.sh again: it recreates the links."
+	fi
+	"$NODE" "$src/packages/cli/src/index.ts" "$@"
+}
 
 need_node_for() {
 	node_pins
@@ -281,24 +611,44 @@ need_node_for() {
 enrolled()  { [ -e "$R/etc/sd-runner-rack/agent.json" ]; }
 half_done() { [ -e "$R/etc/sd-runner-rack/install-manifest.json" ]; }
 
+# Only a clone takes new code (the installed copy runs what it is).
+from_clone_only() {
+	[ -z "$SNAP" ] || die "the installed copy ($ENTRY_REL) doesn't $1" "Run ./setup.sh $1 from your clone of the repo (cd into it first)."
+}
+
 cmd_install() {
-	step 1 5 "Check this machine (a person at a terminal, not CI, Ubuntu 24.04/26.04 x86_64, root)"
+	from_clone_only install
+	step 1 5 "Check this machine (a person at a terminal, not CI, Ubuntu 24.04/26.04 x86_64, root) and the clone"
 	check_person
 	check_os
 	ensure_root install
 	check_person
 	say "  OK: $(. "$R/etc/os-release" && printf '%s' "${PRETTY_NAME:-Ubuntu}"), $(uname -m), root, at a terminal."
 
+	if enrolled && { [ -e "$(entry)" ] || [ -L "$(entry)" ]; }; then
+		step 5 5 "Already set up"
+		say "This machine is already enrolled. To update it: ./setup.sh update. To undo everything: ./setup.sh remove."
+		say "Its status:"
+		use_installed status
+		return 0
+	fi
+
+	check_clone
+	check_clean
+	make_snapshot
+	show_commit
+
 	step 2 5 "Node.js $NODE_MIN+ for the agent (system-wide, signature and checksum verified)"
 	ensure_node
-	ensure_links
 
 	if enrolled; then
+		# Enrolled before the entry point existed: install it, from this commit.
 		step 5 5 "Already set up"
+		install_entry
 		say "This machine is already enrolled. Its status:"
 		sdrr status || true
 		say ""
-		say "To update it: ./setup.sh update. To undo everything: sudo ./setup.sh remove."
+		say "To update it: ./setup.sh update. To undo everything: ./setup.sh remove."
 		return 0
 	fi
 
@@ -313,57 +663,63 @@ cmd_install() {
 	else
 		step 4 5 "Enroll this machine (you confirm once, then sign in to GitHub)"
 	fi
+	show_commit
 	local rc=0
 	sdrr enroll || rc=$?
 	case "$rc" in
 		0) ;;
-		3) die "enroll stopped before registering this machine (see above)" "Fix the cause and run ./setup.sh again: it resumes. To undo what was installed: sudo ./setup.sh remove." ;;
-		*) die "enroll didn't finish (see above)" "Fix the cause and run ./setup.sh again: it resumes where it stopped. To undo everything: sudo ./setup.sh remove." ;;
+		3) die "enroll stopped before registering this machine (see above)" "Fix the cause and run ./setup.sh again: it resumes. To undo what was installed: ./setup.sh remove." ;;
+		*) die "enroll didn't finish (see above)" "Fix the cause and run ./setup.sh again: it resumes where it stopped. To undo everything: ./setup.sh remove." ;;
 	esac
 
 	step 5 5 "Done"
+	install_entry
 	say "This machine waits for a runner-rack-admins approval; it gets no job before that."
-	say "Check it:  ./setup.sh status     Undo it:  sudo ./setup.sh remove"
+	say "Check it:  ./setup.sh status     Undo it:  ./setup.sh remove"
 }
 
 # ---------------------------------------------------------------- update
 
-# Fast-forward this clone to origin/main, and only that: no local changes,
-# on the main branch, the new commit a descendant of the current one.
-# git runs as the checkout's owner (their credentials fetch the private
-# repo; root never runs git on a user's repository).
+# Fast-forward this clone to origin/main, and only that: no local changes
+# (nothing hidden from git status either), on the main branch, the new commit
+# a descendant of the current one. git runs as the clone's owner (their
+# credentials fetch the private repo; root never runs git on a user's
+# repository). What this checks is what git in YOUR clone reports: it keeps
+# an honest clone on reviewed main, it can't stop someone who controls your
+# account from rewriting that clone.
 update_checkout() {
-	local g=(git -C "$REPO") dirty branch head
-	dirty="$(as_owner "${g[@]}" status --porcelain --untracked-files=normal)" || die "git status failed in $REPO" "Is this a clone of the repo?"
-	[ -z "$dirty" ] || refuse "this clone has local changes, so it won't be updated:
-$(printf '%s\n' "$dirty" | head -n 10 | sed 's/^/      /')" \
-		"Root only runs code that is in a reviewed commit. Commit or stash them (git stash -u), then run ./setup.sh update again."
-	branch="$(as_owner "${g[@]}" symbolic-ref --quiet --short HEAD || true)"
+	local branch head
+	check_clean
+	branch="$(git_owner symbolic-ref --quiet --short HEAD || true)"
 	[ "$branch" = main ] || refuse "this clone is on '${branch:-a detached HEAD}', not main" "Updates come only from main: git switch main, then ./setup.sh update."
-	as_owner "${g[@]}" fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \
+	git_fetch fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \
 		|| die "git fetch origin main failed" "Check the network and that you can read the repo (git fetch works for you), then run ./setup.sh update again."
-	as_owner "${g[@]}" merge-base --is-ancestor HEAD refs/remotes/origin/main \
-		|| refuse "this clone has commits that aren't on origin/main" "Only reviewed commits on main run here: git reset --keep origin/main (after saving your work), then ./setup.sh update."
-	as_owner "${g[@]}" merge --ff-only --quiet refs/remotes/origin/main \
+	git_owner merge-base --is-ancestor HEAD refs/remotes/origin/main \
+		|| refuse "this clone has commits that aren't on origin/main" "Updates install only origin/main: git reset --keep origin/main (after saving your work), then ./setup.sh update."
+	git_owner merge --ff-only --quiet refs/remotes/origin/main \
 		|| die "the fast-forward to origin/main failed" "Run git status in $REPO, fix it, then ./setup.sh update again."
-	head="$(as_owner "${g[@]}" rev-parse HEAD)"
-	[ "$head" = "$(as_owner "${g[@]}" rev-parse refs/remotes/origin/main)" ] || die "the clone isn't at origin/main after the update" "Run git status in $REPO."
+	head="$(git_owner rev-parse HEAD)"
+	[ "$head" = "$(git_owner rev-parse refs/remotes/origin/main)" ] || die "the clone isn't at origin/main after the update" "Run git status in $REPO."
 	say "  The clone is at origin/main: ${head:0:12}."
 }
 
 cmd_update() {
+	from_clone_only update
 	# Rule 6: an update provisions new root code, so only a person at the terminal runs it.
 	check_person
 	ensure_root update
 	check_person
-	step 1 3 "Fast-forward this clone to origin/main (no local changes, main only)"
+	step 1 3 "Fast-forward this clone to origin/main (yours alone, no local changes, main only), then snapshot it"
+	check_clone
 	update_checkout
+	make_snapshot
+	show_commit
 	step 2 3 "Node.js for the agent (the pinned version may have changed)"
 	ensure_node
-	ensure_links
-	say "  Using $NODE ($("$NODE" --version))."
 	step 3 3 "Refresh the agent and rack config, verify the rules, full self-test, restart (sdrr update)"
 	sdrr update
+	install_entry
+	prune_snapshots
 }
 
 # ---------------------------------------------------------------- remove
@@ -380,12 +736,17 @@ remove_setup() {
 			tree:/opt/sdrr/node/v*)
 				[[ "$arg" =~ ^/opt/sdrr/node/v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "refusing to remove $arg: not a Node this script installed" "Look at $m."
 				rm -rf -- "$R$arg"; say "  removed $arg" ;;
-			rmdir:/opt/sdrr|rmdir:/opt/sdrr/node)
+			tree:/opt/sdrr/src/*)
+				[[ "$arg" =~ ^/opt/sdrr/src/[0-9a-f]{40}$ ]] || die "refusing to remove $arg: not a snapshot this script made" "Look at $m."
+				rm -rf -- "$R$arg" "$R$arg.partial" "$R$arg.partial.tar"; say "  removed $arg" ;;
+			file:/usr/local/sbin/sdrr-setup)
+				rm -f -- "$R$arg" "$R$arg.new"; say "  removed $arg" ;;
+			rmdir:/opt/sdrr|rmdir:/opt/sdrr/node|rmdir:/opt/sdrr/src)
 				rmdir -- "$R$arg" 2>/dev/null && say "  removed $arg" || say "  kept $arg (not empty)" ;;
 			apt:*)
 				[[ "$arg" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || die "refusing to purge '$arg'" "Look at $m."
 				DEBIAN_FRONTEND=noninteractive apt-get purge -y --no-remove "$arg" >/dev/null \
-					|| die "apt-get purge $arg failed (or other packages now depend on it: then it stays)" "Remove the 'apt $arg' line from $m if you want to keep it, then run sudo ./setup.sh remove again."
+					|| die "apt-get purge $arg failed (or other packages now depend on it: then it stays)" "Remove the 'apt $arg' line from $m if you want to keep it, then run ./setup.sh remove again."
 				say "  purged $arg" ;;
 			*) die "the setup manifest has an entry it won't act on: ${lines[i]}" "Look at $m." ;;
 		esac
@@ -394,21 +755,25 @@ remove_setup() {
 	rmdir -- "$(dirname "$m")" 2>/dev/null || true
 }
 
+# Anything the enrollment may have left (then `sdrr remove` must run first).
+anything_enrolled() { enrolled || half_done || [ -e "$R/etc/sdrr-agent" ] || [ -L "$R/etc/sdrr-agent" ]; }
+
 cmd_remove() {
 	ensure_root remove
-	node_pins
-	if find_node; then
-		ensure_links
+	if anything_enrolled; then
+		# The installed copy runs itself; a clone (an enroll that stopped before the
+		# entry point existed) gets a root-owned snapshot of its HEAD first.
+		if [ -z "$SNAP" ]; then check_clone; make_snapshot; fi
+		node_pins
+		find_node || die "the enrollment can't be undone without Node, and this script's Node is gone" "Run ./setup.sh to reinstall the verified Node, then ./setup.sh remove."
 		step 1 2 "Revoke this machine and undo the enrollment (sdrr remove)"
 		local rc=0
 		sdrr remove || rc=$?
-		[ "$rc" = 0 ] || die "sdrr remove didn't undo everything (see above): Node is kept so you can run it again" "Fix the cause, then run sudo ./setup.sh remove again."
-	elif half_done; then
-		die "the enrollment can't be undone without Node, and this script's Node is gone" "Run ./setup.sh to reinstall the verified Node, then sudo ./setup.sh remove."
+		[ "$rc" = 0 ] || die "sdrr remove didn't undo everything (see above): Node and the setup files are kept so you can run it again" "Fix the cause, then run ./setup.sh remove again."
 	else
 		step 1 2 "Nothing enrolled here"
 	fi
-	step 2 2 "Undo what setup.sh itself added (Node, if it installed it)"
+	step 2 2 "Undo what setup.sh itself added (Node, if it installed it; the snapshots; $ENTRY_REL)"
 	remove_setup
 	say "Done: this machine is back as it was before ./setup.sh."
 }
@@ -431,27 +796,59 @@ sd-runner-rack setup, run on the machine that becomes a runner.
   ./setup.sh remove     Revoke this machine and undo everything setup added.
   ./setup.sh help       This text.
 
+Root runs only a root-owned copy of one commit (/opt/sdrr/src/<commit>),
+never this clone's files. After setup, status, pause, resume, test and
+remove run the installed copy: sudo sdrr-setup <command> does the same.
+
 Exit codes: 0 ok, 1 failed (the message says how to fix it), 2 usage,
 3 refused by a safety guard.
 EOF
+}
+
+# The CLI command behind each day-to-day subcommand.
+cli_args() { case "$1" in test) echo "isolate --test" ;; *) echo "$1" ;; esac; }
+
+# pause, resume, test, status run here: as the installed copy, or (status
+# only, never as root) from a clone on a machine with nothing installed.
+cmd_local() {
+	local cmd="$1" p
+	if [ -n "$SNAP" ]; then
+		p="$(snapshot_problem "$SNAP")"
+		[ -z "$p" ] || refuse "this installed copy isn't root's alone: $p" "Run ./setup.sh from your clone to reinstall it, or ask a rack admin."
+		[ "$cmd" = status ] || ensure_root "$cmd"
+		need_node_for "$cmd"
+		# shellcheck disable=SC2046 # cli_args is one or two fixed words
+		sdrr $(cli_args "$cmd")
+		return
+	fi
+	case "$cmd" in
+		status)
+			[ "$(my_uid)" != 0 ] || refuse "root runs only the installed copy, never a clone, and nothing is installed here" "Run ./setup.sh status without sudo."
+			need_node_for status
+			sdrr status ;;
+		*) die "this machine isn't set up: there is no $ENTRY_REL" "Run ./setup.sh to set it up (on a machine enrolled before $ENTRY_REL existed, ./setup.sh installs it)." ;;
+	esac
 }
 
 main() {
 	local cmd="${1:-install}"
 	[ "$#" -gt 0 ] && shift
 	[ "$#" = 0 ] || { usage >&2; exit 2; }
+	# Running as the installed copy (a snapshot has the marker and no .git).
+	if [ -f "$REPO/$SNAP_MARK" ] && [ ! -e "$REPO/.git" ]; then
+		SNAP="$REPO" COMMIT="$(head -c 40 "$REPO/$SNAP_MARK")"
+	fi
 	case "$cmd" in
 		install) cmd_install ;;
-		status) need_node_for status; sdrr status ;;
-		pause|resume) ensure_root "$cmd"; need_node_for "$cmd"; sdrr "$cmd" ;;
-		test) ensure_root test; need_node_for test; sdrr isolate --test ;;
+		status|pause|resume|test) use_installed "$cmd" || cmd_local "$cmd" ;;
 		update) cmd_update ;;
-		remove) cmd_remove ;;
+		remove) use_installed remove || cmd_remove ;;
 		help|-h|--help) usage ;;
 		*) usage >&2; exit 2 ;;
 	esac
 }
 
 # Run only when executed, never when sourced (tests). `exit` on the same
-# line: bash has read it all before `update` can change this file on disk.
+# line: bash has read it all before `update` (or `remove`, deleting the
+# installed copy) can change this file on disk.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; exit $?; fi
