@@ -65,7 +65,10 @@ export class SqliteD1 implements D1Database {
 /** A Map-backed R2 bucket. */
 export class MemoryR2 {
   readonly objects = new Map<string, { bytes: Uint8Array; customMetadata?: Record<string, string> }>();
+  /** Keys starting with one of these prefixes fail to write (R2 outage in tests). */
+  readonly failPrefixes = new Set<string>();
   async put(key: string, value: ArrayBuffer | Uint8Array, options?: { customMetadata?: Record<string, string> }): Promise<unknown> {
+    for (const p of this.failPrefixes) if (key.startsWith(p)) throw new Error("R2 down");
     const bytes = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value);
     this.objects.set(key, { bytes, ...(options?.customMetadata ? { customMetadata: options.customMetadata } : {}) });
     return {};

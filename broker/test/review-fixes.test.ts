@@ -32,7 +32,7 @@ test("1: a pending machine can't upload logs", async () => {
   const w = await World.create();
   const m = await w.enroll(); // pending
   assert.equal((await w.signed(m, "POST", "/logs", logBody(`sdrr-${m.id}-0-1`))).status, 403);
-  assert.equal(w.r2.objects.size, 0);
+  assert.equal([...w.r2.objects.keys()].filter((k) => k.startsWith("logs/")).length, 0);
 });
 
 test("1: the status check holds on its own (a pending machine with a JIT row still can't upload)", async () => {
@@ -72,10 +72,10 @@ test("1: two concurrent uploads for one runner: one wins, the object is written 
   const minted = ((await (await w.signed(m, "POST", "/jit", { slot: 0 })).json()) as { runner_name: string }).runner_name;
   let puts = 0;
   const realPut = w.r2.put.bind(w.r2);
-  w.r2.put = async (k, v, o) => { puts++; await new Promise((r) => setTimeout(r, 20)); return await realPut(k, v, o); };
+  w.r2.put = async (k, v, o) => { if (k.startsWith("logs/")) puts++; await new Promise((r) => setTimeout(r, 20)); return await realPut(k, v, o); };
   const [a, b] = await Promise.all([w.signed(m, "POST", "/logs", logBody(minted, "first\n")), w.signed(m, "POST", "/logs", logBody(minted, "second\n"))]);
   assert.deepEqual([a.status, b.status].sort(), [201, 409]);
-  assert.equal(puts, 1, "only the reservation holder wrote R2");
+  assert.equal(puts, 1, "only the reservation holder wrote the log object");
 });
 
 test("1: a failed R2 write releases the reservation (a retry can succeed)", async () => {
@@ -183,7 +183,7 @@ test("4: a gzip bomb (small upload, decompresses past 16 MiB) is a 413", async (
   assert.ok(bomb.byteLength < 100 * 1024, "the upload itself is small");
   const r = await w.signed(m, "POST", "/logs", { runner_name: minted, content_base64: b64(bomb), sha256: sha(bomb) });
   assert.equal(r.status, 413);
-  assert.equal(w.r2.objects.size, 0);
+  assert.equal([...w.r2.objects.keys()].filter((k) => k.startsWith("logs/")).length, 0);
 });
 
 test("4: processing holds a bounded window, never the whole decompressed log", async () => {

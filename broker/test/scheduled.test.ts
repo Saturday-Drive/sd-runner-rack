@@ -72,7 +72,7 @@ test("retention: logs older than 14 days are deleted from R2 and the table", asy
   await w.r2.put("logs/a/old", new Uint8Array([1, 2, 3]));
   await w.r2.put("logs/a/new", new Uint8Array([1, 2, 3]));
   await w.tick();
-  assert.deepEqual([...w.r2.objects.keys()], ["logs/a/new"]);
+  assert.deepEqual([...w.r2.objects.keys()].filter((k) => !k.startsWith("audit/")), ["logs/a/new"]);
   assert.equal(await w.store.getLog("sdrr-abcdefgh23-0-1"), null);
 });
 

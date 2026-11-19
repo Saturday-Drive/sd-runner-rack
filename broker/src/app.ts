@@ -170,11 +170,38 @@ export class Broker {
   // ---------------------------------------------------------------- alerts
 
   /** Send an alert; a failed delivery is audited and shown on /health, never silent. */
+  /**
+   * One audit event, written twice: a D1 row (what the broker queries) and a
+   * write-once JSON object in R2 under `audit/<day>/`. The R2 copy is the
+   * tamper-evident one: with a bucket lock on the `audit/` prefix (an admin
+   * sets it, docs/manual-checklist/m3.md), not even this Worker can delete
+   * or overwrite it during the retention period, so a compromised broker
+   * can't rewrite history. The broker never deletes under `audit/` (its
+   * log cleanup only deletes the `logs/` keys it recorded).
+   *
+   * A failed R2 copy never blocks the request (the D1 row exists), but it
+   * is itself audited and alerted, so a gap is never silent.
+   */
+  private async audit(at: string, event: string, actor: string, machineId: string | null, detail: Record<string, unknown> = {}): Promise<void> {
+    await this.d.store.audit(at, event, actor, machineId, detail);
+    const key = `audit/${at.slice(0, 10)}/${at}-${randomBase64Url(9)}.json`;
+    try {
+      await this.d.logs.put(key, utf8(JSON.stringify({ at, event, actor, machine_id: machineId, detail })), {
+        httpMetadata: { contentType: "application/json" },
+      });
+    } catch {
+      await this.d.store.audit(at, "audit.copy_failed", "system", machineId, { event });
+      // Never alert about a failed alert: with both R2 and the alert channel down
+      // that would loop. The failed alert is already counted on /health.
+      if (event !== "alert.failed") await this.alert(`audit copy to R2 failed for event ${event}`);
+    }
+  }
+
   private async alert(text: string): Promise<void> {
     const r = await this.d.alerts.send(text);
     if (r === "failed") {
       const at = iso(this.d.now());
-      await this.d.store.audit(at, "alert.failed", "system", null, { text: text.slice(0, 300) });
+      await this.audit(at, "alert.failed", "system", null, { text: text.slice(0, 300) });
       await this.d.store.setState("alert_failed_at", at);
       const n = Number((await this.d.store.getState("alert_failed_count")) ?? "0");
       await this.d.store.setState("alert_failed_count", String(n + 1));
@@ -230,7 +257,7 @@ export class Broker {
     }
     await this.d.store.markOwnerLeft(machine.id, iso(now));
     await this.d.store.transition(machine.id, ["approved"], "unhealthy", iso(now));
-    await this.d.store.audit(iso(now), "machine.owner_left", "system", machine.id, { owner: machine.owner });
+    await this.audit(iso(now), "machine.owner_left", "system", machine.id, { owner: machine.owner });
     await this.alert(`machine ${machine.id}: its owner ${machine.owner} is no longer in ${ORG}; it gets no more jobs (revoke it)`);
     return false;
   }
@@ -253,7 +280,7 @@ export class Broker {
       id: enrollmentId, machine_id: machineId, public_key: r.public_key, facts: r.facts, runtime: r.runtime,
       created_at: iso(now), expires_at: iso(expires),
     });
-    await this.d.store.audit(iso(now), "enroll.start", "system", machineId, { runtime: r.runtime });
+    await this.audit(iso(now), "enroll.start", "system", machineId, { runtime: r.runtime });
     const out: EnrollStartResponse = { enrollment_id: enrollmentId, machine_id: machineId, github_client_id: this.d.settings.clientId, expires_at: iso(expires) };
     return json(201, out);
   }
@@ -285,7 +312,7 @@ export class Broker {
       labels: deriveLabels(enr.facts), runtime: enr.runtime, enrolled_at: iso(now),
     });
     await this.d.store.markOwnerChecked(enr.machine_id, iso(now));
-    await this.d.store.audit(iso(now), "enroll.finish", `user:${login}`, enr.machine_id, { status: "pending" });
+    await this.audit(iso(now), "enroll.finish", `user:${login}`, enr.machine_id, { status: "pending" });
     await this.alert(`machine ${enr.machine_id} enrolled by ${login} is waiting for approval`);
     const out: EnrollFinishResponse = { machine_id: enr.machine_id, owner: login!, status: "pending" };
     return json(201, out);
@@ -299,7 +326,7 @@ export class Broker {
     if (!m) stop(404, "not_found", "no such machine");
     if (m!.owner_left_at) stop(409, "conflict", "the machine's owner left the org");
     if (!(await this.d.store.transition(id, ["pending"], "approved", iso(now), login))) stop(409, "conflict", `machine is ${m!.status}, not pending`);
-    await this.d.store.audit(iso(now), "machine.approve", `user:${login}`, id);
+    await this.audit(iso(now), "machine.approve", `user:${login}`, id);
     const out: ApproveResponse = { machine_id: id, status: "approved", approved_by: login };
     return json(200, out);
   }
@@ -367,11 +394,11 @@ export class Broker {
     if (!fresh || !mayRequestJit(fresh.status) || fresh.owner_left_at) {
       try { await this.d.github.deleteRackRunner(created.runnerId); } catch { /* the cron reconcile deletes runners of revoked machines */ }
       await this.d.store.closeJit(name, "revoked-during-mint", iso(now));
-      await this.d.store.audit(iso(now), "jit.revoked_during_mint", "system", machine.id, { runner: name });
+      await this.audit(iso(now), "jit.revoked_during_mint", "system", machine.id, { runner: name });
       return stop(403, "forbidden", "the machine was revoked while its runner was being created");
     }
 
-    await this.d.store.audit(iso(now), "jit.mint", `machine:${machine.id}`, machine.id, { runner: name, slot: r.slot, runner_id: created.runnerId });
+    await this.audit(iso(now), "jit.mint", `machine:${machine.id}`, machine.id, { runner: name, slot: r.slot, runner_id: created.runnerId });
     const out: JitResponse = { runner_name: name, labels: machine.labels, encoded_jit_config: created.encodedJitConfig, expires_at: iso(after(now, LIMITS.jitTtlMs)) };
     return json(201, out);
   }
@@ -395,10 +422,10 @@ export class Broker {
     let status = (await this.d.store.getMachine(machine.id))?.status ?? machine.status;
     if (healthy && status === "unhealthy" && (await this.d.store.transition(machine.id, ["unhealthy"], "approved", iso(now)))) {
       status = "approved";
-      await this.d.store.audit(iso(now), "machine.healthy", `machine:${machine.id}`, machine.id);
+      await this.audit(iso(now), "machine.healthy", `machine:${machine.id}`, machine.id);
     } else if (!healthy && status === "approved" && (await this.d.store.transition(machine.id, ["approved"], "unhealthy", iso(now)))) {
       status = "unhealthy";
-      await this.d.store.audit(iso(now), "machine.unhealthy", `machine:${machine.id}`, machine.id, { isolation: r.isolation, owner_ok: ownerOk });
+      await this.audit(iso(now), "machine.unhealthy", `machine:${machine.id}`, machine.id, { isolation: r.isolation, owner_ok: ownerOk });
       await this.alert(`machine ${machine.id} is unhealthy (isolation: ${r.isolation}${ownerOk ? "" : ", owner left the org"})`);
     }
     const verdict = await this.watchdogVerdict();
@@ -437,7 +464,7 @@ export class Broker {
       }
     } catch { failed++; }
     for (const j of await this.d.store.listOpenJit(id)) await this.d.store.closeJit(j.runner_name, "revoked", iso(now));
-    await this.d.store.audit(iso(now), "machine.revoke", actor, id, { reason: r.reason, runners_deleted: deleted, delete_failures: failed });
+    await this.audit(iso(now), "machine.revoke", actor, id, { reason: r.reason, runners_deleted: deleted, delete_failures: failed });
     // Failed deletes are retried by the scheduled reconcile (rack runners of revoked machines).
     const out: RevokeResponse = { machine_id: id, status: "revoked", runners_deleted: deleted };
     return json(200, out);
@@ -533,7 +560,7 @@ export class Broker {
       return stop(502, "storage_error", "couldn't store the logs");
     }
     await this.d.store.completeLog(r.runner_name);
-    await this.d.store.audit(iso(now), "logs.store", `machine:${machine.id}`, machine.id, { runner: r.runner_name, bytes: gz.byteLength, redactions });
+    await this.audit(iso(now), "logs.store", `machine:${machine.id}`, machine.id, { runner: r.runner_name, bytes: gz.byteLength, redactions });
     const out: LogsResponse = { stored: true, expires_at: iso(expires) };
     return json(201, out);
   }
@@ -544,7 +571,7 @@ export class Broker {
     const row = await this.d.store.getLog(runner);
     const obj = row ? await this.d.logs.get(row.r2_key) : null;
     if (!row || !obj) stop(404, "not_found", "no logs for this runner (kept 14 days)");
-    await this.d.store.audit(iso(this.d.now()), "logs.read", `user:${login}`, row!.machine_id, { runner });
+    await this.audit(iso(this.d.now()), "logs.read", `user:${login}`, row!.machine_id, { runner });
     return new Response(await obj!.arrayBuffer(), {
       status: 200,
       headers: {
