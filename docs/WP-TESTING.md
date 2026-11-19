@@ -38,13 +38,15 @@ Volume, last 30 days: core 237 unit runs and 39 E2E runs, roughly 17,900 unit an
 | | **Rack lane (advisory)** | **Hosted lane (required)** |
 |---|---|---|
 | When | Every same-repo PR push | Every PR (`pull_request`), plus push to `develop`/`main`, nightly, release |
-| PHP unit | The other supported PHP versions, **no coverage**, split across processes | On PRs: one PHP version, no coverage. After merge: full 8.0–8.5 matrix with coverage and Codecov upload |
+| PHP unit | The PHP versions the calling workflow asks for (any of 8.0–8.5), **no coverage**, split across processes | On PRs: one PHP version, with coverage as today. After merge: full 8.0–8.5 matrix with coverage and Codecov upload, as today |
 | JS unit | Jest | Jest with coverage after merge |
 | E2E | Hosted in v1 (see 2.5) | Full golden matrix |
 | Secrets | **None** (2.2) | As today |
 | Required status check | **Never** | **Yes** |
 
-**The rack lane is advisory: no check that can run on the rack is ever a required status check.** At least one required check on every PR runs only on hosted runners, here the one-version hosted PHPUnit job. Checks that may run on the rack (including through hosted fallback) get names that differ from hosted-only checks, so branch protection can never require a check that might have run on a team machine ([USING-THE-RACK.md](USING-THE-RACK.md#4-things-to-know)). Even so, a PR's hosted cost drops from 6 jobs of ~12 min to one job without coverage.
+**The rack lane is advisory: no check that can run on the rack is ever a required status check.** At least one required check on every PR runs only on hosted runners, here the one-version hosted PHPUnit job. Checks that may run on the rack (including through hosted fallback) get names that differ from hosted-only checks, so branch protection can never require a check that might have run on a team machine ([USING-THE-RACK.md](USING-THE-RACK.md#4-things-to-know)). Even so, a PR's hosted cost drops from 6 jobs of ~12 min to one.
+
+**Every PHP version is available on the rack; the calling workflow decides which to test** (Nico, 2026-11-19). `rack-unit.yml` takes the list as an input (for example `php-versions: '["8.0","8.5"]'`), checked against the versions the image ships; a version the image doesn't have fails the job rather than falling back.
 
 ### 2.2 No secrets on the rack (rule 3)
 
@@ -56,7 +58,7 @@ The rack lane is a **new reusable workflow** in nf-workflows (for example `rack-
 - **Composer** gets the job's `GITHUB_TOKEN` through `COMPOSER_AUTH` **on the `composer install` step only** (with `--prefer-dist`), never job-wide and never `composer config -g github-oauth…` (which writes it under `COMPOSER_HOME`). It is only there to avoid GitHub's anonymous API rate limit from a home IP. The token is valid until the job ends (24 h at most) and can read the repo only. A repo whose install needs any other token stays hosted.
 - No Codecov upload, no private toolkit, no npm.pkg.github.com.
 
-**nf-workflows becomes part of the rack's trusted base.** Whoever can push to its `main` decides what the rack job runs. So, before the first rack job: branch protection on nf-workflows `main`, CODEOWNERS on `rack-unit.yml` with a rack admin as owner, and every `uses:` inside `rack-unit.yml` (the org's own actions included) pinned to a full commit SHA.
+**nf-workflows becomes part of the rack's trusted base.** Whoever can push to its `main` decides what the rack job runs. So, before the first rack job: branch protection on nf-workflows `main`, CODEOWNERS on `rack-unit.yml` so that every change needs an engineer's review (Stuart or any other engineer, Nico 2026-11-19), with rack admins notified, and every `uses:` inside `rack-unit.yml` (the org's own actions included) pinned to a full commit SHA.
 
 **Runner-group restriction.** The group is restricted to the one exact ref `Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@refs/heads/main` (never a wildcard), plus the exact refs of any other rack workflow already in use (nf-four's, or it loses the rack). 🔶 Two things to check first:
 - that GitHub's workflow restriction accepts a reusable workflow in another repo and applies it to the calling repo's jobs (`upstream-fact-checker`, then a test on the real group);
@@ -72,7 +74,7 @@ The rack lane is a **new reusable workflow** in nf-workflows (for example `rack-
 
 ### 2.4 Speed
 
-1. **No coverage on PRs.** The survey and the measurement above point to Xdebug coverage as most of the 9–11 minutes; 🔶 until measured on s5.
+1. **No coverage in the rack lane.** The survey and the measurement above point to Xdebug coverage as most of the 9–11 minutes; 🔶 until measured on s5. Coverage stays as today on hosted runners. Moving coverage to after merge only is an idea for later, not part of this plan (Nico, 2026-11-19).
 2. **Split across processes.** The rack job runs the suite as N PHPUnit processes over a split of the test files (paratest, or a small split script in the workflow), N = the slot's CPUs. Brain Monkey tests share no database, so nothing has to be isolated per process.
 3. **Warm Composer and yarn caches.** Restores use entries saved by the hosted `develop` lane with the same key and paths; the rack lane never saves. Cached paths are only `composer config cache-dir` and the yarn cache dir, the same on hosted and in the image, never `vendor/`, `node_modules` or `COMPOSER_HOME` (which can hold an `auth.json` with a token). The save `if:` limits uploads; isolation between PRs comes from GitHub's cache scoping (C1), not from the `if:`. Until the GitHub cache mirror ships (it's off behind a flag), restores come from GitHub over the host's internet, not from local disk. Composer zipballs from GitHub usually have no checksum in `composer.lock`, so unlike yarn (C9) a Composer cache entry is trusted on GitHub's scoping alone.
 4. **Fewer jobs.** Drop the duplicate legacy `php.yml` in zoho-crm, scheduled-exports and trello.
@@ -90,7 +92,11 @@ Expected order for core per PR (🔶, to be measured): from 6 hosted jobs of ~12
 - A web server for E2E (PHP's built-in server or nginx + php-fpm) bound to 127.0.0.1, and the Cypress binary and a browser pinned by our own SHA-256, or by a signing key where one exists (🔶 Chrome's apt repository).
 - The E2E toolkit already supports an external WordPress (`--skip-wp-env`, `--external-url`, `--wp-cli-prefix`); core's `util-ninja-forms.js` hard-codes `npx wp-env run cli` and would need to call `wp` directly.
 
-Before E2E can move, three things must be decided: how the specs get the private toolkit and test data without a token (published, vendored, or kept hosted), which specs can run without licence keys and SaaS secrets, and whether micro-VMs (if M2 picks them) change the Docker answer.
+**The E2E toolkit and test data move into this repo** (Nico, 2026-11-19), so the rack's E2E jobs get them from the image, with no token. The original `nf-e2e-testing-toolkit` and `nf-e2e-test-data` repos stay on GitHub and keep working for hosted runs (wp-env), so both paths stay available. A scan on 2026-11-19 found no real credentials or personal data in either repo, history included: the test data uses made-up values (`example.test` addresses, fake Stripe tokens), and the toolkit's token mentions are documentation placeholders. Its committed `coverage/` reports and `.claude/` notes aren't imported.
+
+**The originals stay the source of truth** (Nico, 2026-11-19): engineers keep working in `nf-e2e-testing-toolkit` and `nf-e2e-test-data` as today. This repo holds a **pinned snapshot** of each (exact source commit plus our own SHA-256 of the imported tree, recorded next to it). A sync script, run by a person, imports a chosen commit, re-runs the secrets and personal-data scan, and the result lands only as a reviewed PR here; nothing pulls the originals automatically. The `wp` flavor bakes the pinned snapshot in, so a rack E2E job uses exactly the reviewed copy and needs no token. The rack lags the originals until each sync PR is merged.
+
+Still to decide before E2E moves: which specs can run without licence keys and SaaS secrets (those that can't stay hosted), and whether micro-VMs (if M2 picks them) change the Docker answer.
 
 ## 3. Measurements for M2 (s5)
 
@@ -100,7 +106,7 @@ Before E2E can move, three things must be decided: how the specs get the private
 
 ## 4. Rollout
 
-1. **Quick win on hosted, no rack needed** (PR to `action-nf-php-test` / nf-workflows): skip coverage on `pull_request`, and fix the E2E yarn cache. Today's hosted minutes drop with no security change.
+1. **Quick win on hosted, no rack needed** (PR to nf-workflows / the action repos): fix the E2E yarn cache and drop the duplicate legacy `php.yml` runs. Today's hosted minutes drop with no security change.
 2. **This repo:** the multi-version `php` flavor, with tests (version list, every version's extensions, pcov/Xdebug off by default, pinned keys and checksums).
 3. **This repo:** the `pick-runner` action for [hosted fallback](USING-THE-RACK.md#hosted-fallback) (the broker's `/capacity` exists; the action doesn't yet), including the secrets check from 2.2.
 4. **This repo:** the reviewed `runner-group.ts` change for a restricted workflow in another org repo (2.2), with negative tests.
@@ -108,9 +114,14 @@ Before E2E can move, three things must be decided: how the specs get the private
 6. **Pilot on ninja-forms core** (already in the runner group). Then add-ons one by one: each goes through the [onboarding checklist](USING-THE-RACK.md#onboarding-checklist-required-before-a-repo-joins) and a reviewed `runner-group.json` PR. Site repos get extra care: that's where deploy secrets live.
 7. **Later:** the `wp` flavor and E2E (2.5).
 
-## 5. Open decisions
+## 5. Decisions
 
-1. Which PHP versions run on the rack per PR, and which one is the required hosted check?
-2. Coverage only after merge: acceptable to the team? (Nothing reads PR coverage today.)
-3. The private E2E toolkit and test data on the rack: publish, vendor, or keep E2E hosted.
-4. Who owns `rack-unit.yml` in nf-workflows and reviews its PRs (Nico is no longer on Ninja Forms core).
+Made (Nico, 2026-11-19):
+1. **PHP versions:** the rack offers every version; each calling workflow decides which ones to test.
+2. **Coverage:** stays as today on hosted runners. Coverage after merge only is kept as an idea for later.
+3. **E2E toolkit and test data:** imported into this repo for the rack, originals kept on GitHub for hosted runs.
+4. **Reviews in nf-workflows:** Stuart or any other engineer.
+5. **Source of truth for the E2E toolkit and data:** the original repos; this repo keeps a pinned, reviewed snapshot (2.5).
+
+Open:
+1. Which E2E specs can run without licence keys and SaaS secrets.
