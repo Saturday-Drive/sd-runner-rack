@@ -10,7 +10,8 @@ import { randomBytes } from "node:crypto";
 import { statfsSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { printable } from "@sdrr/isolation";
-import { slotsFor } from "@sdrr/shared";
+import { mirrorCatalog } from "@sdrr/mirrors";
+import { PATHS, slotsFor } from "@sdrr/shared";
 import { Agent, type AgentDeps } from "./agent.ts";
 import { BrokerClient, type FetchLike } from "./broker.ts";
 import { loadAgentConfig, loadMachineKey, rulesetSpec, type AgentConfig, type MachineKey } from "./config.ts";
@@ -18,6 +19,7 @@ import { Docker } from "./docker.ts";
 import { collectHostFacts, hostControlPorts, jobLimits } from "./hostfacts.ts";
 import { ImageManager } from "./images.ts";
 import { enrollTurnedOnForwarding, loadManifest, type Manifest } from "./install/manifest.ts";
+import { MirrorManager, mirrorOptions } from "./mirrors.ts";
 import { installSignalCleanup, newRegistry } from "./registry.ts";
 import { realScratchDeps } from "./scratch.ts";
 import { defaultPaths, freeBytes, isPaused, writeStatus, type AgentPaths } from "./state.ts";
@@ -79,7 +81,9 @@ export function buildAgent(c: AgentConfig, key: MachineKey, paths: AgentPaths,
   const memTotalGib = o.memTotalGib ?? totalmem() / 2 ** 30;
   const slots = slotCount(memTotalGib, c.slots, log);
   const limits = { ...jobLimits(c.limits, slots, memTotalGib, o.cpuCount ?? cpus().length), pids: c.limits.pids };
+  const mirrors = new MirrorManager({ exec, docker, log, options: mirrorOptions(c.runtime), dockerDataDir: PATHS.dockerDataDir }, mirrorCatalog());
   const deps: AgentDeps = {
+    mirrors, jobEnv: () => mirrors.jobEnv(),
     exec, docker, registry: newRegistry(), images,
     broker: { jit: (slot) => broker.jit(slot) },
     scratch: { ...realScratchDeps(log), root: paths.scratchRoot },

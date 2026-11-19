@@ -120,8 +120,8 @@ test("container args: unpublished, disabled, root or odd config paths are refuse
   assert.throws(() => mirrorRunArgs(all.dns!, opts()), /no pinned digest/);
   assert.throws(() => mirrorRunArgs(all.npm!, opts()), /no pinned digest/); // our image now, unpublished
   assert.throws(() => mirrorRunArgs(published(all.apt!), opts({ enabled: undefined })), /apt-get install/);
-  // npm is off by default: its quota isn't enforced yet.
-  assert.throws(() => mirrorRunArgs(npm, opts({ enabled: undefined })), /quota/);
+  // npm is on by default (the agent enforces its quota): runs once published.
+  assert.doesNotThrow(() => mirrorRunArgs(npm, opts({ enabled: undefined })));
   assert.throws(() => mirrorRunArgs({ ...npm, user: "0:0" }, opts()), /non-root/);
   assert.throws(() => mirrorRunArgs({ ...npm, user: "verdaccio" }, opts()), /non-root/);
   assert.throws(() => mirrorRunArgs(npm, opts({ configHostPath: "relative/path" })), /absolute/);
@@ -169,7 +169,7 @@ test("purge: stops, removes containers and volumes, restarts only what may run",
   for (const m of all) assert.ok(plan.some((s) => s.kind === "rm-volume" && s.volume === volumeName(m)), m.name);
   // All wipes come before any start.
   assert.ok(kinds.lastIndexOf("rm-volume") < kinds.indexOf("start"));
-  // Only pypi starts (dns and npm are unpublished, npm/apt/cache disabled).
+  // Only pypi starts (dns and npm are unpublished, apt/cache disabled).
   assert.deepEqual(plan.filter((s) => s.kind === "start").map((s) => (s as { mirror: string }).mirror), ["pypi"]);
   assert.deepEqual(dockerArgs({ kind: "rm-volume", volume: "v" }), ["volume", "rm", "-f", "v"]);
 });

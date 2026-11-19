@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ContainerSpecError, PROBE_MOUNT, containerArgsProblems, jobContainerArgs, scratchFor, type JobContainerSpec } from "../src/container.ts";
+import {
+  ContainerSpecError, PROBE_MOUNT, REGISTRY_ENV_KEYS, containerArgsProblems, jobContainerArgs, registryEnvProblem, scratchFor, type JobContainerSpec,
+} from "../src/container.ts";
 import { RuntimeRefused } from "../src/runtime.ts";
 
 const IMAGE = `ghcr.io/saturday-drive/sdrr-base@sha256:${"a".repeat(64)}`;
@@ -167,8 +169,43 @@ test("B1: the JIT config inline (-e KEY=value) is refused; other by-name env too
   assert.ok(containerArgsProblems(inline, OPTS).some((x) => /SDRR_JIT_CONFIG must never be KEY=value/.test(x)));
   assert.ok(containerArgsProblems(beforeImage(good, "-e", "SDRR_JIT_CONFIG"), OPTS).some((x) => /SDRR_JIT_CONFIG given twice/.test(x)));
   assert.ok(containerArgsProblems(beforeImage(good, "-e", "AWS_SECRET_ACCESS_KEY"), OPTS).some((x) => /passed by name isn't allowed/.test(x)));
-  assert.ok(containerArgsProblems(beforeImage(good, "-e", "LD_PRELOAD=/x.so"), OPTS).some((x) => /LD_PRELOAD isn't one of the job's fixed variables/.test(x)));
+  assert.ok(containerArgsProblems(beforeImage(good, "-e", "LD_PRELOAD=/x.so"), OPTS).some((x) => /LD_PRELOAD isn't one of the job's fixed or registry variables/.test(x)));
   assert.ok(containerArgsProblems(good.map((a) => (a === "TMPDIR=/tmp" ? "TMPDIR=/home/runner" : a)), OPTS).some((x) => /env TMPDIR must be \/tmp/.test(x)));
+});
+
+test("registry overrides (a mirror is off): public https URLs pass, in the builder and the checker", () => {
+  const registryEnv = {
+    NPM_CONFIG_REGISTRY: "https://registry.npmjs.org/", YARN_REGISTRY: "https://registry.npmjs.org/",
+    YARN_NPM_REGISTRY_SERVER: "https://registry.npmjs.org/", COREPACK_NPM_REGISTRY: "https://registry.npmjs.org/",
+    PIP_INDEX_URL: "https://pypi.org/simple/", PIP_TRUSTED_HOST: "",
+  };
+  const args = jobContainerArgs({ ...SPEC, registryEnv });
+  assert.deepEqual(containerArgsProblems(args, OPTS), []);
+  assert.equal(args[args.indexOf("NPM_CONFIG_REGISTRY=https://registry.npmjs.org/") - 1], "-e");
+  assert.ok(args.includes("PIP_TRUSTED_HOST="));
+  for (const k of REGISTRY_ENV_KEYS) assert.ok(k in registryEnv, `${k} covered`);
+});
+
+test("registry overrides: anything else is refused by the builder AND the checker (negative cases)", () => {
+  const bad: Array<[string, string, RegExp]> = [
+    ["NODE_OPTIONS", "--require /tmp/x.js", /NODE_OPTIONS isn't one of the job's fixed or registry variables/],
+    ["NPM_CONFIG_REGISTRY", "http://registry.npmjs.org/", /public https URL/],
+    ["NPM_CONFIG_REGISTRY", "https://192.168.1.5/", /public https URL/],
+    ["NPM_CONFIG_REGISTRY", "https://user:pw@registry.npmjs.org/", /public https URL/],
+    ["NPM_CONFIG_REGISTRY", "https://registry.npmjs.org:8443/", /public https URL/],
+    ["PIP_INDEX_URL", "https://pypi.org/simple/?x=1", /public https URL/],
+    ["PIP_INDEX_URL", "", /public https URL/],
+    ["PIP_TRUSTED_HOST", "pypi.org", /PIP_TRUSTED_HOST may only be cleared/],
+  ];
+  for (const [k, v, want] of bad) {
+    assert.match(registryEnvProblem(k, v) ?? "", want, `${k}=${v}`);
+    assert.throws(() => jobContainerArgs({ ...SPEC, registryEnv: { [k]: v } }), (e: unknown) => e instanceof ContainerSpecError && want.test(e.message), `${k}=${v}`);
+    const p = containerArgsProblems(beforeImage(jobContainerArgs(SPEC), "-e", `${k}=${v}`), OPTS);
+    assert.ok(p.some((x) => want.test(x)), `${k}=${v}: ${JSON.stringify(p)}`);
+  }
+  // Given twice is refused too.
+  const twice = beforeImage(jobContainerArgs({ ...SPEC, registryEnv: { PIP_INDEX_URL: "https://pypi.org/simple/" } }), "-e", "PIP_INDEX_URL=https://pypi.org/simple/");
+  assert.ok(containerArgsProblems(twice, OPTS).some((x) => /PIP_INDEX_URL given twice/.test(x)));
 });
 
 test("weakened VALUES are caught: runc, host network, root user, low uid, swap, unpinned image", () => {

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BLOCKED_IPV4 } from "@sdrr/shared";
 import {
-  DEFAULT_NETWORK, JOB_ENV, inSubnet, ipToInt, mirrorCatalog, mirrorEndpoints, mirrorHost,
+  AGENT_ENFORCED_QUOTAS, DEFAULT_NETWORK, JOB_ENV, inSubnet, ipToInt, mirrorCatalog, mirrorEndpoints, mirrorHost,
   jobEnvOverrides, networkProblems, notRunnable, parseCidr, runnable, type MirrorSpec, type NetworkPlan,
 } from "../src/index.ts";
 
@@ -75,9 +75,9 @@ test("catalog: names, ports and upstreams are exactly what M4's rules allow", ()
   }
   assert.equal(byName.dns!.host, null);
   assert.equal(byName.npm!.host, "npm.mirror.sdrr.internal");
-  // Which run by default: apt (no root in jobs), the cache mirror (spike) and
-  // npm (quota not enforced yet) are off.
-  assert.deepEqual(e.filter((x) => x.enabled).map((x) => x.name).sort(), ["dns", "pypi"]);
+  // Which run by default: apt (no root in jobs) and the cache mirror (spike)
+  // are off; npm is on (the agent enforces its quota).
+  assert.deepEqual(e.filter((x) => x.enabled).map((x) => x.name).sort(), ["dns", "npm", "pypi"]);
 });
 
 test("catalog: every mirror runs as a numeric non-root uid outside the host account range", () => {
@@ -94,7 +94,8 @@ test("catalog: every mirror runs as a numeric non-root uid outside the host acco
 test("catalog: unpublished or disabled mirrors can't run (fail closed)", () => {
   const all = Object.fromEntries(mirrorCatalog().map((m) => [m.name, m]));
   assert.equal(notRunnable(all.pypi!), null);
-  assert.match(notRunnable(all.npm!) ?? "", /quota/);
+  // npm is on by default now (its quota is the agent's), but its image isn't published yet.
+  assert.match(notRunnable(all.npm!) ?? "", /no pinned digest/);
   assert.match(notRunnable(all.dns!) ?? "", /no pinned digest/); // our own image, not published yet
   assert.match(notRunnable(all.apt!) ?? "", /can't apt-get install/);
   assert.match(notRunnable(all.cache!) ?? "", /spike/);
@@ -103,32 +104,39 @@ test("catalog: unpublished or disabled mirrors can't run (fail closed)", () => {
   assert.equal(runnable({ ...all.dns!, image: { ...all.dns!.image, digest: "sha256:" + "a".repeat(64) } }).name, "dns");
 });
 
-test("catalog: a mirror whose quota nothing enforces is never enabled by default", () => {
+test("catalog: an \"agent\"-eviction mirror is enabled by default only when the agent enforces its quota", () => {
   for (const m of mirrorCatalog()) {
-    if (m.eviction === "agent") {
+    if (m.eviction === "agent" && !AGENT_ENFORCED_QUOTAS.has(m.name)) {
       assert.equal(m.enabledByDefault, false, `${m.name}: eviction "agent" (unenforced quota) must be off by default`);
       assert.ok(m.disabledReason, `${m.name} says why it's off`);
     }
   }
-  // npm and the cache mirror: no software eviction yet.
+  // Only npm is declared agent-enforced (the agent's tests prove the watchdog covers it).
+  assert.deepEqual([...AGENT_ENFORCED_QUOTAS], ["npm"]);
   const all = Object.fromEntries(mirrorCatalog().map((m) => [m.name, m]));
   assert.equal(all.npm!.eviction, "agent");
+  assert.equal(all.npm!.enabledByDefault, true);
   assert.equal(all.cache!.eviction, "agent");
+  assert.equal(all.cache!.enabledByDefault, false);
 });
 
 test("catalog guard: an unenforced quota marked enabled by default can't run, even when asked (negative cases)", () => {
-  const npm = mirrorCatalog().find((m) => m.name === "npm")!;
-  const pinned: MirrorSpec = { ...npm, image: { ...npm.image, digest: "sha256:" + "b".repeat(64) } };
-  // A catalog edit flipping npm back on by default is refused, whatever enabled says.
-  const flipped: MirrorSpec = { ...pinned, enabledByDefault: true };
+  const all = Object.fromEntries(mirrorCatalog().map((m) => [m.name, m]));
+  const pin = (m: MirrorSpec): MirrorSpec => ({ ...m, image: { ...m.image, digest: "sha256:" + "b".repeat(64) } });
+  // The cache mirror (agent eviction, NOT agent-enforced) flipped on by default is refused, whatever enabled says.
+  const flipped: MirrorSpec = { ...pin(all.cache!), enabledByDefault: true };
   assert.match(notRunnable(flipped) ?? "", /must not be enabled by default/);
   assert.match(notRunnable(flipped, true) ?? "", /must not be enabled by default/);
   assert.throws(() => runnable(flipped, true), /must not be enabled by default/);
+  // So is npm under another name (the declaration is per mirror name, not per eviction kind).
+  assert.match(notRunnable({ ...pin(all.npm!), name: "apt" }) ?? "", /must not be enabled by default/);
   // With software eviction, the same entry would be fine.
   assert.equal(notRunnable({ ...flipped, eviction: "lru" }), null);
-  // As shipped (off by default), it runs only when explicitly turned on.
-  assert.match(notRunnable(pinned) ?? "", /quota/);
-  assert.equal(notRunnable(pinned, true), null);
+  // Off by default, it runs only when explicitly turned on.
+  assert.match(notRunnable(pin(all.cache!)) ?? "", /spike/);
+  assert.equal(notRunnable(pin(all.cache!), true), null);
+  // npm, agent-enforced: on by default once pinned.
+  assert.equal(notRunnable(pin(all.npm!)), null);
 });
 
 test("job env overrides: a mirror that isn't running sends the package manager to its public upstream", () => {

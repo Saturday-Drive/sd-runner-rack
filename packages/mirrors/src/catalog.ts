@@ -12,9 +12,10 @@
  *           digest, rebuilt as ours (images/mirrors/verdaccio.Dockerfile) only
  *           to run as uid 61024 instead of upstream's 10001. Stores only what
  *           it fetched from registry.npmjs.org; nobody can publish to it.
- *           OFF for now: Verdaccio has no size limit and Docker local volumes
- *           have none either, so its quota needs the agent's enforcement
- *           (eviction "agent"), which doesn't exist until M4. Fail closed.
+ *           Verdaccio has no size limit and Docker local volumes have none
+ *           either, so the agent's quota watchdog enforces its 15 GiB
+ *           (eviction "agent", AGENT_ENFORCED_QUOTAS). On by default; still
+ *           not runnable until its image digest is pinned.
  *   PyPI    proxpi (epicwink/proxpi, its author's image) over devpi: proxpi is
  *           a plain caching proxy of the simple index with a size-capped file
  *           cache and no database, user accounts or upload API, so it has far
@@ -67,10 +68,12 @@ export interface MirrorSpec {
   quotaBytes: number;
   /**
    * "lru": the mirror software itself evicts to stay under the quota.
-   * "agent": nothing in the software enforces it; only an agent-side size
-   * check could, and none exists yet (M4). Docker local volumes have no size
-   * limit, so such a mirror could fill the disk: it may never be enabled by
-   * default (notRunnable refuses that combination, fail closed).
+   * "agent": nothing in the software enforces it; the sdrr-agent's quota
+   * watchdog does (packages/agent/src/mirrors.ts: measure the volume, purge
+   * it when over, stop the mirror when it can't measure). Docker local
+   * volumes have no size limit, so such a mirror may be enabled by default
+   * ONLY if it's in AGENT_ENFORCED_QUOTAS (notRunnable refuses anything
+   * else, fail closed).
    */
   eviction: "lru" | "agent";
   memory: string;
@@ -127,10 +130,10 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
       dataPath: "/verdaccio/storage",
       configPath: "/verdaccio/conf/config.yaml",
       quotaBytes: 15 * GiB,
+      // Verdaccio has no size limit: the agent's quota watchdog enforces it (AGENT_ENFORCED_QUOTAS).
       eviction: "agent",
       memory: "512m",
-      enabledByDefault: false,
-      disabledReason: "⚠️ nothing enforces its 15 GiB quota yet (Verdaccio has no size limit, Docker volumes have none; the agent-side check comes with M4), so it could fill the disk",
+      enabledByDefault: true,
       env: { VERDACCIO_PORT: "4873" },
       sysctls: {},
     },
@@ -200,15 +203,25 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
 export const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 /**
+ * The "agent"-eviction mirrors whose quota the sdrr-agent enforces (its quota
+ * watchdog, packages/agent/src/mirrors.ts). The agent's tests check that the
+ * watchdog covers every name here, with its under/over/unmeasurable cases;
+ * a name added here without that fails them. Only these may be enabled by
+ * default with eviction "agent".
+ */
+export const AGENT_ENFORCED_QUOTAS: ReadonlySet<MirrorName> = new Set<MirrorName>(["npm"]);
+
+/**
  * Why a mirror can't be started as configured, or null if it can.
- * A mirror whose quota nothing enforces (eviction "agent") that is marked
- * enabled by default is refused outright, whatever `enabled` says: that's a
- * catalog error, not a choice. Turning such a mirror on explicitly
- * (`enabled` true) stays possible for tests and deliberate operator use.
+ * A mirror whose quota nothing enforces (eviction "agent", and not in
+ * AGENT_ENFORCED_QUOTAS) that is marked enabled by default is refused
+ * outright, whatever `enabled` says: that's a catalog error, not a choice.
+ * Turning such a mirror on explicitly (`enabled` true) stays possible for
+ * tests and deliberate operator use.
  */
 export function notRunnable(m: MirrorSpec, enabled = m.enabledByDefault): string | null {
-  if (m.eviction === "agent" && m.enabledByDefault) {
-    return `${m.name}: its quota isn't enforced by the software (eviction "agent") and the agent-side check doesn't exist yet, so it must not be enabled by default`;
+  if (m.eviction === "agent" && m.enabledByDefault && !AGENT_ENFORCED_QUOTAS.has(m.name)) {
+    return `${m.name}: its quota isn't enforced by the software (eviction "agent") nor by the agent's quota watchdog (AGENT_ENFORCED_QUOTAS), so it must not be enabled by default`;
   }
   if (!enabled) return m.disabledReason ?? "disabled";
   if (!m.image.digest || !DIGEST.test(m.image.digest)) return `${m.name}: image ${m.image.ref} has no pinned digest yet (build and publish it, then pin by reviewed PR)`;

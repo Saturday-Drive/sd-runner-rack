@@ -13,6 +13,9 @@
  *               watchdog paused JIT minting): then no slot asks for a job
  *   logs        every minute: upload and delete spooled _diag entries
  *   images      every 10 minutes: background pulls of wanted image digests
+ *   mirrors     every 10 minutes: the quota watchdog for mirrors without
+ *               their own size limit (mirrors.ts): purge when over, stop
+ *               when it can't measure
  *
  * At start-up, leftovers of an earlier run are swept; on SIGINT/SIGTERM/
  * SIGHUP everything live is removed before exit (registry.ts). No slot
@@ -32,6 +35,7 @@ import {
 } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
 import { runOneJob, type JobConfig, type JobDeps, type JobOutcome } from "./job.ts";
+import { QUOTA_POLL_MS, type QuotaOutcome } from "./mirrors.ts";
 import { cleanupAll, sweepLeftovers } from "./registry.ts";
 import { uploadSpool } from "./spool.ts";
 import type { SlotState, Status } from "./state.ts";
@@ -43,6 +47,8 @@ export interface AgentDeps extends JobDeps {
   sleep(ms: number): Promise<void>;
   /** [0, 1): back-off jitter. Default Math.random. */
   random?: () => number;
+  /** The mirror quota watchdog (mirrors.ts MirrorManager). */
+  mirrors: { checkQuotas(): Promise<QuotaOutcome[]> };
 }
 
 export interface AgentOptions {
@@ -233,6 +239,24 @@ export class Agent {
     return { ...next, outcome };
   }
 
+  /**
+   * One round of the mirror quota watchdog; its results go in the status
+   * file and the heartbeat detail (mirrorNotes). A purge is noted until the
+   * next round finds the mirror under quota; a stop stays noted (the mirror
+   * stays stopped until the agent restarts or `sdrr cache purge`).
+   */
+  async quotaOnce(): Promise<QuotaOutcome[]> {
+    const out = await this.d.mirrors.checkQuotas();
+    const gib = (n: number) => `${(n / 2 ** 30).toFixed(1)} GiB`;
+    for (const o of out) {
+      if (o.kind === "ok") this.mirrorNotes.delete(o.mirror);
+      else if (o.kind === "purged") this.mirrorNotes.set(o.mirror, `mirror ${o.mirror} was over its ${gib(o.quota)} quota (${gib(o.used)}): purged and restarted at ${new Date(this.d.now()).toISOString()}`);
+      else this.mirrorNotes.set(o.mirror, `mirror ${o.mirror} stopped by the quota watchdog: ${o.reason}; jobs use the public registry`);
+    }
+    try { this.d.writeStatus(this.status()); } catch { /* status is best effort */ }
+    return out;
+  }
+
   private async loop(every: number, fn: () => Promise<unknown>): Promise<void> {
     while (!this.stopped) {
       try { await fn(); } catch (e) { this.d.log(`background task: ${printable(String((e as Error).message ?? e), 200)}`); }
@@ -263,6 +287,7 @@ export class Agent {
       this.loop(60_000, () => this.heartbeatOnce()),
       this.loop(60_000, () => uploadSpool(this.d.paths.spoolDir, { logs: (r) => this.d.logs(r) }, this.d.log)),
       this.loop(600_000, () => this.d.images.refresh()),
+      this.loop(QUOTA_POLL_MS, () => this.quotaOnce()),
     ];
     // Heartbeats already run (they report the sweep's problems); slots wait for a clean sweep.
     if (!(await this.sweepUntilClean())) { await Promise.all(background); return; }

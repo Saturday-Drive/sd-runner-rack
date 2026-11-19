@@ -62,6 +62,12 @@ export interface JobContainerSpec {
    * PASS_ENV_ALLOWED are accepted.
    */
   passEnv?: readonly string[];
+  /**
+   * Package-manager registry overrides for mirrors that aren't running
+   * (jobEnvOverrides in @sdrr/mirrors): only REGISTRY_ENV_KEYS, only public
+   * https URLs (registryEnvProblem). Not secrets, so they're plain KEY=value.
+   */
+  registryEnv?: Readonly<Record<string, string>>;
   cmd: string[];
   /** Read-only dir with the self-test probe (only for self-test containers). */
   probeDir?: string;
@@ -93,6 +99,32 @@ export const FIXED_ENV: Readonly<Record<string, string>> = {
   RUNNER_TOOL_CACHE: `${RUNNER_HOME}/_work/_tool`,
 };
 
+/**
+ * The only variables a job may get besides FIXED_ENV: the registry URLs the
+ * image flavors bake in (pointing at the rack mirrors), overridden to the
+ * public registries when a mirror is off (@sdrr/mirrors jobEnvOverrides).
+ */
+export const REGISTRY_ENV_KEYS: readonly string[] = [
+  "NPM_CONFIG_REGISTRY", "YARN_REGISTRY", "YARN_NPM_REGISTRY_SERVER", "COREPACK_NPM_REGISTRY", "PIP_INDEX_URL", "PIP_TRUSTED_HOST",
+];
+
+/** A public https URL: a DNS name (no IP literal, no port, no user:password@), a plain path, no query. */
+const PUBLIC_HTTPS_URL = /^https:\/\/(?=[^/]*[a-z])[a-z0-9-]+(\.[a-z0-9-]+)+(\/[A-Za-z0-9._~/-]*)?$/;
+
+/**
+ * Why `k=v` can't be a registry override, or null if it can. Fail closed:
+ * any other key (LD_PRELOAD, NODE_OPTIONS ...) is refused; URLs must be
+ * public https names (an IP literal could be a LAN address, and lan-deny
+ * would drop it anyway); PIP_TRUSTED_HOST may only be cleared ("": every
+ * host verified by TLS again).
+ */
+export function registryEnvProblem(k: string, v: string): string | null {
+  if (!REGISTRY_ENV_KEYS.includes(k)) return `env ${k} isn't one of the job's fixed or registry variables`;
+  if (k === "PIP_TRUSTED_HOST") return v === "" ? null : "env PIP_TRUSTED_HOST may only be cleared (\"\"): no host is exempt from TLS checks";
+  if (!PUBLIC_HTTPS_URL.test(v)) return `env ${k} must be a public https URL (no IP, port or credentials), got ${JSON.stringify(v.slice(0, 100))}`;
+  return null;
+}
+
 /** This container's scratch directory: `<scratchRoot>/<id>` for `sdrr-job-<id>`. */
 export function scratchFor(name: string, scratchRoot: string): string {
   return posix.join(posix.normalize(scratchRoot).replace(/\/+$/, ""), name.slice(JOB_CONTAINER_PREFIX.length));
@@ -109,6 +141,10 @@ export function jobContainerArgs(s: JobContainerSpec): string[] {
   if (!Number.isInteger(s.pidsLimit) || s.pidsLimit < 64 || s.pidsLimit > 65536) throw new ContainerSpecError(`bad pids limit ${s.pidsLimit}`);
   if (!IPV4_RE.test(s.dnsIp)) throw new ContainerSpecError(`bad DNS address ${s.dnsIp}`);
   for (const k of s.passEnv ?? []) if (!PASS_ENV_ALLOWED.includes(k)) throw new ContainerSpecError(`env ${k} can't be passed by name (allowed: ${PASS_ENV_ALLOWED.join(", ")})`);
+  for (const [k, v] of Object.entries(s.registryEnv ?? {})) {
+    const why = registryEnvProblem(k, v);
+    if (why) throw new ContainerSpecError(why);
+  }
   const scratch = scratchFor(s.name, s.scratchRoot);
   const args = [
     "run", "-d", "--rm", "--name", s.name,
@@ -124,6 +160,7 @@ export function jobContainerArgs(s: JobContainerSpec): string[] {
   for (const [sub, dst] of SCRATCH_MOUNTS) args.push("-v", `${posix.join(scratch, sub)}:${dst}`);
   if (s.probeDir) args.push("-v", `${s.probeDir}:${PROBE_MOUNT}:ro`);
   for (const [k, v] of Object.entries(FIXED_ENV)) args.push("-e", `${k}=${v}`);
+  for (const [k, v] of Object.entries(s.registryEnv ?? {})) args.push("-e", `${k}=${v}`);
   // Secrets by name only: `-e NAME` (the value comes from the CLI's environment).
   for (const k of s.passEnv ?? []) args.push("-e", k);
   return [...args, s.image, ...s.cmd];
@@ -251,7 +288,8 @@ export function containerArgsProblems(args: readonly string[], opts: { scratchRo
     } else if (PASS_ENV_ALLOWED.includes(k)) {
       p.push(`env ${k} must never be KEY=value: its value would be on the docker command line (/proc/<pid>/cmdline is world-readable)`);
     } else if (FIXED_ENV[k] === undefined) {
-      p.push(`env ${k} isn't one of the job's fixed variables`);
+      const why = registryEnvProblem(k, e.slice(eq + 1));
+      if (why) p.push(why);
     } else if (e.slice(eq + 1) !== FIXED_ENV[k]) {
       p.push(`env ${k} must be ${FIXED_ENV[k]}`);
     }

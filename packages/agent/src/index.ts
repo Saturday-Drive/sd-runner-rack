@@ -15,7 +15,8 @@
  *   scratch.ts    per-job scratch; symlink-proof reads of job output
  *   spool.ts      redacted _diag spool and background upload
  *   images.ts     digest-pinned images, background pulls, runner deadline
- *   registry.ts   leftovers sweep and signal cleanup
+ *   mirrors.ts    jobs' registry overrides; the mirror quota watchdog
+ *   registry.ts  leftovers sweep and signal cleanup
  *   hostfacts.ts  host network facts and controls for the self-test
  *   config.ts     agent.json and machine.key, strictly validated
  *   state.ts      paths, status file, pause flag
@@ -31,6 +32,7 @@ export * from "./enroll.ts";
 export * from "./hostfacts.ts";
 export * from "./images.ts";
 export * from "./job.ts";
+export * from "./mirrors.ts";
 export * from "./ops.ts";
 export * from "./redact.ts";
 export * from "./registry.ts";

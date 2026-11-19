@@ -42,7 +42,7 @@ One mirror service per ecosystem, on each machine, on their own Docker network `
 
 | Ecosystem | Software (proposal) | Upstreams (fixed list) | How jobs use it |
 |-----------|---------------------|------------------------|-----------------|
-| npm / pnpm / yarn | Verdaccio (**off for now**, see below) | `registry.npmjs.org` | The image sets `NPM_CONFIG_REGISTRY` (and yarn/pnpm equivalents); while the mirror is off, the agent overrides them to `registry.npmjs.org` |
+| npm / pnpm / yarn | Verdaccio (on by default once its image digest is pinned; quota enforced by the agent, see below) | `registry.npmjs.org` | The image sets `NPM_CONFIG_REGISTRY` (and yarn/pnpm equivalents); while the mirror isn't up, the agent overrides them to `registry.npmjs.org` |
 | Maven / Gradle | Reposilite | Maven Central, Google Maven, Gradle Plugin Portal | A Gradle init script and a Maven `settings.xml` mirror entry in the image |
 | PyPI | proxpi or devpi | `pypi.org`, `files.pythonhosted.org` | `PIP_INDEX_URL` |
 | apt | apt-cacher-ng | `archive.ubuntu.com`, `security.ubuntu.com` | apt proxy config in the image |
@@ -51,7 +51,14 @@ Composer has no simple pull-through mirror, so PHP dependencies rely on layer 4 
 
 Each mirror has a disk quota and evicts least-recently-used entries. Expect 10–30 GB in total; `doctor` checks there's room.
 
-**A quota nothing enforces doesn't count, so that mirror stays off** (fail closed). Docker's local volumes have no size limit, so a mirror whose software can't cap its own disk use could fill the host's disk. Verdaccio (npm) is one: it has no size limit. It's marked `eviction: "agent"` in `packages/mirrors` and stays **off by default** until the agent's size check exists (M4: measure the volume, stop the mirror and wipe it when it's over quota). Until then npm, pnpm and yarn go straight to `registry.npmjs.org` (lockfile hashes still checked, C9), so installs stay cold. `notRunnable` refuses any catalog entry that is enabled by default with an unenforced quota. proxpi (PyPI) caps its own file cache (`PROXPI_CACHE_SIZE`), so it runs.
+**A quota nothing enforces doesn't count** (fail closed). Docker's local volumes have no size limit, so a mirror whose software can't cap its own disk use could fill the host's disk. Verdaccio (npm) is one: it has no size limit. It's marked `eviction: "agent"` in `packages/mirrors`, and the agent's **quota watchdog** enforces its 15 GiB:
+
+- Every 10 minutes the agent measures each running `eviction: "agent"` mirror's volume: `docker volume inspect` on the rack engine for the volume's path (refused unless it's exactly `/var/lib/sdrr/docker/volumes/<volume>/_data`), then `du -sb -x` on it.
+- **Under quota:** nothing happens.
+- **Over quota:** the mirror is purged with the same plan as `sdrr cache purge`: stop it, remove the container and its volume, start it fresh and empty. The status file and the heartbeat say so.
+- **Can't measure, or the purge fails:** the mirror is **stopped**. It never grows unchecked. It stays stopped until the agent restarts or someone runs `sdrr cache purge`. The status file and the heartbeat say so. A stopped mirror isn't a health problem, so jobs keep running.
+
+Whenever a mirror isn't up (not pinned, off, or stopped by the watchdog), the agent starts each job with that mirror's registry variables pointing at the public upstream (`jobEnvOverrides`). npm, pnpm and yarn then go straight to `registry.npmjs.org` (lockfile hashes still checked, C9), so installs stay cold, and pip goes to `pypi.org` over TLS. The container checker accepts only those registry variables, and only as public `https://` URLs. `notRunnable` allows an `eviction: "agent"` mirror to be enabled by default only if it's listed in `AGENT_ENFORCED_QUOTAS` (just `npm`). The agent's tests check that the watchdog covers every name on that list. proxpi (PyPI) caps its own file cache (`PROXPI_CACHE_SIZE`). 🔶 Until s5 runs it ([manual checklist M5](manual-checklist/m5.md), step 8), the watchdog is tested only against a fake engine. npm still stays cold until its image digest is pinned.
 
 Every mirror resolves names only through the rack's pinned public resolvers, never through the host's resolvers (C4); the isolation rules drop mirror-to-mirror traffic, the DNS cache included (see [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md)). Their upstreams are HTTPS, so a forged answer can only make a fetch fail. Mirror containers run as uids above 60000 like jobs, so none can be a host account; for npm that's our own thin rebuild of the pinned Verdaccio image (uid 61024).
 

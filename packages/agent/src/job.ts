@@ -9,7 +9,9 @@
  *      container. Any failure: unhealthy, and /jit is never called.
  *   3. POST /jit (signed). The broker decides group, name and labels.
  *   4. A fresh scratch dir and a fresh hardened container (checked flag by
- *      flag before it starts), `run.sh --jitconfig`. The JIT config reaches
+ *      flag before it starts), `run.sh --jitconfig`. A mirror that isn't up
+ *      gets its registry override (`-e NPM_CONFIG_REGISTRY=https://...`),
+ *      so the job goes to the public registry instead. The JIT config reaches
  *      the container through the docker CLI's environment (`-e SDRR_JIT_CONFIG`
  *      by name), never the host command line (see RUNNER_CMD).
  *      The runner registers and waits idle: the warm runner.
@@ -70,6 +72,12 @@ export interface JobDeps {
   rulesPollMs?: number;
   /** The statfs magic of the filesystem holding a path (scratch must not be RAM-backed). */
   fsType: (path: string) => number;
+  /**
+   * Registry overrides for mirrors that aren't up right now (mirrors.ts
+   * MirrorManager.jobEnv): the job goes to the public registries instead.
+   * Checked key by key by the container builder and checker.
+   */
+  jobEnv: () => Record<string, string>;
 }
 
 export type JobOutcome =
@@ -189,7 +197,7 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
     const args = jobContainerArgs({
       name, runtime: c.runtime, image, scratchRoot: d.scratch.root,
       memory: c.limits.memory, cpus: c.limits.cpus, pidsLimit: c.limits.pids, dnsIp: c.dnsIp,
-      passEnv: ["SDRR_JIT_CONFIG"], cmd: RUNNER_CMD,
+      passEnv: ["SDRR_JIT_CONFIG"], registryEnv: d.jobEnv(), cmd: RUNNER_CMD,
     });
     const problems = containerArgsProblems(args, { scratchRoot: d.scratch.root, dnsIp: c.dnsIp });
     if (problems.length) return { kind: "refused", problems: problems.map((p) => `container args: ${p}`) };

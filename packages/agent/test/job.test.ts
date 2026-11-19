@@ -59,6 +59,7 @@ async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { 
     preflightLock: (fn) => fn(),
     diskPollMs: 5,
     ...over,
+    jobEnv: over.jobEnv ?? (() => ({})),
   };
   return { d, host, jitCalls, log };
 }
@@ -374,6 +375,23 @@ test("preflight: 0 bytes free is below the floor (not 'unknown'); a RAM-backed s
   assert.ok(r3.kind === "unhealthy" && r3.problems.some((p) => /can't read the scratch filesystem type/.test(p)));
 }));
 
+test("mirror overrides: the job container gets the registry env the mirrors say; a bad one never starts a job", () => withTmp(async (dir) => {
+  const env = { NPM_CONFIG_REGISTRY: "https://registry.npmjs.org/", PIP_TRUSTED_HOST: "" };
+  const { d, host } = await setup(dir, {}, { jobEnv: () => env });
+  assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");
+  const job = [...host.containers].find(([n]) => !n.startsWith("sdrr-job-st-"))![1];
+  assert.equal(job[job.indexOf("NPM_CONFIG_REGISTRY=https://registry.npmjs.org/") - 1], "-e");
+  assert.ok(job.includes("PIP_TRUSTED_HOST="));
+  // The self-test container doesn't get them (it runs no package manager).
+  const st = [...host.containers].find(([n]) => n.startsWith("sdrr-job-st-"))![1];
+  assert.ok(!st.some((a) => a.startsWith("NPM_CONFIG_REGISTRY=")));
+  // Something that isn't a registry override: the job never starts (fail closed).
+  const bad = await setup(dir, {}, { jobEnv: () => ({ NODE_OPTIONS: "--require /tmp/x.js" }) });
+  const r = await runOneJob(bad.d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /NODE_OPTIONS isn't one of the job's fixed or registry variables/.test(p)), JSON.stringify(r));
+  assert.ok(![...bad.host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "only the self-test ran");
+}));
+
 // ---------------------------------------------------------------- broker errors on /jit (shared contract)
 
 /** An Agent over the job setup: a real preflight against the fake host, /jit answering `jit`. */
@@ -384,6 +402,7 @@ async function agentOver(dir: string, jit: () => Promise<JitResponse>, heartbeat
   const d: AgentDeps = {
     ...s.d, heartbeat: async (r) => { beats.push(r); return heartbeat(); }, logs: async () => ({}),
     writeStatus: (st) => { statuses.push(st); }, sleep: async () => undefined, random: () => 0.5,
+    mirrors: { checkQuotas: async () => [] },
   };
   const agent = new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", config: CONFIG });
   await agent.heartbeatOnce(); // approved: no hold
