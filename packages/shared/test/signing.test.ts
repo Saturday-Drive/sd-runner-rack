@@ -70,6 +70,42 @@ test("a replayed request is rejected", async () => {
   assert.deepEqual(await verifyRequest(input()), { ok: false, reason: "replay" });
 });
 
+// Regression (2026-11-19): MemoryNonceStore swept expired nonces by the wall
+// clock while expiry came from the request timestamp, so once real time was
+// past NOW + 300 s every nonce expired as it was stored and replays went
+// through. Replay detection must hold at any verifier clock, far from today.
+for (const iso of ["2001-01-01T00:00:00.000Z", "2099-12-31T23:00:00.000Z"]) {
+  test(`a replay is rejected when the verifier clock is ${iso}`, async () => {
+    const keys = await generateMachineKey();
+    const now = new Date(iso);
+    const body = "{}";
+    const headers = await signRequest({ machineId: MACHINE, privateKey: keys.privateKey, method: "POST", path: "/jit", body, now });
+    const nonces = new MemoryNonceStore();
+    const input: VerifyInput = {
+      method: "POST", path: "/jit", body, now, nonces,
+      header: (n) => headers[n] ?? null,
+      publicKeyFor: async () => keys.publicKey,
+    };
+    assert.equal((await verifyRequest(input)).ok, true);
+    assert.deepEqual(await verifyRequest(input), { ok: false, reason: "replay" });
+    // Still a replay at the far edge of the window.
+    assert.deepEqual(await verifyRequest({ ...input, now: new Date(now.getTime() + 300_000) }), { ok: false, reason: "replay" });
+  });
+}
+
+test("the memory store sweeps by the clock it is given, never the wall clock", async () => {
+  const store = new MemoryNonceStore();
+  const t = Date.parse("2099-01-01T00:00:00.000Z");
+  assert.equal(await store.checkAndStore(MACHINE, "n1", t + 1000, t), false);
+  assert.equal(await store.checkAndStore(MACHINE, "n1", t + 1000, t + 999), true, "kept until it expires");
+  assert.equal(await store.checkAndStore(MACHINE, "n2", t + 5000, t + 2000), false);
+  // n1 expired at t+1000; at t+2000 it was swept, so it is new again (the
+  // verifier's ±300 s window is what rejects a request that old).
+  assert.equal(await store.checkAndStore(MACHINE, "n1", t + 9000, t + 2001), false);
+  // Another machine with the same nonce is independent.
+  assert.equal(await store.checkAndStore("zzzzzzzz22", "n2", t + 5000, t + 2002), false);
+});
+
 test("a bad signature does not consume the nonce", async () => {
   const { input, headers } = await setup();
   const forged = { ...headers, [HEADERS.signature]: headers[HEADERS.signature]!.replace(/^./, (c) => (c === "A" ? "B" : "A")) };
