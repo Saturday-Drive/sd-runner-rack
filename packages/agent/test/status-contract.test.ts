@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { AGENT_STATUS_FILE, JIT_CONFIG_ENV, parseAgentStatus } from "@sdrr/shared";
+import { AGENT_STATUS_FILE, JIT_CONFIG_ENV, parseAgentStatus, looksLikeSecret } from "@sdrr/shared";
 import { PASS_ENV_ALLOWED } from "@sdrr/isolation";
 import { RUNNER_CMD } from "../src/job.ts";
 import { redact } from "../src/redact.ts";
@@ -74,3 +74,28 @@ test("readStatus validates: a tampered or foreign file reads as no status (negat
     assert.equal(readStatus(p.statusFile), null, text.slice(0, 40));
   }
 }));
+
+test("a problem that still looks like a credential after redaction is withheld, and the file is written anyway (never stale)", () => withTmp((dir) => {
+  const p = pathsUnder(dir);
+  writeStatus(p.statusFile, { ...BASE, health: "healthy", problems: [] });
+  // Built at runtime: a token redact() misses (no word boundary after it) but the contract catches, and a bare PEM header.
+  const sticky = `ghp_${"A".repeat(24)}_suffix`;
+  const pem = ["-----BEGIN EC", "PRIVATE KEY-----"].join(" ");
+  assert.ok(looksLikeSecret(redact(`x ${sticky}`)), "precondition: redact() leaves this one");
+  writeStatus(p.statusFile, { ...BASE, health: "unhealthy", isolation: "failed", problems: [`broker said ${sticky}`, `key: ${pem}`, "rules: chain forward lacks: x"] });
+  const st = readStatus(p.statusFile);
+  assert.ok(st, "written and valid");
+  assert.equal(st!.health, "unhealthy", "the file shows the new state, not the old healthy one");
+  assert.deepEqual(st!.problems, ["problem withheld (looked like a credential)", "key: [REDACTED:private-key]", "rules: chain forward lacks: x"]);
+  const text = readFileSync(p.statusFile, "utf8");
+  assert.ok(!text.includes(sticky.slice(4, 20)) && !text.includes("BEGIN EC"), text);
+}));
+
+test("redact: a bare PEM private-key header or footer (no full block)", () => {
+  for (const kind of ["EC ", "RSA ", "", "OPENSSH "]) {
+    const header = ["-----BEGIN", `${kind}PRIVATE KEY-----`].join(" ");
+    assert.equal(redact(`oops ${header}\nMHcCAQEE`), "oops [REDACTED:private-key]\nMHcCAQEE");
+    assert.ok(!looksLikeSecret(redact(header)));
+    assert.equal(redact(header.replace("BEGIN", "END")), "[REDACTED:private-key]");
+  }
+});

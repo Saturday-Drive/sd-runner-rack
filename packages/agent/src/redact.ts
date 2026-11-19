@@ -7,9 +7,14 @@
  * the patterns are broad. Each match becomes `[REDACTED:<kind>]`.
  */
 
+import { looksLikeSecret } from "@sdrr/shared";
+import { printable } from "@sdrr/isolation";
+
 const RULES: Array<[RegExp, string]> = [
   // PEM private keys, whole block.
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "private-key"],
+  // A bare PEM header (or footer): a key cut off, or only its first line in a message.
+  [/-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----/g, "private-key"],
   // GitHub tokens (classic prefixes and fine-grained).
   [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "github-token"],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "github-token"],
@@ -39,4 +44,20 @@ export function redact(text: string): string {
     });
   }
   return out;
+}
+
+/** What a problem line becomes when it still looks like a credential after redaction. */
+export const WITHHELD = "problem withheld (looked like a credential)";
+
+/**
+ * One problem line, safe for the world-readable status file and the
+ * heartbeat detail (which the broker stores): redacted, made printable,
+ * one line, at most `max` characters. A line that still looks like a
+ * credential (the shared contract's looksLikeSecret, the same check the
+ * status file is validated with) becomes WITHHELD instead: it is never
+ * sent or written, and the rest still is.
+ */
+export function safeProblem(p: string, max = 300): string {
+  const line = printable(redact(p), max).replace(/[\t\n]+/g, " ");
+  return looksLikeSecret(line) ? WITHHELD : line;
 }

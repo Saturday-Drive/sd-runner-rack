@@ -17,8 +17,8 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AGENT_STATUS_DIR, AGENT_STATUS_FILE, PATHS, agentStatus, parseAgentStatus, type AgentStatus, type SlotState } from "@sdrr/shared";
-import { ENGINE_CONFIG_FILE, printable } from "@sdrr/isolation";
-import { redact } from "./redact.ts";
+import { ENGINE_CONFIG_FILE } from "@sdrr/isolation";
+import { safeProblem } from "./redact.ts";
 
 export interface AgentPaths {
   configDir: string;
@@ -66,12 +66,15 @@ export type Status = AgentStatus;
 
 /**
  * Atomic write (temp + rename), world-readable: no secrets ever go in here.
- * Problems are redacted and made printable first, then the whole status is
- * checked with the shared validator; a status that still fails (a token-like
- * string, a bad field) is NOT written and the call throws (fail closed).
+ * Problems are redacted and made printable first (safeProblem); a problem
+ * that STILL looks like a credential becomes "problem withheld (looked like
+ * a credential)" and the file is written anyway, so it never goes stale
+ * showing an old "healthy". Then the whole status is checked with the
+ * shared validator; a status that still fails (a token in another field, a
+ * bad field) is NOT written and the call throws (fail closed).
  */
 export function writeStatus(path: string, s: Status): void {
-  const v = agentStatus({ ...s, problems: s.problems.map((p) => printable(redact(p), 300).replace(/[\t\n]+/g, " ")) });
+  const v = agentStatus({ ...s, problems: s.problems.map((p) => safeProblem(p, 300)) });
   if (!v.ok) throw new Error(`refusing to write the status file: ${v.error}`);
   const safe: Status = v.value;
   const dir = dirname(path);

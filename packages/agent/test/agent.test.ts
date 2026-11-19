@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { generateMachineKey } from "@sdrr/shared";
+import { generateMachineKey, looksLikeSecret } from "@sdrr/shared";
 import { Agent, BACKOFF_MAX_MS, BACKOFF_MIN_MS, afterOutcome, nextBackoff, type AgentDeps } from "../src/agent.ts";
 import { loadMachineKey, parseAgentConfig, rulesetSpec } from "../src/config.ts";
 import { Docker } from "../src/docker.ts";
@@ -326,3 +326,20 @@ test("status: its own world-readable dir (not the root-only /run/sdrr), modes su
   assert.ok(!text.includes(fakeGh) && !text.includes(fakeJit.slice(0, 40)), text);
   assert.match(text, /REDACTED/);
 }));
+
+test("heartbeat detail is redacted like the status file: planted tokens, a PEM header, a line that still looks secret is withheld", async () => {
+  const beats: Array<{ detail: string }> = [];
+  const { agent } = agentWith(async (r) => { beats.push(r as never); return { status: "approved", paused_by_watchdog: false }; });
+  // Token-shaped strings built at runtime (never a literal credential in the repo).
+  const gho = ["gho", "Hb".repeat(18)].join("_");
+  const sticky = `ghp_${"Z".repeat(24)}_tail`; // redact() misses it (no word boundary); looksLikeSecret catches it
+  const pem = ["-----BEGIN EC", "PRIVATE KEY-----"].join(" ");
+  const jwt = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJ4eXoifQ", "c2lnbmF0dXJlLXZhbHVl"].join(".");
+  agent.lastProblems = [`broker: 401 Bearer ${gho}`, `docker: ${pem}`, `odd: ${sticky}`, `engine: ACTIONS_RUNTIME_TOKEN=${jwt}`, "rules: chain forward lacks: x"];
+  await agent.heartbeatOnce();
+  const detail = beats.at(-1)!.detail;
+  for (const secret of [gho, sticky.slice(4, 20), "BEGIN EC", jwt]) assert.ok(!detail.includes(secret), `${secret.slice(0, 8)} leaked: ${detail}`);
+  assert.ok(!looksLikeSecret(detail), detail);
+  assert.match(detail, /broker: 401 Bearer \[REDACTED:github-token\]; docker: \[REDACTED:private-key\]; problem withheld \(looked like a credential\); engine: ACTIONS_RUNTIME_TOKEN=\[REDACTED:env\]; rules: chain forward lacks: x/);
+  assert.ok(detail.length <= 500);
+});

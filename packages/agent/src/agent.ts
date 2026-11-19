@@ -31,13 +31,14 @@
  */
 
 import {
-  BROKER_ERROR_CODES, isRetryableBrokerError, mayRequestJit, type BrokerErrorCode, type HeartbeatRequest, type HeartbeatResponse,
+  BROKER_ERROR_CODES, isRetryableBrokerError, looksLikeSecret, mayRequestJit, type BrokerErrorCode, type HeartbeatRequest, type HeartbeatResponse,
   type MachineStatus,
 } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
 import type { CheckResult } from "./checks.ts";
 import { preflight, runOneJob, type JobConfig, type JobDeps, type JobOutcome } from "./job.ts";
 import { QUOTA_POLL_MS, type QuotaOutcome } from "./mirrors.ts";
+import { WITHHELD, safeProblem } from "./redact.ts";
 import { cleanupAll, sweepLeftovers } from "./registry.ts";
 import { uploadSpool } from "./spool.ts";
 import type { SlotState, Status } from "./state.ts";
@@ -173,6 +174,17 @@ export class Agent {
     try { this.d.writeStatus(this.status()); } catch { /* status is best effort */ }
   }
 
+  /**
+   * The heartbeat's `detail`: the problems, each redacted and checked like
+   * the status file's (safeProblem), joined and capped at 500 characters.
+   * The broker stores it: a line that still looks like a credential is
+   * replaced, and if the joined text somehow still does, all of it is.
+   */
+  heartbeatDetail(): string {
+    const detail = printable(this.problems().map((p) => safeProblem(p)).join("; "), 500);
+    return looksLikeSecret(detail) ? WITHHELD : detail;
+  }
+
   /** One heartbeat; updates the broker hold. Returns the answer, or null when the broker is unreachable. */
   async heartbeatOnce(): Promise<HeartbeatResponse | null> {
     // Nothing checked yet and nothing wrong: there's no true answer to send (see startup()).
@@ -181,7 +193,7 @@ export class Agent {
       const r = await this.d.heartbeat({
         healthy: this.lastProblems.length === 0 && this.isolation === "ok",
         isolation: this.isolation === "ok" ? "ok" : "failed",
-        detail: printable(this.problems().join("; "), 500),
+        detail: this.heartbeatDetail(),
         runner_version: this.o.runnerVersion,
         flavors: this.d.images.readyFlavors(),
       });
