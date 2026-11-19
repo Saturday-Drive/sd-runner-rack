@@ -16,8 +16,12 @@
  *                  can't measure, or the  stop the mirror (fail closed: it
  *                  purge fails            never grows unchecked); jobs use
  *                                         the public registry meanwhile
- *                A mirror the watchdog stopped stays stopped until the agent
- *                restarts or an operator runs `sdrr cache purge`.
+ *                A mirror the watchdog stopped stays stopped until an
+ *                operator runs `sdrr cache purge` (which restarts it empty)
+ *                or the agent restarts. It is measured every round all the
+ *                same, so a mirror someone started again never runs
+ *                unwatched; it counts as up again only when it's running
+ *                and under quota.
  *
  * Measuring: `docker volume inspect` for the volume's host path (which must
  * be exactly where the rack engine keeps it), then `du -sb -x` on that path
@@ -91,6 +95,16 @@ export async function stopMirror(d: MirrorDeps, m: MirrorSpec): Promise<boolean>
   return rm.code === 0 || /no such container/i.test(rm.stderr);
 }
 
+/** True only when the engine says the mirror's container is running (anything else, an error included, is false). */
+export async function containerRunning(d: MirrorDeps, m: MirrorSpec): Promise<boolean> {
+  try {
+    const r = await d.docker.raw(["container", "inspect", "--format", "{{.State.Running}}", containerName(m)], 30_000);
+    return r.code === 0 && r.stdout.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
 /** One quota check for one mirror (see the file comment). Never throws. */
 export async function checkQuota(d: MirrorDeps, m: MirrorSpec): Promise<QuotaOutcome> {
   const stopped = async (why: string): Promise<QuotaOutcome> => {
@@ -145,17 +159,30 @@ export class MirrorManager {
     return jobEnvOverrides([...this.catalog], (m) => this.isUp(m));
   }
 
-  /** The mirrors the quota watchdog measures: every one that's up with eviction "agent". */
+  /**
+   * The mirrors the quota watchdog measures: every runnable one with eviction
+   * "agent", INCLUDING those it stopped. Someone may start a stopped mirror
+   * again (`sdrr cache purge` restarts it): it must never run unwatched.
+   */
   watched(): MirrorSpec[] {
-    return this.catalog.filter((m) => m.eviction === "agent" && this.isUp(m));
+    return this.catalog.filter((m) => m.eviction === "agent" && notRunnable(m, this.enabled(m)) === null);
   }
 
-  /** One round of the quota watchdog. Stopped mirrors are remembered (and leave the job env pointing upstream). */
+  /**
+   * One round of the quota watchdog. A stop is remembered: the job env then
+   * points upstream. A stopped mirror counts as up again only once a round
+   * finds it under quota AND its container running (restarted by a purge).
+   */
   async checkQuotas(): Promise<QuotaOutcome[]> {
     const out: QuotaOutcome[] = [];
     for (const m of this.watched()) {
       const o = await checkQuota(this.d, m);
       if (o.kind === "stopped") this.stopped.set(m.name, o.reason);
+      else if (this.stopped.has(m.name)) {
+        if (!(await containerRunning(this.d, m))) { out.push({ kind: "stopped", mirror: m.name, reason: this.stopped.get(m.name)! }); continue; }
+        this.stopped.delete(m.name);
+        this.d.log(`mirror ${m.name}: running again and under its quota`);
+      }
       out.push(o);
     }
     return out;

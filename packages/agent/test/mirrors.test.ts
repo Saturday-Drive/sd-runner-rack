@@ -160,8 +160,8 @@ test("job env: a mirror that's up keeps the baked mirror URL; one that isn't, or
   const env = mm.jobEnv();
   for (const k of ["NPM_CONFIG_REGISTRY", "YARN_REGISTRY", "YARN_NPM_REGISTRY_SERVER", "COREPACK_NPM_REGISTRY"]) assert.equal(env[k], "https://registry.npmjs.org/");
   assert.equal(env.PIP_INDEX_URL, undefined, "pypi is still up");
-  // A stopped mirror isn't measured again.
-  assert.deepEqual(mm.watched().map((m) => m.name), []);
+  // A stopped mirror is still watched: someone may start it again.
+  assert.deepEqual(mm.watched().map((m) => m.name), ["npm"]);
   // The shipped catalog (npm's image not published yet): npm goes upstream from the start.
   const shipped = new MirrorManager(d, mirrorCatalog());
   assert.equal(notRunnable(mirrorCatalog().find((m) => m.name === "npm")!) !== null, true);
@@ -178,6 +178,42 @@ test("job env: a mirror that's up keeps the baked mirror URL; one that isn't, or
     memory: "4g", cpus: "2", pidsLimit: 4096, dnsIp: "10.214.0.53", passEnv: ["SDRR_JIT_CONFIG"], registryEnv: all, cmd: ["true"],
   });
   assert.deepEqual(containerArgsProblems(args, { scratchRoot: "/var/lib/sdrr/scratch", dnsIp: "10.214.0.53" }), []);
+});
+
+test("a stopped mirror stays stopped (and watched) until it's running again AND under quota; one restarted over quota is purged", async () => {
+  let running = "false";
+  let duFails = true;
+  let used = 1 * GiB;
+  const { d, exec } = fakeEngine({
+    fail: (c) => {
+      if (c.cmd === "du") return duFails ? { code: 1, stderr: "x" } : { code: 0, stdout: `${used}\t${c.args.at(-1)}\n` };
+      if (c.args[2] === "container" && c.args[3] === "inspect") return { code: 0, stdout: `${running}\n` };
+      return undefined;
+    },
+  });
+  const mm = new MirrorManager(d, catalog());
+  assert.equal((await mm.checkQuotas())[0]!.kind, "stopped");
+  // Measurable again, but its container is still stopped: it stays stopped, and says so.
+  duFails = false;
+  const r2 = await mm.checkQuotas();
+  assert.ok(r2[0]!.kind === "stopped" && /can't measure/.test(r2[0]!.reason), JSON.stringify(r2));
+  assert.ok(mm.stopped.has("npm"));
+  assert.equal(mm.jobEnv().NPM_CONFIG_REGISTRY, "https://registry.npmjs.org/");
+  // Someone restarted it (sdrr cache purge) and it's over quota: purged, never unwatched.
+  running = "true";
+  used = 16 * GiB;
+  const before = exec.calls.length;
+  const r3 = await mm.checkQuotas();
+  assert.equal(r3[0]!.kind, "purged");
+  assert.ok(dockerCalls(exec.calls.slice(before)).some((a) => a[0] === "volume" && a[1] === "rm"));
+  assert.ok(!mm.stopped.has("npm"), "running and purged: up again");
+  assert.deepEqual(mm.jobEnv(), {});
+  // Running and under quota from a stop: up again too.
+  duFails = true;
+  await mm.checkQuotas();
+  duFails = false; used = 1 * GiB; running = "true";
+  assert.equal((await mm.checkQuotas())[0]!.kind, "ok");
+  assert.ok(!mm.stopped.has("npm"));
 });
 
 test("agent: the quota round reports purges and stops in the status file and heartbeat detail, without making the machine unhealthy", async () => {
