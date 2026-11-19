@@ -13,7 +13,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { PROBE_DIR } from "@sdrr/isolation";
 import { ChecksumMismatch, type InstallCtx } from "../src/install/ctx.ts";
@@ -21,7 +21,9 @@ import { enrollTurnedOnForwarding, loadManifest } from "../src/install/manifest.
 import { PINS, type Pins } from "../src/install/pins.ts";
 import { applyPlan, removeAll } from "../src/install/run.ts";
 import { removeMachine, rulesRemovalProblems } from "../src/ops.ts";
-import { INSTALL_STEPS, agentCodeStep, agentStep, engineConfigProblems, installedAgentDir, nodeBinProblems, type InstallInput, type NodeBinFs } from "../src/install/steps.ts";
+import { INSTALL_STEPS, agentCodeDirProblems, agentCodeStep, agentStep, checkoutCommit, engineConfigProblems, installedAgentDir, nodeBinProblems, readRegularNoFollow, type InstallInput, type NodeBinFs } from "../src/install/steps.ts";
+import { StepFailed } from "../src/install/manifest.ts";
+import { realExec } from "../src/sys.ts";
 import { spawnSync } from "node:child_process";
 import { symlinkSync } from "node:fs";
 
@@ -60,6 +62,9 @@ interface SysState {
   chains?: string;
   /** Container ids `ctr --namespace sdrr containers list --quiet` prints (default none). */
   containers?: string[];
+  /** The checkout's HEAD (default "a" x 40) and `git status --porcelain` output (default clean). */
+  gitHead?: string;
+  gitStatus?: string;
 }
 
 /** A fake Ubuntu host. Files live under `root`; commands mutate `s`. */
@@ -129,6 +134,11 @@ function fakeUbuntu(root: string, s: SysState) {
         return { code: 1, stderr: `unexpected docker ${d.join(" ")}` };
       }
       case "sshd": return {};
+      case "git":
+        if (a.includes("--show-toplevel")) return { stdout: `${a[a.indexOf("-C") + 1]}\n` };
+        if (a.includes("rev-parse")) return { stdout: `${s.gitHead ?? "a".repeat(40)}\n` };
+        if (a.includes("status")) return { stdout: s.gitStatus ?? "" };
+        return { code: 1, stderr: `unexpected git ${a.join(" ")}` };
       case "ctr":
         if (a.join(" ") === "--namespace sdrr containers list --quiet") return { stdout: (s.containers ?? []).map((x) => `${x}\n`).join("") };
         return { code: 1, stderr: `unexpected ctr ${a.join(" ")}` };
@@ -726,3 +736,161 @@ test("rulesRemovalProblems: only inactive/failed/unknown units and an empty cont
   assert.equal((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": "inactive" }, { stdout: "a\nb\nc\nd\n" }))).length, 1);
   assert.match((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": "inactive" }, { code: 1, stdout: "" })))[0]!, /can't list/);
 });
+
+// ---------------------------------------------------------------- agent code: clean commit, no-follow reads, root-only dirs
+
+/** A minimal sd-runner-rack checkout under `dir` (the four packages), optionally a real git repo with one commit. */
+function fakeCheckout(dir: string, git = false): string {
+  for (const p of ["shared", "isolation", "mirrors", "agent"]) {
+    mkdirSync(join(dir, "packages", p, "src"), { recursive: true });
+    writeFileSync(join(dir, "packages", p, "package.json"), '{"version":"0.0.0"}');
+    writeFileSync(join(dir, "packages", p, "src", "index.ts"), `export const name = "${p}";\n`);
+  }
+  writeFileSync(join(dir, "packages/agent/src/main.ts"), "// main\n");
+  if (git) {
+    const g = (...a: string[]) => {
+      const r = spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...a], { encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    g("init", "-q");
+    g("add", "-A");
+    g("commit", "-q", "-m", "c1");
+  }
+  return dir;
+}
+const m0 = () => ({ schema: 1 as const, tool: "sdrr" as const, created_at: "x", entries: [] });
+const realCtx = (root: string): InstallCtx => ({ exec: realExec, root, log: quietLog(), now: () => new Date("2026-11-19T10:00:00Z") });
+
+test("agent code: only from a clean git checkout (real git): dirty, untracked or no .git is refused; the commit is recorded", () => withTmp(async (root) => {
+  const src = fakeCheckout(join(root, "src"), true);
+  mkdirSync(join(root, "sys", "opt/sdrr"), { recursive: true });
+  const ctx = realCtx(join(root, "sys"));
+  const head = spawnSync("git", ["-C", src, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const undo = await agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0());
+  const dir = (undo[0] as { path: string }).path;
+  assert.equal(readFileSync(join(root, "sys", dir, "COMMIT"), "utf8"), `${head}\n`);
+  // A modified tracked file.
+  writeFileSync(join(src, "packages/agent/src/main.ts"), "// changed\n");
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /has uncommitted changes in the agent's packages \(M packages\/agent\/src\/main\.ts\)/);
+  spawnSync("git", ["-C", src, "checkout", "--", "."]);
+  // An untracked file in a copied package.
+  writeFileSync(join(src, "packages/shared/src/extra.ts"), "export {};\n");
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /uncommitted changes .*\?\? packages\/shared\/src\/extra\.ts/);
+  rmSync(join(src, "packages/shared/src/extra.ts"));
+  // Untracked files OUTSIDE the copied packages don't matter.
+  writeFileSync(join(src, "notes.txt"), "x");
+  await agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0());
+  // An ignored file in a copied package (it would be copied, but isn't in the commit).
+  writeFileSync(join(src, ".gitignore"), "*.local.ts\n");
+  spawnSync("git", ["-C", src, "add", ".gitignore"]);
+  spawnSync("git", ["-C", src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "ignore"]);
+  writeFileSync(join(src, "packages/agent/src/secret.local.ts"), "export {};\n");
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /uncommitted changes .*!! packages\/agent\/src\/secret\.local\.ts/);
+  rmSync(join(src, "packages/agent/src/secret.local.ts"));
+  // No .git of its own (this temp dir may well sit inside another repository: that one doesn't count).
+  const bare = fakeCheckout(join(root, "nogit"));
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: bare }, m0()), /isn't the top of a git checkout/);
+}));
+
+test("agent code: git runs as the checkout's owner via setpriv when that isn't us, with no system/global git config", async () => {
+  const fakeGit = (c: Call) => (c.args.includes("--show-toplevel") ? { stdout: `${c.args[c.args.indexOf("-C") + 1]}\n` }
+    : c.args.includes("rev-parse") ? { stdout: `${"b".repeat(40)}\n` } : { stdout: "" });
+  const exec = fakeExec(fakeGit);
+  const ctx: InstallCtx = { exec, root: "/x", log: quietLog(), now: () => new Date() };
+  assert.equal(await checkoutCommit(ctx, "/home/nico/sd-runner-rack", { uid: 4242, gid: 4343 }), "b".repeat(40));
+  for (const c of exec.calls) {
+    assert.equal(c.cmd, "setpriv");
+    assert.deepEqual(c.args.slice(0, 6), ["--reuid=4242", "--regid=4343", "--clear-groups", "--", "git", "-C"]);
+    assert.equal(c.opts?.env?.GIT_CONFIG_NOSYSTEM, "1");
+    assert.equal(c.opts?.env?.GIT_CONFIG_GLOBAL, "/dev/null");
+  }
+  // Our own checkout: git directly.
+  const mine = fakeExec(fakeGit);
+  await checkoutCommit({ ...ctx, exec: mine }, "/srv/x", { uid: process.geteuid!(), gid: 0 });
+  assert.ok(mine.calls.every((c) => c.cmd === "git"));
+  // A HEAD that isn't a commit id, or git failing: refused.
+  await assert.rejects(checkoutCommit({ ...ctx, exec: fakeExec((c) => (c.args.includes("--verify") ? { stdout: "HEAD\n" } : fakeGit(c))) }, "/srv/x", { uid: 1, gid: 1 }), /isn't a git checkout/);
+  await assert.rejects(checkoutCommit({ ...ctx, exec: fakeExec((c) => (c.args.includes("status") ? { code: 128, stderr: "fatal: x" } : fakeGit(c))) }, "/srv/x", { uid: 1, gid: 1 }), /git status failed/);
+  // A directory inside some other repository: git's top-level is elsewhere.
+  await assert.rejects(checkoutCommit({ ...ctx, exec: fakeExec((c) => (c.args.includes("--show-toplevel") ? { stdout: "/srv\n" } : fakeGit(c))) }, "/srv/x", { uid: 1, gid: 1 }), /isn't the top of a git checkout \(git says the top is \/srv\)/);
+  // The dirty check covers exactly what is copied, ignored files included.
+  const st = exec.calls.find((c) => c.args.includes("status"))!;
+  assert.ok(st.args.includes("--ignored=matching") && st.args.includes("packages/agent/src") && st.args.includes("packages/isolation/probe"));
+});
+
+test("agent code: files are read with O_NOFOLLOW + fstat; a symlink, a FIFO or a directory is refused", () => withTmp((dir) => {
+  writeFileSync(join(dir, "f.ts"), "x");
+  assert.equal(readRegularNoFollow(join(dir, "f.ts")).toString(), "x");
+  symlinkSync(join(dir, "f.ts"), join(dir, "link.ts"));
+  assert.throws(() => readRegularNoFollow(join(dir, "link.ts")), /refusing to copy .*link\.ts: a symlink/);
+  mkdirSync(join(dir, "d"));
+  assert.throws(() => readRegularNoFollow(join(dir, "d")), /not a regular file|can't read/);
+  assert.equal(spawnSync("mkfifo", [join(dir, "pipe")]).status, 0);
+  assert.throws(() => readRegularNoFollow(join(dir, "pipe")), /not a regular file/, "never blocks on a FIFO");
+  assert.throws(() => readRegularNoFollow(join(dir, "missing.ts")), /can't read .*ENOENT/);
+}));
+
+test("agent code: an unreadable file or directory fails the step instead of being skipped (negative cases)", { skip: process.geteuid?.() === 0 ? "root reads everything" : false }, () => withTmp(async (root) => {
+  for (const [what, path] of [["file", "packages/agent/src/index.ts"], ["directory", "packages/mirrors/src"]] as const) {
+    rmSync(join(root, "src"), { recursive: true, force: true });
+    const src = fakeCheckout(join(root, "src"));
+    mkdirSync(join(root, "sys", "opt/sdrr"), { recursive: true });
+    const ctx = ctxFor(join(root, "sys"), state());
+    chmodSync(join(src, path), 0o000);
+    try {
+      await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), what === "file" ? /can't read .*index\.ts \(EACCES\)/ : /can't list .*mirrors\/src \(EACCES\)/, what);
+    } finally { chmodSync(join(src, path), 0o755); }
+  }
+}));
+
+test("agent code: /opt/sdrr, /opt/sdrr/agent and the copy must be root's alone (group-writable or a symlink refused)", () => withTmp(async (root) => {
+  const src = fakeCheckout(join(root, "src"));
+  const sys = join(root, "sys");
+  mkdirSync(join(sys, "opt/sdrr/agent"), { recursive: true });
+  chmodSync(join(sys, "opt/sdrr/agent"), 0o775);
+  const ctx = ctxFor(sys, state());
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), (e: unknown) =>
+    e instanceof StepFailed && /\/opt\/sdrr\/agent is writable by group or others/.test(e.message) && e.undo.length === 1);
+  chmodSync(join(sys, "opt/sdrr/agent"), 0o755);
+  await agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0());
+  // /opt/sdrr/agent replaced by a symlink to somewhere else.
+  rmSync(join(sys, "opt/sdrr/agent"), { recursive: true });
+  mkdirSync(join(root, "elsewhere"));
+  symlinkSync(join(root, "elsewhere"), join(sys, "opt/sdrr/agent"));
+  await assert.rejects(agentCodeStep.apply(ctx, { ...INPUT(), agentSource: src }, m0()), /\/opt\/sdrr\/agent isn't a directory/);
+  // The check itself, directly: a world-writable /opt/sdrr.
+  chmodSync(join(sys, "opt/sdrr"), 0o777);
+  assert.ok(agentCodeDirProblems(ctx, "/opt/sdrr/agent/x").some((p) => /\/opt\/sdrr is writable by group or others/.test(p)));
+  chmodSync(join(sys, "opt/sdrr"), 0o755);
+}));
+
+test("re-running enroll after the checkout moved to a new commit refreshes the copy and restarts the agent on it; remove takes both back", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state({ gitHead: "1".repeat(40) });
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  const first = installedAgentDir(loadManifest(join(root, MANIFEST))!)!;
+  const calls = (ctx.exec as ReturnType<typeof fakeExec>).calls;
+  // Same commit: nothing is copied again, the agent isn't restarted.
+  let start = calls.length;
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.equal(installedAgentDir(loadManifest(join(root, MANIFEST))!), first);
+  assert.ok(!calls.slice(start).some((c) => c.cmd === "systemctl" && c.args[0] === "restart"));
+  // A new commit: a new copy, the unit points at it, the agent restarts.
+  s.gitHead = "2".repeat(40);
+  start = calls.length;
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  const second = installedAgentDir(loadManifest(join(root, MANIFEST))!)!;
+  assert.notEqual(second, first);
+  assert.equal(readFileSync(join(root, second, "COMMIT"), "utf8"), `${"2".repeat(40)}\n`);
+  assert.match(readFileSync(join(root, "etc/systemd/system/sdrr-agent.service"), "utf8"), new RegExp(` ${second}/packages/agent/src/main\\.ts$`, "m"));
+  assert.ok(calls.slice(start).some((c) => c.cmd === "systemctl" && c.args.join(" ") === "restart sdrr-agent.service"));
+  // A dirty tree on a re-run: refused, nothing changes.
+  s.gitStatus = " M packages/agent/src/main.ts\n";
+  await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /uncommitted changes/);
+  assert.equal(installedAgentDir(loadManifest(join(root, MANIFEST))!), second);
+  s.gitStatus = "";
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before, "both copies are gone");
+}));

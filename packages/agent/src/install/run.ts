@@ -16,8 +16,12 @@ export async function applyPlan(ctx: InstallCtx, steps: readonly Step[], input: 
   const m = loadManifest(at(ctx, manifestPath)) ?? newManifest(ctx.now());
   saveManifest(at(ctx, manifestPath), m);
   for (const s of steps) {
-    if (m.entries.some((e) => e.step === s.id)) { ctx.log(`= ${s.title} (already done)`); continue; }
-    ctx.log(`- ${s.title}`);
+    if (m.entries.some((e) => e.step === s.id)) {
+      // Recorded: skip it, unless it says it must be applied again (agent code from a new commit).
+      const why = s.stale ? await s.stale(ctx, input, m) : null;
+      if (!why) { ctx.log(`= ${s.title} (already done)`); continue; }
+      ctx.log(`- ${s.title} (again: ${why})`);
+    } else ctx.log(`- ${s.title}`);
     let undo: UndoAction[];
     try {
       undo = await s.apply(ctx, input, m);

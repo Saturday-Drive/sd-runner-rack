@@ -30,7 +30,7 @@ Every download comes from the vendor's official source and is checked against a 
 - **The hardened runtime** chosen in M2: gVisor (`runsc`) or a micro-VM runtime.
 - **nftables rules** (table `inet sdrr`) for the `sdrr0` (jobs) and `sdrr-svc` (mirrors) bridges.
 - **The rack image flavors** (pinned digests) and the **cache mirrors** (see [CACHING.md](CACHING.md)).
-- **The `sdrr-agent` systemd service**, running a **root-owned copy** of the agent's code in `/opt/sdrr/agent/<version>-<hash>/`, never your clone. Your clone may sit in your home folder, which the service can't read (`ProtectHome=yes`), and anything that can change your files would otherwise control code that runs as root. `sdrr remove` deletes the copy.
+- **The `sdrr-agent` systemd service**, running a **root-owned copy** of the agent's code in `/opt/sdrr/agent/<version>-<hash>/`, never your clone. Enroll copies only from a **clean git clone**: uncommitted, untracked or ignored files in the agent's packages are refused, and the commit is written to `COMMIT` in the copy (git runs as the clone's owner, never as root on your repository). Re-running enroll after pulling a new commit installs a fresh copy and restarts the agent on it. Your clone may sit in your home folder, which the service can't read (`ProtectHome=yes`), and anything that can change your files would otherwise control code that runs as root. `sdrr remove` deletes the copy.
 - **Host hygiene:** unattended-upgrades on, sleep and suspend off, and SSH key-only login (if sshd is installed).
 
 ## 1. Get the engine

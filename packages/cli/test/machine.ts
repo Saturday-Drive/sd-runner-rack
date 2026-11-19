@@ -102,6 +102,14 @@ export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: numb
         if (args[0] === "-w" && w) { sysctl.forward = w[1]!; return { code: 0, stdout: "", stderr: "" }; }
         return { code: 1, stdout: "", stderr: "unexpected sysctl" };
       }
+      if (cmd === "git") {
+        // The checkout the agent's code is copied from: a clean tree at a fixed commit (tests that need a dirty one use extraExec).
+        host.exec.calls.push({ cmd, args: [...args], opts });
+        if (args.includes("--show-toplevel")) return { code: 0, stdout: `${args[args.indexOf("-C") + 1]}\n`, stderr: "" };
+        if (args.includes("rev-parse")) return { code: 0, stdout: `${"c0ffee".repeat(6)}abcd\n`, stderr: "" };
+        if (args.includes("status")) return { code: 0, stdout: "", stderr: "" };
+        return { code: 1, stdout: "", stderr: "unexpected git" };
+      }
       if (cmd === "ctr") {
         // The rack's containerd namespace: whatever the fake engine still has.
         host.exec.calls.push({ cmd, args: [...args], opts });

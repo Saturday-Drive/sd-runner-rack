@@ -8,7 +8,7 @@
 
 import { RACK_RUNTIMES, daemonConfigProblems, engineInfoProblems, generateRuleset, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks, ENGINE_CONFIG_FILE, ENGINE_UNIT, NEEDS_KVM, type RackRuntime, type RulesetSpec } from "@sdrr/isolation";
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { closeSync, constants as fsc, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { posix } from "node:path";
 import { PATHS } from "@sdrr/shared";
 import { Docker } from "../docker.ts";
@@ -51,6 +51,12 @@ export interface Step {
   title: string;
   /** `done` is the manifest so far (the steps already recorded, on this run or an earlier one). */
   apply(ctx: InstallCtx, input: InstallInput, done: Manifest): Promise<UndoAction[]>;
+  /**
+   * For a step already recorded: why it must be applied again (null = it's
+   * current, skip it). A re-run of enroll then applies it once more and
+   * records a new entry (the older entry's undo stays: remove undoes both).
+   */
+  stale?(ctx: InstallCtx, input: InstallInput, done: Manifest): Promise<string | null>;
 }
 
 const run = async (ctx: InstallCtx, cmd: string, args: string[], timeoutMs = 600_000) => {
@@ -437,54 +443,171 @@ const TEST_ROOT_NODE_FS: NodeBinFs = {
   stat: (p) => ({ uid: 0, mode: p.endsWith("/node") ? 0o100755 : 0o40755, isFile: () => p.endsWith("/node"), isDirectory: () => !p.endsWith("/node") }),
 };
 
+/** The environment git runs with on the checkout: no system or global config, no prompts, no lock files. */
+const GIT_ENV = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", HOME: "/nonexistent" };
+
+/**
+ * `git <args>` in the checkout, AS THE CHECKOUT'S OWNER (setpriv), never
+ * as root on a user's repository: its .git/config could name commands
+ * (core.fsmonitor, ...) that git runs. Run directly when we already are
+ * that user (a root-owned checkout, or tests).
+ */
+async function gitInCheckout(ctx: InstallCtx, srcDir: string, owner: { uid: number; gid: number }, args: string[]) {
+  const git = ["git", "-C", srcDir, ...args];
+  const argv = owner.uid === process.geteuid?.() ? git : ["setpriv", `--reuid=${owner.uid}`, `--regid=${owner.gid}`, "--clear-groups", "--", ...git];
+  return ctx.exec.run(argv[0]!, argv.slice(1), { timeoutMs: 60_000, env: GIT_ENV });
+}
+
+/**
+ * The commit the agent's code is copied from. Refused: `srcDir` isn't the
+ * top of its own git checkout (a plain directory inside some OTHER
+ * repository doesn't count), git failing, or a DIRTY tree in what is
+ * copied (modified, staged, untracked or ignored files in
+ * packages/<pkg>/{package.json,src,probe}): root must run exactly a commit,
+ * which a reviewer can look at.
+ */
+export async function checkoutCommit(ctx: InstallCtx, srcDir: string, owner: { uid: number; gid: number }): Promise<string> {
+  const top = await gitInCheckout(ctx, srcDir, owner, ["rev-parse", "--show-toplevel"]);
+  if (top.code !== 0 || top.stdout.trim() !== srcDir) {
+    throw new Error(`${srcDir} isn't the top of a git checkout (${top.code !== 0 ? (top.stderr || top.stdout).trim().split("\n")[0] ?? "" : `git says the top is ${top.stdout.trim()}`}): enroll copies the agent only from a clean clone`);
+  }
+  const head = await gitInCheckout(ctx, srcDir, owner, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  const commit = head.stdout.trim();
+  if (head.code !== 0 || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) {
+    throw new Error(`${srcDir} isn't a git checkout git can read (git rev-parse: ${(head.stderr || head.stdout).trim().split("\n")[0] ?? ""}): enroll copies the agent only from a clean clone`);
+  }
+  // Exactly what collectAgentCode copies; --ignored too: an ignored file there would be copied but isn't in the commit.
+  const copied = AGENT_PACKAGES.flatMap((p) => AGENT_PARTS.map((part) => `packages/${p}/${part}`));
+  const st = await gitInCheckout(ctx, srcDir, owner, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--", ...copied]);
+  if (st.code !== 0) throw new Error(`git status failed in ${srcDir}: ${(st.stderr || st.stdout).trim().split("\n")[0] ?? ""}`);
+  const dirty = st.stdout.split("\n").filter(Boolean);
+  if (dirty.length) {
+    throw new Error(`${srcDir} has uncommitted changes in the agent's packages (${dirty.slice(0, 3).map((l) => l.trim()).join(", ")}${dirty.length > 3 ? ", ..." : ""}): ` +
+      "root would run code that isn't in any commit. Commit or stash them (git stash -u), or check out a clean main, then run enroll again");
+  }
+  return commit;
+}
+
+/** A regular file's bytes, opened with O_NOFOLLOW (a symlink fails to open) and checked with fstat on that same descriptor. */
+export function readRegularNoFollow(abs: string): Buffer {
+  let fd: number;
+  try {
+    // O_NONBLOCK: a FIFO planted in the source must not hang enroll (fstat refuses it next).
+    fd = openSync(abs, fsc.O_RDONLY | fsc.O_NOFOLLOW | fsc.O_NONBLOCK);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    throw new Error(code === "ELOOP" ? `refusing to copy ${abs}: a symlink in the agent's source` : `can't read ${abs} (${code ?? e})`);
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`refusing to copy ${abs}: not a regular file`);
+    return readFileSync(fd);
+  } finally { closeSync(fd); }
+}
+
+/** The files to copy, the commit, and the content-addressed directory they go to (the hash covers every byte and the commit). */
+async function collectAgentCode(ctx: InstallCtx, input: InstallInput): Promise<{ files: Array<[string, Buffer]>; commit: string; dir: string }> {
+  let realSrc: string;
+  try { realSrc = realpathSync(input.agentSource); } catch (e) { throw new Error(`${input.agentSource} can't be read (${(e as NodeJS.ErrnoException).code ?? e}): not an sd-runner-rack checkout`); }
+  const srcSt = lstatSync(realSrc);
+  if (!srcSt.isDirectory()) throw new Error(`${input.agentSource} isn't a directory: not an sd-runner-rack checkout`);
+  for (const pkg of AGENT_PACKAGES) {
+    if (!lstatSync(`${realSrc}/packages/${pkg}/package.json`, { throwIfNoEntry: false })) throw new Error(`${input.agentSource} has no packages/${pkg}: not an sd-runner-rack checkout`);
+  }
+  const commit = await checkoutCommit(ctx, realSrc, srcSt);
+  const files: Array<[string, Buffer]> = [];
+  const walk = (rel: string) => {
+    const abs = `${realSrc}/${rel}`;
+    let st;
+    try { st = lstatSync(abs); } catch (e) { throw new Error(`can't read ${abs} (${(e as NodeJS.ErrnoException).code ?? e})`); }
+    if (st.isSymbolicLink()) throw new Error(`refusing to copy ${abs}: a symlink in the agent's source`);
+    if (st.isDirectory()) {
+      let names: string[];
+      try { names = readdirSync(abs); } catch (e) { throw new Error(`can't list ${abs} (${(e as NodeJS.ErrnoException).code ?? e})`); }
+      // Swapped for a symlink since the lstat? Its real path would differ.
+      if (realpathSync(abs) !== abs) throw new Error(`refusing to copy ${abs}: it changed into a link while being read`);
+      for (const e of names.sort()) walk(`${rel}/${e}`);
+      return;
+    }
+    files.push([rel, readRegularNoFollow(abs)]);
+  };
+  for (const pkg of AGENT_PACKAGES) {
+    for (const part of AGENT_PARTS) if (lstatSync(`${realSrc}/packages/${pkg}/${part}`, { throwIfNoEntry: false })) walk(`packages/${pkg}/${part}`);
+  }
+  if (!files.some(([rel]) => rel === "packages/agent/src/main.ts")) throw new Error("the agent's main.ts is missing from the checkout");
+  const h = createHash("sha256").update(`commit ${commit}\0`);
+  for (const [rel, data] of files) h.update(`${rel}\0${data.length}\0`).update(data);
+  const version = (JSON.parse(files.find(([rel]) => rel === "packages/agent/package.json")![1].toString()) as { version: string }).version;
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`agent version ${JSON.stringify(version)} isn't x.y.z`);
+  return { files, commit, dir: `${AGENT_CODE_ROOT}/${version}-${h.digest("hex").slice(0, 12)}` };
+}
+
+/**
+ * Why the agent's code directories aren't safe for root to run ([] = fine):
+ * /opt/sdrr, /opt/sdrr/agent and the version dir must be real directories
+ * (no symlink), owned by root (by the test user under a test root) and not
+ * group- or world-writable.
+ */
+export function agentCodeDirProblems(ctx: InstallCtx, dir: string): string[] {
+  const owner = ctx.root ? process.geteuid?.() : 0;
+  const p: string[] = [];
+  for (const d of ["/opt/sdrr", AGENT_CODE_ROOT, dir]) {
+    const st = lstatSync(at(ctx, d), { throwIfNoEntry: false });
+    if (!st) { p.push(`${d} is missing`); continue; }
+    if (!st.isDirectory()) p.push(`${d} isn't a directory`);
+    if (st.uid !== owner) p.push(`${d} isn't owned by root`);
+    if (st.mode & 0o022) p.push(`${d} is writable by group or others`);
+  }
+  return p;
+}
+
 /**
  * Copy the agent and its workspace packages to a root-owned
  * /opt/sdrr/agent/<version>-<hash>/, laid out like the repo
  * (packages/<pkg>/{package.json,src,probe}) with node_modules/@sdrr/<pkg>
- * symlinks to them. Node resolves the symlinks to the real path, which is
- * not under node_modules, so its type stripping runs the .ts files as in
- * the checkout. The hash covers every copied byte, so two versions never
- * share a directory. Undo: remove that directory.
+ * symlinks to them, and the commit in COMMIT. Node resolves the symlinks
+ * to the real path, which is not under node_modules, so its type stripping
+ * runs the .ts files as in the checkout.
+ *
+ * Only from a clean git checkout (checkoutCommit). Every file is opened
+ * with O_NOFOLLOW and checked with fstat; a symlink, a non-regular file, or
+ * any read or list error fails the step. The hash covers the commit and
+ * every copied byte, so two versions never share a directory, and a re-run
+ * of enroll copies again when either changed (stale). Afterwards the
+ * directories must be root's alone (agentCodeDirProblems). Undo: remove
+ * that directory.
  */
 export const agentCodeStep: Step = {
   id: AGENT_CODE_STEP, title: "Install the agent's code (root-owned copy under /opt/sdrr/agent)",
   async apply(ctx, input) {
-    const src = { ...ctx, root: "" }; // the checkout is on the real filesystem
-    const files: Array<[string, Buffer]> = [];
-    const walk = (rel: string) => {
-      const abs = `${input.agentSource}/${rel}`;
-      if (fsx.isSymlink(src, abs)) throw new Error(`refusing to copy ${abs}: a symlink in the agent's source`);
-      const data = fsx.read(src, abs);
-      if (data !== null) { files.push([rel, data]); return; }
-      for (const e of fsx.list(src, abs).sort()) walk(`${rel}/${e}`);
-    };
-    for (const pkg of AGENT_PACKAGES) {
-      if (!fsx.exists(src, `${input.agentSource}/packages/${pkg}/package.json`)) throw new Error(`${input.agentSource} has no packages/${pkg}: not an sd-runner-rack checkout`);
-      for (const part of AGENT_PARTS) if (fsx.exists(src, `${input.agentSource}/packages/${pkg}/${part}`)) walk(`packages/${pkg}/${part}`);
-    }
-    if (!files.some(([rel]) => rel === "packages/agent/src/main.ts")) throw new Error("the agent's main.ts is missing from the checkout");
-    const h = createHash("sha256");
-    for (const [rel, data] of files) h.update(`${rel}\0${data.length}\0`).update(data);
-    const version = (JSON.parse(files.find(([rel]) => rel === "packages/agent/package.json")![1].toString()) as { version: string }).version;
-    if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`agent version ${JSON.stringify(version)} isn't x.y.z`);
-    const dir = `${AGENT_CODE_ROOT}/${version}-${h.digest("hex").slice(0, 12)}`;
+    const { files, commit, dir } = await collectAgentCode(ctx, input);
     const undo: UndoAction[] = [{ op: "rm-tree", path: dir }];
     try {
       fsx.mkdir(ctx, AGENT_CODE_ROOT, 0o755);
+      // A leftover of an earlier, interrupted copy of the same content: start it fresh.
+      fsx.rmTree(ctx, dir);
       fsx.mkdir(ctx, dir, 0o755);
       for (const [rel, data] of files) fsx.write(ctx, `${dir}/${rel}`, data, 0o644);
+      fsx.write(ctx, `${dir}/COMMIT`, `${commit}\n`, 0o644);
       fsx.mkdir(ctx, `${dir}/node_modules/@sdrr`, 0o755);
       for (const pkg of AGENT_PACKAGES) fsx.symlink(ctx, `../../packages/${pkg}`, `${dir}/node_modules/@sdrr/${pkg}`);
+      const p = agentCodeDirProblems(ctx, dir);
+      if (p.length) throw new Error(`the agent's code directories aren't root's alone: ${p.join("; ")}`);
     } catch (e) {
       throw new StepFailed(e, undo);
     }
+    ctx.log(`  agent code from commit ${commit.slice(0, 12)} -> ${dir}`);
     return undo;
+  },
+  async stale(ctx, input, done) {
+    const { commit, dir } = await collectAgentCode(ctx, input);
+    const now = installedAgentDir(done);
+    return now === dir && fsx.exists(ctx, `${dir}/packages/agent/src/main.ts`) ? null : `the checkout changed (now commit ${commit.slice(0, 12)})`;
   },
 };
 
-/** Where agentCodeStep put the code, from the manifest (null if it isn't recorded). */
+/** Where agentCodeStep last put the code, from the manifest (null if it isn't recorded). */
 export function installedAgentDir(done: Manifest): string | null {
-  const a = done.entries.find((e) => e.step === AGENT_CODE_STEP)?.undo.find((u) => u.op === "rm-tree");
+  const a = done.entries.findLast((e) => e.step === AGENT_CODE_STEP)?.undo.find((u) => u.op === "rm-tree");
   return a && a.op === "rm-tree" && a.path.startsWith(`${AGENT_CODE_ROOT}/`) ? a.path : null;
 }
 
@@ -527,12 +650,19 @@ export const agentStep: Step = {
     fsx.write(ctx, unit, agentUnit(`${node.real} ${dir}/packages/agent/src/main.ts`), 0o644);
     await run(ctx, "systemctl", ["daemon-reload"]);
     await run(ctx, "systemctl", ["enable", "--now", AGENT_UNIT]);
+    // A re-run (new code): enable --now doesn't restart a running service.
+    if (done.entries.some((e) => e.step === agentStep.id)) await run(ctx, "systemctl", ["restart", AGENT_UNIT]);
     return [
       // Last: the status dir the agent made (after the agent is stopped).
       { op: "rm-tree", path: STATUS_DIR },
       { op: "rm", path: cfg }, { op: "cmd", cmd: "systemctl", args: ["daemon-reload"], tolerate: true }, { op: "rm", path: unit },
       { op: "cmd", cmd: "systemctl", args: ["disable", "--now", AGENT_UNIT], tolerate: true },
     ];
+  },
+  async stale(ctx, _input, done) {
+    const dir = installedAgentDir(done);
+    const unit = fsx.read(ctx, `/etc/systemd/system/${AGENT_UNIT}`)?.toString() ?? "";
+    return dir && !unit.includes(` ${dir}/packages/agent/src/main.ts\n`) ? `the service doesn't run the latest copy (${dir})` : null;
   },
 };
 
