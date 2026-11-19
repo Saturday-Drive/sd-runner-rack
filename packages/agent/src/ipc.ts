@@ -106,6 +106,8 @@ export class NetLink {
    * (a symlink, a directory) is refused, never followed.
    */
   async listen(): Promise<void> {
+    // sun_path holds 108 bytes: a longer path would be cut short by the kernel, silently, somewhere else.
+    if (Buffer.byteLength(this.o.socketPath) > 107) throw new Error(`the agent socket path is over 107 bytes (${this.o.socketPath}): refusing it`);
     const dir = dirname(this.o.socketPath);
     mkdirSync(dir, { recursive: true, mode: 0o750 });
     const st = lstatSync(dir);

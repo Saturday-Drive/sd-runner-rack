@@ -211,7 +211,7 @@ test("socket: broker errors cross with their code and status (the agent's retry/
 test("socket: a peer without this machine's key (another key, or another machine id) is refused; no request reaches it", () => withTmp(async (dir) => {
   const other = await generateMachineKey();
   for (const [name, o] of [["another key", { netKey: other }], ["another machine id", { machineId: "zzzzzzzzzz" }]] as const) {
-    const l = await linked(join(dir, name.replace(/ /g, "-")), o);
+    const l = await linked(join(dir, name === "another key" ? "k" : "m"), o);
     try {
       await until(() => l.link.lastRefusal !== null);
       assert.match(l.link.lastRefusal!, /isn't signed with this machine's key/, name);
@@ -291,6 +291,10 @@ test("socket: a stale socket file is replaced, anything else at that path is ref
   symlinkSync(join(dir, "elsewhere"), join(dir, "linkdir"));
   const viaLink = new NetLink({ socketPath: join(dir, "linkdir", "s"), machineId: "abcdefghij", publicKey: key.publicKey, gid: null, log: quietLog() });
   await assert.rejects(viaLink.listen(), /isn't a plain directory/);
+  // A path the kernel would cut short (sun_path is 108 bytes) is refused, never bound somewhere else.
+  const long = new NetLink({ socketPath: join(dir, "x".repeat(120), "s"), machineId: "abcdefghij", publicKey: key.publicKey, gid: null, log: quietLog() });
+  await assert.rejects(long.listen(), /over 107 bytes/);
+  assert.ok(!existsSync(join(dir, "x".repeat(120))), "nothing created");
 }));
 
 // ---------------------------------------------------------------- spool entries, read by the net side
