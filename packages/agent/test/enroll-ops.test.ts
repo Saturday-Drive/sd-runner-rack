@@ -1,0 +1,190 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { FetchLike } from "../src/broker.ts";
+import { BrokerClient } from "../src/broker.ts";
+import { Docker } from "../src/docker.ts";
+import { EnrollRefused, enroll, enrollHostProblems, githubDeviceFlow, type EnrollDeps, type EnrollProbes } from "../src/enroll.ts";
+import type { InstallCtx } from "../src/install/ctx.ts";
+import { loadManifest } from "../src/install/manifest.ts";
+import { removeAll } from "../src/install/run.ts";
+import type { Step } from "../src/install/steps.ts";
+import { cachePurge, isolateTest, pauseMachine, removeMachine, resumeMachine, status } from "../src/ops.ts";
+import { pathsUnder, writeStatus } from "../src/state.ts";
+import { spec } from "../../isolation/test/fixtures.ts";
+import { fakeExec, quietLog, withTmp } from "./helpers.ts";
+
+/** A scripted GitHub + broker. */
+function webFake(over: { token?: Array<Record<string, unknown>> } = {}) {
+  const seen: Array<{ url: string; body: Record<string, unknown>; headers: Record<string, string> }> = [];
+  const tokens = over.token ?? [{ error: "authorization_pending" }, { error: "slow_down" }, { access_token: "gho_user_token_x" }];
+  const f: FetchLike = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : {};
+    seen.push({ url, body, headers: init.headers });
+    const reply = (status: number, b: unknown) => ({ status, text: async () => JSON.stringify(b) });
+    if (url === "https://github.com/login/device/code") return reply(200, { device_code: "dc", user_code: "ABCD-1234", verification_uri: "https://github.com/login/device", interval: 5, expires_in: 900 });
+    if (url === "https://github.com/login/oauth/access_token") return reply(200, tokens.shift() ?? { error: "expired_token" });
+    if (url.endsWith("/enroll/start")) return reply(200, { enrollment_id: "enroll-id-0123456789", machine_id: "abcdefghij", github_client_id: "Iv1.abc123", expires_at: "2026-11-19T11:00:00Z" });
+    if (url.endsWith("/enroll/finish")) return reply(200, { machine_id: "abcdefghij", owner: "nico", status: "pending" });
+    if (url.endsWith("/revoke")) return reply(200, { machine_id: "abcdefghij", status: "revoked", runners_deleted: 1 });
+    return reply(404, { error: "not_found", message: url });
+  };
+  return { f, seen };
+}
+
+test("device flow: waits, slows down on request, returns the token; denial and expiry are clean refusals", async () => {
+  const { f, seen } = webFake();
+  const waits: number[] = [];
+  const shown: string[] = [];
+  const token = await githubDeviceFlow("Iv1.abc123", f, (c) => shown.push(c.user_code), async (ms) => { waits.push(ms); });
+  assert.equal(token, "gho_user_token_x");
+  assert.deepEqual(shown, ["ABCD-1234"]);
+  assert.deepEqual(waits, [5000, 5000, 10000], "slow_down adds 5 s");
+  assert.equal(seen[1]!.body.grant_type, "urn:ietf:params:oauth:grant-type:device_code");
+  await assert.rejects(githubDeviceFlow("x", webFake({ token: [{ error: "access_denied" }] }).f, () => undefined, async () => undefined), EnrollRefused);
+  await assert.rejects(githubDeviceFlow("x", webFake({ token: [{ error: "expired_token" }] }).f, () => undefined, async () => undefined), /expired/);
+});
+
+/** A person at a terminal, as root, outside CI. */
+const PERSON: EnrollProbes = { stdinIsTTY: true, stdoutIsTTY: true, env: { HOME: "/root" }, uid: 0 };
+
+/** Tiny install steps that write a marker file (the real ones are tested in install.test.ts). */
+const marker = (id: string): Step => ({
+  id, title: `step ${id}`,
+  async apply(ctx) { mkdirSync(join(ctx.root, "opt/sdrr"), { recursive: true }); writeFileSync(join(ctx.root, `opt/sdrr/${id}`), id); return [{ op: "rm", path: `/opt/sdrr/${id}` }]; },
+});
+
+function enrollDeps(root: string, over: Partial<EnrollDeps> = {}) {
+  const web = webFake();
+  const ctx: InstallCtx = { exec: fakeExec(), root, log: quietLog(), now: () => new Date("2026-11-19T10:00:00Z") };
+  const d: EnrollDeps = {
+    ctx, manifestPath: "/etc/sd-runner-rack/install-manifest.json",
+    preflight: async () => [], probes: PERSON, confirm: async () => true, selftest: async () => ({ ok: true, problems: [] }),
+    brokerUrl: "https://broker.example.org", fetch: web.f,
+    facts: { arch: "x64", cpus: 4, ram_gib: 7.1, x64_level: "v3", ssd: true, flavors: ["base"] },
+    showDeviceCode: () => undefined, sleep: async () => undefined,
+    steps: [marker("dirs"), marker("engine"), { ...marker("agent"), id: "agent" }],
+    ...over,
+  };
+  return { d, web };
+}
+const INPUT = { runtime: "gvisor" as const, spec: spec(), agentConfigJson: "{}", images: [], probeSource: "/x", agentExecStart: "/x" };
+
+test("enroll: install, full self-test, key (0600), device flow, pending; the agent goes in last; remove undoes all", () => withTmp(async (root) => {
+  const { d, web } = enrollDeps(root);
+  const r = await enroll(d, INPUT);
+  assert.deepEqual(r, { machine_id: "abcdefghij", owner: "nico", status: "pending", group: "sd-runner-rack" });
+  const key = join(root, "etc/sd-runner-rack/machine.key");
+  assert.equal(statSync(key).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(readFileSync(key, "utf8")).machine_id, "abcdefghij");
+  const m = loadManifest(join(root, d.manifestPath))!;
+  assert.deepEqual(m.entries.map((e) => e.step), ["dirs", "engine", "machine-key", "agent"], "the agent is installed after registration");
+  const finish = web.seen.find((s) => s.url.endsWith("/enroll/finish"))!;
+  assert.equal(finish.headers["authorization"], "Bearer gho_user_token_x");
+  assert.ok(!JSON.stringify(m).includes("gho_user_token_x"), "the user token is never written anywhere");
+  assert.deepEqual((await removeAll(d.ctx, d.manifestPath)).errors, []);
+  assert.ok(!existsSync(key));
+}));
+
+test("enroll refuses (nothing changed) on preflight problems or no confirmation", () => withTmp(async (root) => {
+  const pre = enrollDeps(root, { preflight: async () => ["running inside CI (CI is set): only a person may enroll a machine"] });
+  await assert.rejects(enroll(pre.d, INPUT), /only a person may enroll/);
+  const no = enrollDeps(root, { confirm: async () => false });
+  await assert.rejects(enroll(no.d, INPUT), /cancelled: nothing was changed/);
+  assert.ok(!existsSync(join(root, "etc/sd-runner-rack/install-manifest.json")));
+}));
+
+test("enroll stops before registering when the full self-test fails (and says how to undo)", () => withTmp(async (root) => {
+  const { d, web } = enrollDeps(root, { selftest: async () => ({ ok: false, problems: ["check tcp:router failed"] }) });
+  await assert.rejects(enroll(d, INPUT), /self-test failed[\s\S]*tcp:router[\s\S]*sudo sdrr remove/);
+  assert.ok(!web.seen.some((s) => s.url.includes("/enroll/")), "nothing sent to the broker");
+  assert.ok(!existsSync(join(root, "etc/sd-runner-rack/machine.key")), "no key created");
+  assert.ok(!loadManifest(join(root, d.manifestPath))!.entries.some((e) => e.step === "agent"), "no agent installed");
+}));
+
+test("status / pause / resume", () => withTmp((root) => {
+  const p = pathsUnder(root);
+  assert.deepEqual(status(p), { enrolled: false, paused: false, agent: null, problems: [] });
+  writeStatus(p.statusFile, { schema: 1, updated_at: "x", machine_id: "abcdefghij", health: "unhealthy", isolation: "failed", problems: ["self-test: \x1b]52;c;x\x07check failed"], paused: false, broker_status: "approved", runtime: "gvisor", flavors: [], slots: [] });
+  const s = status(p);
+  assert.ok(s.enrolled);
+  assert.deepEqual(s.problems, ["self-test: check failed"], "escape sequences never reach the terminal");
+  pauseMachine(p);
+  assert.ok(status(p).paused);
+  resumeMachine(p);
+  assert.ok(!status(p).paused);
+}));
+
+test("isolate --test: rules first, then the full self-test; either failing fails it", async () => {
+  const ok = { ok: true, problems: [] };
+  assert.deepEqual(await isolateTest(async () => ok, async () => ok), ok);
+  assert.deepEqual(await isolateTest(async () => ({ ok: false, problems: ["set wan4 differs"] }), async () => ok), { ok: false, problems: ["rules: set wan4 differs"] });
+  assert.deepEqual(await isolateTest(async () => ok, async () => ({ ok: false, problems: ["check arp_table failed"] })), { ok: false, problems: ["self-test: check arp_table failed"] });
+});
+
+test("cache purge wipes only mirror data dirs and restarts each mirror", () => withTmp(async (root) => {
+  mkdirSync(join(root, "var/lib/sdrr/mirrors/verdaccio"), { recursive: true });
+  writeFileSync(join(root, "var/lib/sdrr/mirrors/verdaccio/pkg.tgz"), "cached");
+  const exec = fakeExec();
+  const ctx: InstallCtx = { exec, root, log: quietLog(), now: () => new Date() };
+  const errors = await cachePurge(new Docker(exec), ctx, [
+    { name: "verdaccio", container: "sdrr-mirror-verdaccio", dataDir: "/var/lib/sdrr/mirrors/verdaccio" },
+    { name: "evil", container: "x", dataDir: "/home/nico" },
+  ]);
+  assert.deepEqual(errors, ["evil: refusing to wipe /home/nico"]);
+  assert.ok(!existsSync(join(root, "var/lib/sdrr/mirrors/verdaccio/pkg.tgz")) && existsSync(join(root, "var/lib/sdrr/mirrors/verdaccio")));
+  assert.deepEqual(exec.calls.map((c) => c.args.slice(2).join(" ")), ["stop sdrr-mirror-verdaccio", "start sdrr-mirror-verdaccio"]);
+}));
+
+test("remove: revokes with the broker, stops the agent, undoes the manifest; an unreachable broker doesn't stop the cleanup", () => withTmp(async (root) => {
+  const { d } = enrollDeps(root);
+  await enroll(d, INPUT);
+  const key = await import("@sdrr/shared").then((s) => s.generateMachineKey());
+  const web = webFake();
+  const broker = new BrokerClient({ baseUrl: "https://broker.example.org", fetch: web.f, identity: { machineId: "abcdefghij", privateKey: key.privateKey } });
+  const r = await removeMachine(d.ctx, d.manifestPath, broker);
+  assert.equal(r.revoked, true);
+  assert.deepEqual(r.errors, []);
+  assert.ok(web.seen.some((s) => s.url === "https://broker.example.org/machines/abcdefghij/revoke"));
+  assert.ok(!existsSync(join(root, "etc/sd-runner-rack/machine.key")));
+
+  const again = enrollDeps(root);
+  await enroll(again.d, INPUT);
+  const down = new BrokerClient({ baseUrl: "https://broker.example.org", identity: { machineId: "abcdefghij", privateKey: key.privateKey }, fetch: async () => { throw new Error("ENOTFOUND broker"); } });
+  const r2 = await removeMachine(again.d.ctx, again.d.manifestPath, down);
+  assert.equal(r2.revoked, false);
+  assert.match(r2.brokerError!, /ENOTFOUND/);
+  assert.deepEqual(r2.errors, [], "local cleanup still completed");
+}));
+
+test("S7: rule 6 is enforced inside enroll itself, whatever preflight callback is passed (negative cases)", () => withTmp(async (root) => {
+  const cases: Array<[Partial<EnrollProbes>, RegExp]> = [
+    [{ stdinIsTTY: false }, /not running in a terminal/],
+    [{ stdoutIsTTY: false }, /not running in a terminal/],
+    [{ env: { CI: "true" } }, /CI is set/],
+    [{ env: { CI: "false" } }, /CI is set/],
+    [{ env: { GITHUB_ACTIONS: "true" } }, /GITHUB_ACTIONS is set/],
+    [{ env: { GITLAB_CI: "1" } }, /GITLAB_CI is set/],
+    [{ uid: 1000 }, /not running as root/],
+    [{ uid: undefined }, /not running as root/],
+  ];
+  for (const [over, want] of cases) {
+    // An "always fine" preflight callback can't skip the checks.
+    const { d, web } = enrollDeps(root, { probes: { ...PERSON, ...over }, preflight: async () => [] });
+    let confirmed = false;
+    d.confirm = async () => { confirmed = true; return true; };
+    await assert.rejects(enroll(d, INPUT), (e: unknown) => e instanceof EnrollRefused && want.test((e as Error).message), JSON.stringify(over));
+    assert.equal(confirmed, false, "refused before the plan is even shown");
+    assert.deepEqual(web.seen, [], "nothing sent anywhere");
+    assert.ok(!existsSync(join(root, "etc/sd-runner-rack/install-manifest.json")), "nothing installed");
+  }
+  assert.deepEqual(enrollHostProblems(PERSON), []);
+  assert.deepEqual(enrollHostProblems({ ...PERSON, env: { CI: "" } }), [], "an empty variable isn't set");
+}));
+
+test("S7: with no probes passed, enroll reads the real process (this test runner: no TTY, not root) and refuses", () => withTmp(async (root) => {
+  const { d } = enrollDeps(root);
+  delete d.probes;
+  await assert.rejects(enroll(d, INPUT), EnrollRefused);
+}));

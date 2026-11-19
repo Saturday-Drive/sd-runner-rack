@@ -1,13 +1,29 @@
 /**
- * @sdrr/isolation: placeholder (milestone M2, M4).
+ * @sdrr/isolation: how a rack job is kept in its sandbox.
  *
- * Layer-1 network isolation (nftables `inet sdrr` for `sdrr0` / `sdrr-svc`), the hardened job-container spec, the rack Docker Engine settings, and the discovery self-test (`sdrr isolate --test`). Grows out of bench/isolation and bench/container/selftest.ts.
+ *   ruleset.ts   layer-1 nftables (`inet sdrr` + `bridge sdrr`): generator and strict verifier
+ *   container.ts the hardened job container: `docker run` args and their checker
+ *   engine.ts    the rack's own Docker Engine: daemon.json, systemd unit, networks
+ *   runtime.ts   gVisor / Kata only; runc refused everywhere
+ *   selftest.ts  the discovery self-test's input and the gate that clears a machine
+ *   printable.ts job text made safe for terminals and logs
  *
- * It imports the contract so the workspace wiring is exercised by CI from
- * day one; the real code replaces this file.
+ * probe/selftest.ts is the part that runs INSIDE the job container; it has
+ * no imports beyond Node so it can be mounted read-only and run as is.
+ *
+ * Pure functions only: nothing here touches the system. The agent
+ * (@sdrr/agent) runs the commands, through injectable interfaces.
  */
 
-import { RUNNER_GROUP_NAME } from "@sdrr/shared";
+export * from "./printable.ts";
+export * from "./runtime.ts";
+export * from "./ruleset.ts";
+export * from "./container.ts";
+export * from "./engine.ts";
+export * from "./selftest.ts";
 
-export const WORKSPACE = "@sdrr/isolation";
-export const RUNNER_GROUP = RUNNER_GROUP_NAME;
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** The probe directory, mounted read-only into self-test containers. */
+export const PROBE_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "probe");

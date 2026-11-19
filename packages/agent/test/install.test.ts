@@ -1,0 +1,423 @@
+/**
+ * The install / remove cycle against a fake Ubuntu host: a temp dir as the
+ * filesystem root and a fake Exec that answers dpkg-query, apt-get, curl,
+ * gpg, sysctl, systemctl, tar and docker with state that changes as the
+ * install runs. The properties that matter:
+ *   - remove returns the filesystem to EXACTLY its state before enroll;
+ *   - what the owner already had (packages, an apt repo, a sysctl value, a
+ *     masked target) is left alone, and never removed;
+ *   - a wrong key fingerprint or checksum aborts with nothing installed from it;
+ *   - an install that fails half-way is still exactly removable.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { PROBE_DIR } from "@sdrr/isolation";
+import { ChecksumMismatch, type InstallCtx } from "../src/install/ctx.ts";
+import { loadManifest } from "../src/install/manifest.ts";
+import { PINS, type Pins } from "../src/install/pins.ts";
+import { applyPlan, removeAll } from "../src/install/run.ts";
+import { INSTALL_STEPS, engineConfigProblems, type InstallInput } from "../src/install/steps.ts";
+import { spec } from "../../isolation/test/fixtures.ts";
+import type { Call } from "./helpers.ts";
+import { fakeExec, quietLog, withTmp } from "./helpers.ts";
+
+const GVISOR_BYTES = Buffer.from("fake gvisor tarball");
+const KATA_BYTES = Buffer.from("fake kata tarball");
+/** A fake armored key file holding these primary keys (the fake gpg reads the KEY lines). */
+const keyFile = (fprs: string[]) => `-----BEGIN PGP PUBLIC KEY BLOCK-----\n${fprs.map((p) => `KEY ${p}\n`).join("")}-----END PGP PUBLIC KEY BLOCK-----\n`;
+const OTHER_FPR = "0123456789ABCDEF0123456789ABCDEF01234567";
+const sha = (a: "sha256" | "sha512", b: Buffer) => createHash(a).update(b).digest("hex");
+const TEST_PINS: Pins = {
+  docker: { ...PINS.docker },
+  gvisor: { ...PINS.gvisor, sha512: sha("sha512", GVISOR_BYTES) },
+  kata: { ...PINS.kata, sha256: sha("sha256", KATA_BYTES) },
+};
+
+interface SysState {
+  installed: Set<string>;
+  forward: string;
+  masked: Set<string>;
+  enabled: Set<string>;
+  fingerprint: string;
+  /** Primary-key fingerprints in the key Docker's URL serves (default: [fingerprint]). */
+  downloadedKeys?: string[];
+  networks: Map<string, unknown>;
+  /** `docker info` of the started engine: runtimes TAB default. */
+  engineInfo?: string;
+  failOn?: (c: Call) => boolean;
+}
+
+/** A fake Ubuntu host. Files live under `root`; commands mutate `s`. */
+function fakeUbuntu(root: string, s: SysState) {
+  const r = (p: string) => (p.startsWith(root) ? p : join(root, p));
+  return fakeExec((c) => {
+    if (s.failOn?.(c)) return { code: 1, stderr: `injected failure: ${c.cmd} ${c.args.join(" ")}` };
+    const a = c.args;
+    switch (c.cmd) {
+      case "dpkg-query": return { stdout: s.installed.has(a[2]!) ? "install ok installed" : "unknown ok not-installed" };
+      case "dpkg": return { stdout: "amd64\n" };
+      case "apt-get":
+        if (a[0] === "install") for (const p of a.slice(3)) s.installed.add(p);
+        if (a[0] === "purge") for (const p of a.slice(2)) s.installed.delete(p);
+        return {};
+      case "curl": {
+        const out = a[a.indexOf("-o") + 1]!, url = a[a.length - 1]!;
+        // Like real curl without --create-dirs: the directory must exist.
+        if (!existsSync(dirname(out))) return { code: 23, stderr: `curl: (23) Failure writing output to destination: ${dirname(out)} doesn't exist` };
+        writeFileSync(out, url.includes("gvisor") ? GVISOR_BYTES : url.includes("kata") ? KATA_BYTES : keyFile(s.downloadedKeys ?? [s.fingerprint]));
+        return {};
+      }
+      case "gpg": {
+        // --show-keys of a fake key file: one pub + fpr (+ a sub key) per "KEY <fpr>" line.
+        const fprs = [...readFileSync(a[a.length - 1]!, "utf8").matchAll(/^KEY (\w+)$/gm)].map((m) => m[1]!);
+        return { stdout: fprs.map((p) => `pub:-:4096:1:${p.slice(-16)}:1487788586:::-:::escaESCA:\nfpr:::::::::${p}:\nuid:-::::1487788586::X::Docker Release (CE deb) <docker@docker.com>::::::::::0:\nsub:-:4096:1:7EA0A9C3F273FCD8:1487792064::::::s:\nfpr:::::::::D3306A018370199E527AE7997EA0A9C3F273FCD8:\n`).join("") };
+      }
+      case "sysctl":
+        if (a[0] === "-n") return { stdout: `${s.forward}\n` };
+        if (a[0] === "-w") s.forward = a[1]!.split("=")[1]!;
+        return {};
+      case "systemctl": {
+        if (a[0] === "is-enabled") return { stdout: s.masked.has(a[1]!) ? "masked\n" : "static\n" };
+        if (a[0] === "mask") s.masked.add(a[1]!);
+        if (a[0] === "unmask") s.masked.delete(a[1]!);
+        if (a[0] === "enable") for (const u of a.slice(2)) s.enabled.add(u);
+        if (a[0] === "disable") for (const u of a.slice(2)) s.enabled.delete(u);
+        return {};
+      }
+      case "tar": {
+        const dir = r(a[a.indexOf("-C") + 1]!);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, a.includes("--zstd") ? "kata-marker" : "runsc"), "bin");
+        return {};
+      }
+      case "docker": {
+        const d = a.slice(2);
+        if (d[0] === "info") {
+          if (s.engineInfo) return { stdout: s.engineInfo };
+          // Like dockerd: what daemon.json configures, plus the built-in runc.
+          const cfg = JSON.parse(readFileSync(r("/etc/sd-runner-rack/docker/daemon.json"), "utf8"));
+          return { stdout: `${JSON.stringify({ ...cfg.runtimes, runc: { path: "runc" } })}\t${JSON.stringify(cfg["default-runtime"])}\n` };
+        }
+        if (d[0] === "network" && d[1] === "inspect") {
+          const n = s.networks.get(d[2]!);
+          return n ? { stdout: JSON.stringify([n]) } : { code: 1 };
+        }
+        if (d[0] === "network" && d[1] === "create") {
+          const name = d[d.length - 1]!, subnet = d[d.indexOf("--subnet") + 1]!;
+          s.networks.set(name, { Driver: "bridge", EnableIPv6: false, Options: { "com.docker.network.bridge.name": name, "com.docker.network.bridge.enable_icc": "false" }, IPAM: { Config: [{ Subnet: subnet }] } });
+          return {};
+        }
+        if (d[0] === "pull") return {};
+        return { code: 1, stderr: `unexpected docker ${d.join(" ")}` };
+      }
+      case "sshd": return {};
+      default: return { code: 127, stderr: `unexpected command ${c.cmd}` };
+    }
+  });
+}
+
+/** Every file under root (relative path -> sha256), for exact before/after comparison. */
+function snapshotTree(root: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) { out[`${relative(root, p)}/`] = "dir"; walk(p); }
+      else out[relative(root, p)] = e.isSymbolicLink() ? "link" : createHash("sha256").update(readFileSync(p)).digest("hex");
+    }
+  };
+  walk(root);
+  return out;
+}
+
+/** A minimal Ubuntu: os-release, apt dirs, a home with an SSH key, sshd present. */
+function seedHost(root: string, extra: (root: string) => void = () => undefined) {
+  for (const d of ["etc/apt/sources.list.d", "etc/apt/apt.conf.d", "etc/apt/keyrings", "etc/systemd/system", "etc/sysctl.d", "etc/ssh/sshd_config.d", "home/nico/.ssh", "usr/sbin", "opt", "var/lib", "run"]) mkdirSync(join(root, d), { recursive: true });
+  writeFileSync(join(root, "etc/os-release"), 'NAME="Ubuntu"\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\n');
+  writeFileSync(join(root, "home/nico/.ssh/authorized_keys"), "ssh-ed25519 AAAA nico\n");
+  writeFileSync(join(root, "usr/sbin/sshd"), "");
+  writeFileSync(join(root, "etc/apt/apt.conf.d/20auto-upgrades"), 'APT::Periodic::Update-Package-Lists "0";\n');
+  extra(root);
+}
+
+const INPUT = (runtime: InstallInput["runtime"] = "gvisor"): InstallInput => ({
+  runtime, spec: spec(), agentConfigJson: '{"fake":"config"}\n', images: [`ghcr.io/saturday-drive/sdrr-base@sha256:${"b".repeat(64)}`],
+  probeSource: PROBE_DIR, agentExecStart: "/usr/bin/node /opt/sdrr/agent/main.ts",
+});
+
+const state = (over: Partial<SysState> = {}): SysState => ({
+  installed: new Set(["curl"]), forward: "0", masked: new Set(["hibernate.target"]), enabled: new Set(), fingerprint: PINS.docker.fingerprint, networks: new Map(), ...over,
+});
+
+const ctxFor = (root: string, s: SysState): InstallCtx => ({ exec: fakeUbuntu(root, s), root, log: quietLog(), now: () => new Date("2026-11-19T10:00:00Z"), pins: TEST_PINS });
+const MANIFEST = "/etc/sd-runner-rack/install-manifest.json";
+
+test("install then remove leaves the filesystem exactly as it was, and puts system state back", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state();
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  // Spot checks of what got installed.
+  assert.equal(statSync(join(root, "etc/sd-runner-rack/docker/daemon.json")).mode & 0o777, 0o600);
+  assert.equal(statSync(join(root, "etc/sd-runner-rack/sdrr.nft")).mode & 0o777, 0o600);
+  assert.match(readFileSync(join(root, "etc/apt/sources.list.d/sdrr-docker.sources"), "utf8"), /Suites: resolute[\s\S]*Signed-By: \/etc\/apt\/keyrings\/sdrr-docker\.asc/);
+  assert.ok(readFileSync(join(root, "etc/ssh/sshd_config.d/90-sdrr.conf"), "utf8").includes("PasswordAuthentication no"));
+  assert.ok(s.installed.has("docker-ce") && s.installed.has("nftables"));
+  assert.equal(s.forward, "1");
+  assert.ok(s.masked.has("sleep.target") && s.enabled.has("sdrr-docker.service") && s.enabled.has("sdrr-agent.service") && s.enabled.has("sdrr-nft.service"));
+  assert.deepEqual([...s.networks.keys()].sort(), ["sdrr-svc", "sdrr0"]);
+  assert.ok(readFileSync(join(root, "opt/sdrr/probe/selftest.ts"), "utf8").includes("discovery self-test"));
+
+  const r = await removeAll(ctx, MANIFEST);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(snapshotTree(root), before, "every file and directory is back to its pre-install state");
+  assert.ok(!s.installed.has("docker-ce") && !s.installed.has("nftables"), "packages we added are purged");
+  assert.ok(s.installed.has("curl"), "a package the owner already had stays");
+  assert.equal(s.forward, "0", "the sysctl is back to its previous value");
+  assert.ok(s.masked.has("hibernate.target"), "a target the owner had masked stays masked");
+  assert.ok(!s.masked.has("sleep.target"));
+  assert.equal(s.enabled.size, 0);
+  // Calling remove again is harmless.
+  assert.deepEqual(await removeAll(ctx, MANIFEST), { undone: 0, errors: [] });
+}));
+
+test("an owner's own Docker repo and packages are used, not replaced, and survive remove", () => withTmp(async (root) => {
+  seedHost(root, (r) => {
+    writeFileSync(join(r, "etc/apt/keyrings/docker.asc"), keyFile([PINS.docker.fingerprint]));
+    writeFileSync(join(r, "etc/apt/sources.list.d/docker.sources"), "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: resolute\nComponents: stable\nSigned-By: /etc/apt/keyrings/docker.asc\n");
+  });
+  const s = state({ installed: new Set(["curl", "docker-ce", "docker-ce-cli", "containerd.io", "nftables", "gnupg", "bzip2", "unattended-upgrades"]) });
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.ok(!readdirSync(join(root, "etc/apt/sources.list.d")).includes("sdrr-docker.sources"));
+  const calls = (ctx.exec as ReturnType<typeof fakeExec>).calls;
+  assert.ok(!calls.some((c) => c.cmd === "apt-get" && c.args[0] === "install"), "nothing to install");
+  assert.ok(!calls.some((c) => c.cmd === "systemctl" && c.args.includes("docker.service")), "the owner's Docker service is left alone");
+  await removeAll(ctx, MANIFEST);
+  assert.ok(s.installed.has("docker-ce"), "never purged: it was the owner's");
+  assert.ok(readdirSync(join(root, "etc/apt/sources.list.d")).includes("docker.sources"));
+}));
+
+test("a wrong Docker key fingerprint aborts before the key is trusted; remove undoes the steps before it", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state({ fingerprint: "0000000000000000000000000000000000000000" });
+  const ctx = ctxFor(root, s);
+  await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /fingerprint is 0000.*refusing it/);
+  assert.ok(!readdirSync(join(root, "etc/apt/keyrings")).includes("sdrr-docker.asc"));
+  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["dirs"]);
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before);
+}));
+
+test("a checksum mismatch deletes the download and installs nothing from it", () => withTmp(async (root) => {
+  seedHost(root);
+  const s = state();
+  const ctx = { ...ctxFor(root, s), pins: { ...TEST_PINS, gvisor: { ...TEST_PINS.gvisor, sha512: "f".repeat(128) } } };
+  await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), (e: unknown) => e instanceof ChecksumMismatch);
+  assert.ok(!readdirSync(join(root, "opt/sdrr/runtimes")).some((n) => n.startsWith("gvisor")), "no runtime dir");
+  assert.deepEqual(readdirSync(join(root, "opt/sdrr/runtimes/.dl")), [], "the bad download is gone");
+  assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step), ["dirs", "docker-apt-repo", "packages"]);
+}));
+
+test("a failure half-way, then a re-run continues; remove after a partial install is exact", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state({ failOn: (c) => c.cmd === "systemctl" && c.args.join(" ") === "enable --now sdrr-docker.service" });
+  const ctx = ctxFor(root, s);
+  await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /sdrr-docker\.service failed/);
+  const done = loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step);
+  assert.deepEqual(done, ["dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft", "engine:partial"], "the engine's partial changes are recorded");
+  // Fixed: the re-run skips what's done and finishes.
+  s.failOn = undefined;
+  const m = await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.equal(m.entries.length, INSTALL_STEPS.length + 1, "every step, plus the recorded partial engine step");
+  assert.equal((ctx.exec as ReturnType<typeof fakeExec>).calls.filter((c) => c.cmd === "apt-get" && c.args[0] === "install").length, 1, "packages installed once");
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before);
+}));
+
+test("Kata: needs /dev/kvm, verifies its own checksum, never takes over an existing /opt/kata", () => withTmp(async (root) => {
+  seedHost(root);
+  const s = state();
+  await assert.rejects(applyPlan(ctxFor(root, s), INSTALL_STEPS, INPUT("kata-clh"), MANIFEST), /needs \/dev\/kvm/);
+}));
+
+test("remove stops each unit first, then deletes its file, then reloads systemd", () => withTmp(async (root) => {
+  seedHost(root);
+  const ctx = ctxFor(root, state());
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  const exec = ctx.exec as ReturnType<typeof fakeExec>;
+  const start = exec.calls.length;
+  const unitFile = (u: string) => join(root, "etc/systemd/system", u);
+  const seen: string[] = [];
+  const inner = exec.run.bind(exec);
+  exec.run = async (cmd, args, opts) => {
+    if (cmd === "systemctl") seen.push(`${args.join(" ")} [${["sdrr-agent.service", "sdrr-docker.service", "sdrr-nft.service"].map((u) => (statSync(unitFile(u), { throwIfNoEntry: false }) ? "1" : "0")).join("")}]`);
+    return inner(cmd, args, opts);
+  };
+  await removeAll(ctx, MANIFEST);
+  assert.ok(exec.calls.length > start);
+  const disables = seen.filter((l) => l.startsWith("disable --now"));
+  assert.deepEqual(disables.map((l) => l.split(" ")[2]), ["sdrr-agent.service", "sdrr-docker.service", "sdrr-nft.service"], "agent first, engine next, rules last");
+  // Each reload happens after the unit file it follows is gone: agent's reload sees [0..], etc.
+  const reloads = seen.filter((l) => l.startsWith("daemon-reload"));
+  assert.deepEqual(reloads, ["daemon-reload [011]", "daemon-reload [001]", "daemon-reload [000]"]);
+}));
+
+test("Kata with KVM installs and links /opt/kata; a foreign /opt/kata is refused", () => withTmp(async (root) => {
+  seedHost(root, (r) => { mkdirSync(join(r, "dev"), { recursive: true }); writeFileSync(join(r, "dev/kvm"), ""); });
+  const before = snapshotTree(root);
+  const s = state();
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT("kata-qemu"), MANIFEST);
+  assert.ok(s.installed.has("zstd"));
+  assert.match(readFileSync(join(root, "etc/sd-runner-rack/docker/daemon.json"), "utf8"), /"default-runtime": "kata-qemu"/);
+  await removeAll(ctx, MANIFEST);
+  assert.deepEqual(snapshotTree(root), before);
+
+  seedHost(root, (r) => mkdirSync(join(r, "opt/kata"), { recursive: true }));
+  await assert.rejects(applyPlan(ctxFor(root, state()), INSTALL_STEPS, INPUT("kata-qemu"), MANIFEST), /\/opt\/kata exists and isn't ours/);
+}));
+
+test("SSH hardening is skipped when no account has a key (it would lock the owner out)", () => withTmp(async (root) => {
+  seedHost(root, (r) => writeFileSync(join(r, "home/nico/.ssh/authorized_keys"), ""));
+  const ctx = ctxFor(root, state());
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.ok(!readdirSync(join(root, "etc/ssh/sshd_config.d")).includes("90-sdrr.conf"));
+  assert.ok((ctx.log as ReturnType<typeof quietLog>).lines.some((l) => /no account has authorized_keys/.test(l)));
+}));
+
+test("remove refuses to delete anything outside sdrr's own paths, even from a tampered manifest", () => withTmp(async (root) => {
+  seedHost(root);
+  mkdirSync(join(root, "etc/sd-runner-rack"), { recursive: true });
+  writeFileSync(join(root, MANIFEST), JSON.stringify({ schema: 1, tool: "sdrr", created_at: "x", entries: [{ step: "evil", title: "evil", at: "x", undo: [{ op: "rm-tree", path: "/home" }] }] }));
+  const r = await removeAll(ctxFor(root, state()), MANIFEST);
+  assert.match(r.errors[0]!, /refusing to remove \/home: not an sdrr path/);
+  assert.ok(readdirSync(join(root, "home")).includes("nico"));
+}));
+
+test("S6: an engine that comes up with runc as default (or without the rack runtime) stops enroll; remove still undoes all of it", () => withTmp(async (root) => {
+  for (const info of ['{"runsc":{},"runc":{}}\t"runc"\n', '{"runc":{}}\t"runc"\n', '{"runc":{},"runsc":{}}\t"kata-qemu"\n']) {
+    seedHost(root);
+    const before = snapshotTree(root);
+    const s = state({ engineInfo: info });
+    const ctx = ctxFor(root, s);
+    await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /the rack engine came up unsafe/);
+    const m = loadManifest(join(root, MANIFEST))!;
+    assert.ok(!m.entries.some((e) => e.step === "agent" || e.step === "engine"), "the engine step isn't done; the agent never installed");
+    assert.ok(m.entries.some((e) => e.step === "engine:partial"));
+    assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+    assert.deepEqual(snapshotTree(root), before, "remove after the failed engine step is exact");
+    assert.ok(!s.enabled.has("sdrr-docker.service"), "the engine unit is disabled again");
+  }
+}));
+
+test("S6: daemon.json is checked as written: missing, junk, runc default or the wrong runtime are refused", () => {
+  const good = JSON.stringify({ hosts: ["unix:///run/sdrr/docker.sock"], group: "root", "data-root": "/var/lib/sdrr/docker", bridge: "none", iptables: false, ip6tables: false, "ip-masq": false, ipv6: false, icc: false, "no-new-privileges": true, "containerd-namespace": "sdrr", "default-runtime": "runsc", runtimes: { runsc: { path: "/x" } } });
+  assert.deepEqual(engineConfigProblems(good, "gvisor"), []);
+  assert.deepEqual(engineConfigProblems(null, "gvisor"), ["daemon.json is missing"]);
+  assert.deepEqual(engineConfigProblems("{nope", "gvisor"), ["daemon.json is not valid JSON"]);
+  assert.ok(engineConfigProblems(good, "kata-qemu").some((p) => /default-runtime must be the configured kata-qemu/.test(p)));
+  assert.ok(engineConfigProblems(good.replace('"default-runtime":"runsc"', '"default-runtime":"runc"'), "gvisor").some((p) => /default-runtime/.test(p)));
+  assert.deepEqual(engineConfigProblems("[]", "gvisor"), ["daemon.json is not a JSON object"]);
+});
+
+// ---------------------------------------------------------------- an owner's existing Docker source must be pinned too
+
+const OWNER_LIST = (opts: string) => `deb [arch=amd64${opts}] https://download.docker.com/linux/ubuntu resolute stable\n`;
+
+test("existing Docker source: used only if signed by a keyring holding exactly Docker's pinned key (negative cases)", () => withTmp(async (root) => {
+  const cases: Array<[string, string, string | null, RegExp | null]> = [
+    // [file name, file content, owner keyring content (null = none), expected refusal]
+    ["docker.list", OWNER_LIST(" signed-by=/etc/apt/keyrings/docker.gpg"), keyFile([PINS.docker.fingerprint]), null],
+    ["docker.list", OWNER_LIST(" signed-by=/etc/apt/keyrings/docker.gpg"), keyFile([OTHER_FPR]), /keyring isn't Docker's pinned key alone .*fingerprint is 0123456789ABCDEF/],
+    ["docker.list", OWNER_LIST(""), null, /has no signed-by, so apt trusts it with every key in the global keyring/],
+    ["docker.list", OWNER_LIST(" signed-by=/etc/apt/keyrings/docker.gpg"), keyFile([PINS.docker.fingerprint, OTHER_FPR]), /holds 2 public keys; exactly one/],
+    ["docker.list", OWNER_LIST(" signed-by=/etc/apt/keyrings/missing.gpg"), null, /missing\.gpg doesn't exist/],
+    ["docker.sources", "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: resolute\n", null, /has no signed-by/],
+    ["docker.sources", "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSigned-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n", null, /inline key/],
+  ];
+  for (const [name, content, keyring, refused] of cases) {
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root);
+    seedHost(root, (r) => {
+      writeFileSync(join(r, "etc/apt/sources.list.d", name), content);
+      if (keyring) writeFileSync(join(r, "etc/apt/keyrings/docker.gpg"), keyring);
+    });
+    const before = snapshotTree(root);
+    const s = state();
+    const ctx = ctxFor(root, s);
+    if (!refused) {
+      await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+      assert.ok(!readdirSync(join(root, "etc/apt/sources.list.d")).includes("sdrr-docker.sources"), "the owner's pinned source is used as is");
+      await removeAll(ctx, MANIFEST);
+      assert.equal(readFileSync(join(root, "etc/apt/sources.list.d", name), "utf8"), content, "never removed or changed");
+      continue;
+    }
+    await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), (e: unknown) => refused.test((e as Error).message) && /won't change your file/.test((e as Error).message), `${name}: ${content}`);
+    assert.equal(readFileSync(join(root, "etc/apt/sources.list.d", name), "utf8"), content, "the owner's file is untouched");
+    assert.ok(!(ctx.exec as ReturnType<typeof fakeExec>).calls.some((c) => c.cmd === "apt-get" && c.args[0] === "install"), "nothing installed from it");
+    assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+    assert.deepEqual(snapshotTree(root), before);
+  }
+}));
+
+test("Docker's downloaded key must hold exactly ONE key with the pinned fingerprint (two keys refused)", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const ctx = ctxFor(root, state({ downloadedKeys: [PINS.docker.fingerprint, OTHER_FPR] }));
+  await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /holds 2 public keys; exactly one.*refusing it/);
+  assert.ok(!readdirSync(join(root, "etc/apt/keyrings")).includes("sdrr-docker.asc"));
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before);
+  // The extra key FIRST, the pinned one second: still refused (the old check read only the first fpr).
+  const ctx2 = ctxFor(root, state({ downloadedKeys: [OTHER_FPR, PINS.docker.fingerprint] }));
+  await assert.rejects(applyPlan(ctx2, INSTALL_STEPS, INPUT(), MANIFEST), /holds 2 public keys/);
+}));
+
+test("no /etc/apt/keyrings before enroll: enroll creates it and remove takes it back (only if empty)", () => withTmp(async (root) => {
+  seedHost(root, (r) => rmSync(join(r, "etc/apt/keyrings"), { recursive: true }));
+  const before = snapshotTree(root);
+  const ctx = ctxFor(root, state());
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.ok(existsSync(join(root, "etc/apt/keyrings/sdrr-docker.asc")));
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before, "the keyrings dir we made is gone again");
+  // Something else put a key there meanwhile: the dir stays.
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  writeFileSync(join(root, "etc/apt/keyrings/someone-else.gpg"), "x");
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.ok(existsSync(join(root, "etc/apt/keyrings/someone-else.gpg")));
+}));
+
+test("remove runs apt-get update AFTER the Docker source is gone", () => withTmp(async (root) => {
+  seedHost(root);
+  const ctx = ctxFor(root, state());
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  const exec = ctx.exec as ReturnType<typeof fakeExec>;
+  const inner = exec.run.bind(exec);
+  const seen: boolean[] = [];
+  exec.run = async (cmd, args, opts) => {
+    if (cmd === "apt-get" && args[0] === "update") seen.push(existsSync(join(root, "etc/apt/sources.list.d/sdrr-docker.sources")));
+    return inner(cmd, args, opts);
+  };
+  await removeAll(ctx, MANIFEST);
+  assert.deepEqual(seen, [false], "one update, with the source already removed");
+}));
+
+test("remove also takes back the agent's world-readable status dir", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const ctx = ctxFor(root, state());
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  mkdirSync(join(root, "run/sdrr-status"), { recursive: true });
+  writeFileSync(join(root, "run/sdrr-status/status.json"), "{}");
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before);
+}));
