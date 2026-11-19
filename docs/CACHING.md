@@ -75,7 +75,7 @@ Spike questions:
 ### DNS cache 🔶
 A small caching resolver (Unbound) on `sdrr-svc`. It's the **only** DNS server jobs can reach, and it forwards only to Quad9 and Cloudflare's malware-blocking resolver. Each fresh container would otherwise start with an empty DNS cache and repeat the same lookups (registry, GitHub, CDN) every job. Safety: jobs can only query it, never add records (C1). It validates DNSSEC where available, refuses private and LAN answers (including IPv6 forms that embed an IPv4 address: 6to4 and NAT64), and is hardened like the mirrors (C7). `sdrr cache purge` flushes it.
 
-🔶 Tested only in Docker on a dev machine, not yet on a rack host: `packages/mirrors/test/runtime.test.ts` runs the generated config in the pinned image on an internal network (mirror names answer, LAN names don't, private and 6to4/NAT64 answers from an upstream are dropped). DNS-over-TLS to the real upstreams and DNSSEC failures (`SERVFAIL` for a broken signature) need the internet, so they're checked on s5 ([manual checklist](manual-checklist/m5.md)).
+🔶 Tested only in Docker on a dev machine, not yet on a rack host: `packages/mirrors/test/runtime.test.ts` runs the generated config in the pinned image on an internal network (mirror names answer, LAN names don't, private and 6to4/NAT64 answers from an upstream are dropped). DNS-over-TLS to the real upstreams and DNSSEC failures (`SERVFAIL` for a broken signature) need the internet, so they're checked on s5 ([manual checklist](MANUAL-CHECKLIST.md#step-10-dns-cache-checks), step 10).
 
 ### 5. Git checkout ✅
 Use the default shallow clone (`fetch-depth: 1`). A local git mirror would need repo credentials on the host, so it's deferred (v2 at the earliest).

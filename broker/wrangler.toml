@@ -1,6 +1,6 @@
 # The rack broker on Cloudflare Workers (docs/ARCHITECTURE.md, option A).
 # No secrets in this file. Secrets are set by a person with `wrangler secret put`
-# (docs/manual-checklist/m3.md): GITHUB_APP_PRIVATE_KEY, ALERT_WEBHOOK_URL.
+# (docs/MANUAL-CHECKLIST.md step 4): GITHUB_APP_PRIVATE_KEY, ALERT_WEBHOOK_URL.
 # Deploy only from `main` (ADMIN-SETUP §6).
 
 name = "sdrr-broker"
@@ -33,6 +33,6 @@ MAX_RACK_RUNNERS = "50"
 
 # Off for v1 (fail safe): Workers Logs would record request metadata for
 # every call, and requests carry user tokens and machine signatures. Turn it
-# on only after the 🔶 check in docs/manual-checklist/m3.md §5.
+# on only after the 🔶 check in docs/MANUAL-CHECKLIST.md step 4.4.
 [observability]
 enabled = false
