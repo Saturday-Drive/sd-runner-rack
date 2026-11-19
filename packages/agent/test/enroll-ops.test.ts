@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FetchLike } from "../src/broker.ts";
-import { BrokerClient } from "../src/broker.ts";
+import { BrokerClient, BrokerError } from "../src/broker.ts";
 import { Docker } from "../src/docker.ts";
 import { EnrollRefused, enroll, enrollHostProblems, githubDeviceFlow, type EnrollDeps, type EnrollProbes } from "../src/enroll.ts";
 import type { InstallCtx } from "../src/install/ctx.ts";
 import { loadManifest } from "../src/install/manifest.ts";
 import { removeAll } from "../src/install/run.ts";
 import type { Step } from "../src/install/steps.ts";
+import { mirrorCatalog, volumeName } from "@sdrr/mirrors";
+import { mirrorOptions } from "../src/mirrors.ts";
 import { cachePurge, isolateTest, pauseMachine, removeMachine, resumeMachine, status } from "../src/ops.ts";
 import { pathsUnder, writeStatus } from "../src/state.ts";
 import { spec } from "../../isolation/test/fixtures.ts";
@@ -44,6 +46,27 @@ test("device flow: waits, slows down on request, returns the token; denial and e
   assert.equal(seen[1]!.body.grant_type, "urn:ietf:params:oauth:grant-type:device_code");
   await assert.rejects(githubDeviceFlow("x", webFake({ token: [{ error: "access_denied" }] }).f, () => undefined, async () => undefined), EnrollRefused);
   await assert.rejects(githubDeviceFlow("x", webFake({ token: [{ error: "expired_token" }] }).f, () => undefined, async () => undefined), /expired/);
+});
+
+test("every outbound request says redirect: manual, and a 3xx is an error, never followed (device flow and broker)", async () => {
+  // Record the init of every call.
+  const inits: Array<{ url: string; redirect: unknown }> = [];
+  const { f } = webFake();
+  const spy: FetchLike = async (url, init) => { inits.push({ url, redirect: init.redirect }); return f(url, init); };
+  await githubDeviceFlow("Iv1.abc123", spy, () => undefined, async () => undefined);
+  const key = await import("@sdrr/shared").then((s) => s.generateMachineKey());
+  const b = new BrokerClient({ baseUrl: "https://broker.example.org", fetch: spy, identity: { machineId: "abcdefghij", privateKey: key.privateKey } });
+  await b.revokeSelf("test");
+  assert.ok(inits.length >= 4);
+  for (const i of inits) assert.equal(i.redirect, "manual", i.url);
+  // A redirect from GitHub: refused before the body is used, and no further request goes out.
+  const hops: string[] = [];
+  const redirecting: FetchLike = async (url) => { hops.push(url); return { status: 302, text: async () => JSON.stringify({ device_code: "dc", user_code: "X", verification_uri: "https://evil.example" }) }; };
+  await assert.rejects(githubDeviceFlow("x", redirecting, () => assert.fail("no code shown from a redirect"), async () => undefined), /redirect \(HTTP 302\): not followed/);
+  assert.deepEqual(hops, ["https://github.com/login/device/code"]);
+  // From the broker too (even with a body that would validate).
+  const rb = new BrokerClient({ baseUrl: "https://broker.example.org", fetch: async () => ({ status: 307, text: async () => JSON.stringify({ machine_id: "abcdefghij", status: "revoked", runners_deleted: 0 }) }), identity: { machineId: "abcdefghij", privateKey: key.privateKey } });
+  await assert.rejects(rb.revokeSelf("x"), (e: unknown) => e instanceof BrokerError && e.status === 307 && /not followed/.test(e.message));
 });
 
 /** A person at a terminal, as root, outside CI. */
@@ -123,19 +146,29 @@ test("isolate --test: rules first, then the full self-test; either failing fails
   assert.deepEqual(await isolateTest(async () => ok, async () => ({ ok: false, problems: ["check arp_table failed"] })), { ok: false, problems: ["self-test: check arp_table failed"] });
 });
 
-test("cache purge wipes only mirror data dirs and restarts each mirror", () => withTmp(async (root) => {
-  mkdirSync(join(root, "var/lib/sdrr/mirrors/verdaccio"), { recursive: true });
-  writeFileSync(join(root, "var/lib/sdrr/mirrors/verdaccio/pkg.tgz"), "cached");
-  const exec = fakeExec();
-  const ctx: InstallCtx = { exec, root, log: quietLog(), now: () => new Date() };
-  const errors = await cachePurge(new Docker(exec), ctx, [
-    { name: "verdaccio", container: "sdrr-mirror-verdaccio", dataDir: "/var/lib/sdrr/mirrors/verdaccio" },
-    { name: "evil", container: "x", dataDir: "/home/nico" },
-  ]);
-  assert.deepEqual(errors, ["evil: refusing to wipe /home/nico"]);
-  assert.ok(!existsSync(join(root, "var/lib/sdrr/mirrors/verdaccio/pkg.tgz")) && existsSync(join(root, "var/lib/sdrr/mirrors/verdaccio")));
-  assert.deepEqual(exec.calls.map((c) => c.args.slice(2).join(" ")), ["stop sdrr-mirror-verdaccio", "start sdrr-mirror-verdaccio"]);
-}));
+test("cache purge removes each mirror's Docker volume (the mirrors package's plan) and restarts what may run; no host dir is touched", async () => {
+  const pinned = mirrorCatalog().map((m) => ({ ...m, image: { ...m.image, digest: `sha256:${"d".repeat(64)}` } }));
+  // A mirror never started: stop/rm say "No such container", which is fine.
+  const exec = fakeExec((c) => (c.args[2] === "stop" || c.args[2] === "rm" ? { code: 1, stderr: "Error: No such container: x" } : undefined));
+  assert.deepEqual(await cachePurge(new Docker(exec), pinned, mirrorOptions("gvisor")), []);
+  const calls = exec.calls.map((c) => c.args.slice(2));
+  assert.ok(exec.calls.every((c) => c.cmd === "docker"), "only the rack engine: no rm of /var/lib/sdrr/mirrors/<name>");
+  for (const m of pinned) assert.ok(calls.some((a) => a.join(" ") === `volume rm -f ${volumeName(m)}`), m.name);
+  // Every volume gone before any start; only runnable mirrors start (dns, npm, pypi here: apt/cache are off).
+  const firstRun = calls.findIndex((a) => a[0] === "run");
+  assert.ok(calls.findLastIndex((a) => a[0] === "volume") < firstRun);
+  assert.deepEqual(calls.filter((a) => a[0] === "run").map((a) => a[a.indexOf("--name") + 1]), ["sdrr-mirror-dns", "sdrr-mirror-npm", "sdrr-mirror-pypi"]);
+  // Failures are reported per mirror (negative cases).
+  const busy = fakeExec((c) => (c.args[2] === "volume" && c.args.at(-1) === "sdrr-mirror-npm-data" ? { code: 1, stderr: "volume is in use" } : undefined));
+  assert.deepEqual(await cachePurge(new Docker(busy), pinned, mirrorOptions("gvisor")), ["npm: rm-volume failed: volume is in use"]);
+  const noStart = fakeExec((c) => (c.args[2] === "run" && c.args.includes("sdrr-mirror-pypi") ? { code: 125, stderr: "boom" } : undefined));
+  assert.deepEqual(await cachePurge(new Docker(noStart), pinned, mirrorOptions("gvisor")), ["pypi: start failed: boom"]);
+  // A plan that can't be built (runc) runs nothing.
+  const none = fakeExec();
+  const e = await cachePurge(new Docker(none), pinned, (m) => ({ ...mirrorOptions("gvisor")(m), runtime: "runc" }));
+  assert.match(e[0]!, /purge plan: .*never allowed/);
+  assert.equal(none.calls.length, 0);
+});
 
 test("remove: revokes with the broker, stops the agent, undoes the manifest; an unreachable broker doesn't stop the cleanup", () => withTmp(async (root) => {
   const { d } = enrollDeps(root);

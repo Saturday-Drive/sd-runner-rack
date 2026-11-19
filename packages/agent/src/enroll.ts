@@ -19,7 +19,7 @@
 
 import { RUNNER_GROUP_NAME, generateMachineKey, type EnrollStartRequest } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
-import { BrokerClient, enrollmentProof, type FetchLike } from "./broker.ts";
+import { BrokerClient, enrollmentProof, isRedirect, type FetchLike } from "./broker.ts";
 import { fsx, type InstallCtx } from "./install/ctx.ts";
 import { applyPlan, recordStep } from "./install/run.ts";
 import { agentStep, INSTALL_STEPS, type InstallInput, type Step } from "./install/steps.ts";
@@ -38,7 +38,9 @@ export interface DeviceCode { user_code: string; verification_uri: string; expir
 export async function githubDeviceFlow(clientId: string, fetch: FetchLike, show: (c: DeviceCode) => void,
   sleep: (ms: number) => Promise<void>, now: () => number = Date.now): Promise<string> {
   const post = async (url: string, body: Record<string, string>) => {
-    const r = await fetch(url, { method: "POST", headers: { "accept": "application/json", "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await fetch(url, { method: "POST", headers: { "accept": "application/json", "content-type": "application/json" }, body: JSON.stringify(body), redirect: "manual" });
+    // A redirect is never followed: the next hop would get the device code (or, later, the token).
+    if (isRedirect(r.status)) throw new Error(`GitHub answered ${url} with a redirect (HTTP ${r.status}): not followed`);
     try { return JSON.parse(await r.text()) as Record<string, unknown>; } catch { throw new Error(`GitHub returned non-JSON (HTTP ${r.status})`); }
   };
   const code = await post("https://github.com/login/device/code", { client_id: clientId });

@@ -18,7 +18,16 @@ import {
   logsResponse, revokeResponse, signRequest, toBase64Url, utf8,
 } from "@sdrr/shared";
 
-export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }) => Promise<{ status: number; text(): Promise<string> }>;
+/**
+ * Every outbound request of the agent goes through this shape, and it says
+ * `redirect: "manual"` (required by the type): a 3xx is an answer we treat
+ * as an error, never a hop to wherever the Location points (another host
+ * would get the signed request or the GitHub user token).
+ */
+export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal; redirect: "manual" }) => Promise<{ status: number; text(): Promise<string> }>;
+
+/** True for a redirect status: never followed, always an error. */
+export const isRedirect = (status: number) => status >= 300 && status <= 399;
 
 export class BrokerError extends Error {
   readonly status: number;
@@ -61,8 +70,9 @@ export class BrokerClient {
       headers["authorization"] = `Bearer ${auth.bearer}`;
     }
     const res = await this.fetch(this.baseUrl + path, {
-      method, headers, body: body === undefined ? undefined : text, signal: AbortSignal.timeout(this.timeoutMs),
+      method, headers, body: body === undefined ? undefined : text, signal: AbortSignal.timeout(this.timeoutMs), redirect: "manual",
     });
+    if (isRedirect(res.status)) throw new BrokerError(res.status, "http_error", `the broker answered with a redirect (HTTP ${res.status}): not followed`);
     const raw = await res.text();
     if (raw.length > MAX_RESPONSE) throw new BrokerError(res.status, "response_too_large", `${raw.length} bytes`);
     let json: unknown;

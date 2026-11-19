@@ -5,10 +5,11 @@
  */
 
 import { printable } from "@sdrr/isolation";
+import { containerName, purgePlan, runPurge, volumeName, type MirrorRunOptions, type MirrorSpec, type PurgeStep } from "@sdrr/mirrors";
 import type { BrokerClient } from "./broker.ts";
 import type { CheckResult } from "./checks.ts";
 import type { Docker } from "./docker.ts";
-import { fsx, type InstallCtx } from "./install/ctx.ts";
+import type { InstallCtx } from "./install/ctx.ts";
 import { loadManifest } from "./install/manifest.ts";
 import { removeAll } from "./install/run.ts";
 import { AGENT_UNIT } from "./install/steps.ts";
@@ -48,25 +49,24 @@ export async function isolateTest(rules: () => Promise<CheckResult>, selftest: (
   return { ok: s.ok, problems: s.problems.map((p) => `self-test: ${p}`) };
 }
 
-export interface MirrorUnit { name: string; container: string; dataDir: string }
-
 /**
- * `sudo sdrr cache purge` (CACHING C9): stop every mirror, wipe its data,
- * start it again empty; the DNS cache is one of them (its data is in memory,
- * so a restart flushes it). Mirrors themselves come from M5.
+ * `sudo sdrr cache purge` (CACHING C9): one source of truth with the
+ * mirrors package (purgePlan): stop every mirror, remove its container and
+ * its Docker volume (`sdrr-mirror-<name>-data`, where M5 mirrors keep their
+ * data), then start each one that may run again, fresh and empty. The DNS
+ * cache is one of them (its data is in memory, so a restart flushes it).
+ * The agent's quota watchdog uses the same plan.
+ *
+ * Returns one "<mirror>: <step> failed: <why>" per failure ([] = all done).
+ * Missing containers and volumes are fine (a mirror never started).
  */
-export async function cachePurge(docker: Docker, ctx: InstallCtx, mirrors: MirrorUnit[]): Promise<string[]> {
-  const errors: string[] = [];
-  for (const m of mirrors) {
-    if (!/^\/var\/lib\/sdrr\/mirrors\/[a-z][a-z0-9-]*$/.test(m.dataDir)) { errors.push(`${m.name}: refusing to wipe ${m.dataDir}`); continue; }
-    const stop = await docker.raw(["stop", m.container]);
-    if (stop.code !== 0) errors.push(`${m.name}: stop failed: ${stop.stderr.trim()}`);
-    fsx.rmTree(ctx, m.dataDir);
-    fsx.mkdir(ctx, m.dataDir, 0o700);
-    const start = await docker.raw(["start", m.container]);
-    if (start.code !== 0) errors.push(`${m.name}: start failed: ${start.stderr.trim()}`);
-  }
-  return errors;
+export async function cachePurge(docker: Docker, mirrors: readonly MirrorSpec[], options: (m: MirrorSpec) => MirrorRunOptions): Promise<string[]> {
+  let plan: PurgeStep[];
+  try { plan = purgePlan([...mirrors], options); } catch (e) { return [`purge plan: ${printable(String((e as Error).message ?? e), 300)}`]; }
+  const r = await runPurge(plan, (args) => docker.raw(args, 300_000));
+  const mirrorOf = (s: PurgeStep) => s.kind === "start" ? s.mirror
+    : (mirrors.find((m) => (s.kind === "rm-volume" ? volumeName(m) === s.volume : containerName(m) === s.container))?.name ?? "?");
+  return r.failed.map((f) => `${mirrorOf(f.step)}: ${f.step.kind} failed: ${printable(f.error, 300)}`);
 }
 
 export interface RemoveResult { revoked: boolean; brokerError: string | null; undone: number; errors: string[] }
