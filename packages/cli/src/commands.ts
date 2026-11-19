@@ -23,7 +23,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ADMIN_TEAM, NET_USER, OUTDATED_FIX, deriveLabels, type AgentStatus, type HardwareFacts, type MachineSummary } from "@sdrr/shared";
 import { printable, type RulesetSpec } from "@sdrr/isolation";
@@ -320,11 +320,13 @@ export async function removeCmd(rest: string[], sys: Sys, io: Out, help: string)
   const keyPath = at(m, KEY_PATH);
   let identity: { machineId: string; privateKey: string } | null = null;
   const problems: string[] = [];
-  if (existsSync(keyPath)) {
+  // lstat, not exists: a symlink planted where the key was (even a dangling one) is
+  // reported by loadMachineKey below, never followed.
+  if (lstatSync(keyPath, { throwIfNoEntry: false })) {
     try {
       // The key belongs to the locked net user (or root, on a machine enrolled before the split).
       const netUid = passwdEntry(readText(at(m, "/etc/passwd")), NET_USER)?.uid;
-      const k = loadMachineKey(keyPath, m.keyStat(keyPath), netUid === undefined ? [0] : [0, netUid]);
+      const k = loadMachineKey(keyPath, netUid === undefined ? [0] : [0, netUid], m.keyFile);
       identity = { machineId: k.machine_id, privateKey: k.private_key };
     } catch (e) { problems.push(`machine key: ${safe((e as Error).message)}`); }
   }

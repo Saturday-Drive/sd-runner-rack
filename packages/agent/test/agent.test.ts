@@ -11,7 +11,7 @@ import { ImageManager, digestOf, runnerExpired } from "../src/images.ts";
 import { cleanupAll, installSignalCleanup, newRegistry, sweepLeftovers } from "../src/registry.ts";
 import { defaultPaths, isPaused, pathsUnder, pause, readStatus, resume, writeStatus } from "../src/state.ts";
 import { BASE_IMAGE, fakeHost } from "./fakehost.ts";
-import { TEST_VERSIONS, fakeExec, quietLog, withTmp } from "./helpers.ts";
+import { TEST_VERSIONS, fakeExec, fakeKeyFile, quietLog, withTmp } from "./helpers.ts";
 
 // ---------------------------------------------------------------- loop decisions
 
@@ -148,7 +148,7 @@ test("machine key: must be root-only; a world-readable key is refused (fail clos
   const p = join(dir, "machine.key");
   writeFileSync(p, JSON.stringify({ machine_id: "abcdefghij", public_key: k.publicKey, private_key: k.privateKey }), { mode: 0o600 });
   assert.equal(loadMachineKey(p).machine_id, "abcdefghij");
-  assert.throws(() => loadMachineKey(p, { mode: 0o100644, uid: 0 }), /readable by others/);
+  assert.throws(() => loadMachineKey(p, undefined, fakeKeyFile(p, 0o100644, 0)), /readable by others/);
   writeFileSync(join(dir, "bad.key"), JSON.stringify({ machine_id: "UPPER", public_key: k.publicKey, private_key: k.privateKey }), { mode: 0o600 });
   assert.throws(() => loadMachineKey(join(dir, "bad.key")), /machine_id/);
 }));

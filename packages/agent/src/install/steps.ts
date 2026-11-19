@@ -8,7 +8,7 @@
 
 import { RACK_RUNTIMES, daemonConfigProblems, engineInfoProblems, generateRuleset, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks, ENGINE_CONFIG_FILE, ENGINE_UNIT, NEEDS_KVM, type RackRuntime, type RulesetSpec } from "@sdrr/isolation";
 import { createHash } from "node:crypto";
-import { closeSync, constants as fsc, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { posix } from "node:path";
 import { IPC_SOCKET_DIR, NET_USER, PATHS } from "@sdrr/shared";
 import { accountProblems, passwdEntry } from "../account.ts";
@@ -19,6 +19,7 @@ import { at, downloadVerified, fsx, pins, type InstallCtx } from "./ctx.ts";
 import { decideForwardDrop } from "../forward.ts";
 import { IP_FORWARD_KEY, StepFailed, type Manifest, type UndoAction } from "./manifest.ts";
 import { HOST_PACKAGES, RUNTIME_ROOT, gvisorDir, kataDir } from "./pins.ts";
+import { NotRegularFile, readRegularFileNoFollow } from "../safe-read.ts";
 
 export interface InstallInput {
   runtime: RackRuntime;
@@ -565,18 +566,13 @@ export async function checkoutCommit(ctx: InstallCtx, srcDir: string, owner: { u
 
 /** A regular file's bytes, opened with O_NOFOLLOW (a symlink fails to open) and checked with fstat on that same descriptor. */
 export function readRegularNoFollow(abs: string): Buffer {
-  let fd: number;
-  try {
-    // O_NONBLOCK: a FIFO planted in the source must not hang enroll (fstat refuses it next).
-    fd = openSync(abs, fsc.O_RDONLY | fsc.O_NOFOLLOW | fsc.O_NONBLOCK);
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    throw new Error(code === "ELOOP" ? `refusing to copy ${abs}: a symlink in the agent's source` : `can't read ${abs} (${code ?? e})`);
+  // safe-read.ts: O_NOFOLLOW | O_NONBLOCK (a FIFO planted in the source must not hang enroll), then fstat.
+  try { return readRegularFileNoFollow(abs).data; } catch (e) {
+    if (!(e instanceof NotRegularFile)) throw e;
+    if (e.reason === "symlink") throw new Error(`refusing to copy ${abs}: a symlink in the agent's source`);
+    if (e.reason === "not-regular") throw new Error(`refusing to copy ${abs}: not a regular file`);
+    throw new Error(e.reason === "too-big" ? `refusing to copy ${e.message}` : e.message);
   }
-  try {
-    if (!fstatSync(fd).isFile()) throw new Error(`refusing to copy ${abs}: not a regular file`);
-    return readFileSync(fd);
-  } finally { closeSync(fd); }
 }
 
 /** The files to copy, the commit, and the content-addressed directory they go to (the hash covers every byte and the commit). */

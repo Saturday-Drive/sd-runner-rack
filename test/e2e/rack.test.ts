@@ -38,7 +38,7 @@ import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
 import { s5Like } from "../../packages/cli/test/helpers.ts";
 import { canRead } from "../../packages/cli/src/machine.ts";
 import type { HostKnobs } from "../../packages/agent/test/fakehost.ts";
-import { FAKE_NET_UID, quietLog, seedAccounts, withTmp } from "../../packages/agent/test/helpers.ts";
+import { FAKE_NET_UID, fakeKeyFile, quietLog, seedAccounts, withTmp } from "../../packages/agent/test/helpers.ts";
 
 const FAKE_JIT = "ZmFrZS1qaXQtY29uZmln"; // what FakeGitHub's generate-jitconfig returns
 // A token-shaped string, built at runtime (never a literal credential in the repo).
@@ -102,7 +102,7 @@ async function agentFor(root: string, fetch: FetchLike, knobs: HostKnobs = {}) {
   // What main.ts loads: agent.json (local values) + the INSTALLED rack.json.
   const loaded = await loadAgentConfig({ localFile: paths.configDir + "/agent.json", rackFile: join(root, installedRackFile(manifest)!) });
   // What net-main.ts loads: the key, the net user's (0600).
-  const key = loadMachineKey(join(root, "etc/sdrr-agent/machine.key"), { mode: 0o100600, uid: FAKE_NET_UID }, [FAKE_NET_UID]);
+  const key = loadMachineKey(join(root, "etc/sdrr-agent/machine.key"), [FAKE_NET_UID], fakeKeyFile(join(root, "etc/sdrr-agent/machine.key"), 0o100600, FAKE_NET_UID));
   // The caller's knobs object itself (not a copy), so a test can change the host while the agent runs.
   knobs.diag ??= { "Runner_20261119-120000-utc.log": `runner ok\nAuthorization: token ${LEAKED}\n` };
   const { exec, host } = machineExec(knobs);

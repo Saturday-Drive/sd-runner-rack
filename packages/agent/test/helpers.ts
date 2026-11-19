@@ -103,3 +103,8 @@ export function seedAccounts(root: string): void {
   writeFileSync(join(root, "etc/group"), "root:x:0:\nnico:x:1000:\n");
   writeFileSync(join(root, "etc/shadow"), "root:*:20000:0:99999:7:::\nnico:$6$salt$hash:20000:0:99999:7:::\n");
 }
+
+/** A machine-key reader for loadMachineKey tests: the file's real bytes, with the mode and owner a test wants. */
+export function fakeKeyFile(path: string, mode: number, uid: number): () => { data: Buffer; mode: number; uid: number } {
+  return () => ({ data: readFileSync(path), mode, uid });
+}

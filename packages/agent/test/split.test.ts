@@ -31,7 +31,7 @@ import { Agent, OUTDATED_POLL_MS, afterOutcome, type AgentDeps } from "../src/ag
 import { readSpoolEntry } from "../src/spool.ts";
 import { agentVersionAt } from "../src/version.ts";
 import { BASE_IMAGE } from "./fakehost.ts";
-import { TEST_VERSIONS, fakeAccounts, fakeExec, quietLog, seedAccounts, withTmp } from "./helpers.ts";
+import { TEST_VERSIONS, fakeAccounts, fakeExec, fakeKeyFile, quietLog, seedAccounts, withTmp } from "./helpers.ts";
 import { MIRRORS } from "../../isolation/test/fixtures.ts";
 
 const RACK = {
@@ -136,9 +136,9 @@ test("account: the locked system user passes; every way it could be loose is ref
 test("machine key: 0600 and owned by the net user; root's sdrr remove may read it too, nobody else", () => withTmp((dir) => {
   const p = join(dir, "machine.key");
   writeFileSync(p, JSON.stringify({ machine_id: "abcdefghij", public_key: "A".repeat(43), private_key: "B".repeat(64) }));
-  assert.throws(() => loadMachineKey(p, { mode: 0o100600, uid: 998 }, [0]), /owned by uid 998, not by 0/);
-  assert.throws(() => loadMachineKey(p, { mode: 0o100640, uid: 998 }, [998]), /readable by others/);
-  assert.throws(() => loadMachineKey(p, { mode: 0o100600, uid: 1000 }, [0, 998]), /owned by uid 1000/);
+  assert.throws(() => loadMachineKey(p, [0], fakeKeyFile(p, 0o100600, 998)), /owned by uid 998, not by 0/);
+  assert.throws(() => loadMachineKey(p, [998], fakeKeyFile(p, 0o100640, 998)), /readable by others/);
+  assert.throws(() => loadMachineKey(p, [0, 998], fakeKeyFile(p, 0o100600, 1000)), /owned by uid 1000/);
 }));
 
 // ---------------------------------------------------------------- the agent socket

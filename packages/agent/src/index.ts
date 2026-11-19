@@ -40,6 +40,7 @@ export * from "./job.ts";
 export * from "./mirrors.ts";
 export * from "./ops.ts";
 export * from "./redact.ts";
+export * from "./safe-read.ts";
 export * from "./registry.ts";
 export * from "./scratch.ts";
 export * from "./spool.ts";

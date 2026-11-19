@@ -145,7 +145,7 @@ export interface EnrollResult { machine_id: string; owner: string; status: "pend
  * sdrr-agent. Written by root first with those modes, then handed over:
  * never readable by anyone else in between.
  */
-async function writeNetKey(ctx: InstallCtx, content: string): Promise<void> {
+export async function writeNetKey(ctx: InstallCtx, content: string): Promise<void> {
   // A fresh directory every time: on a re-run the old one belongs to
   // sdrr-agent, and root must never write (or chown) through a symlink it
   // could have planted there.

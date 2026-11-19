@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ENGINE_CONFIG_FILE, rackDaemonConfig, type HostFacts } from "@sdrr/isolation";
-import { agentCodeStep, agentStep, dirsStep, nftStep, pathsUnder, probeStep, sysctlStep, userStep, type EnrollProbes, type Exec, type FetchLike, type Step } from "@sdrr/agent";
+import { agentCodeStep, agentStep, dirsStep, nftStep, pathsUnder, probeStep, readRegularFileNoFollow, sysctlStep, userStep, type EnrollProbes, type Exec, type FetchLike, type Step } from "@sdrr/agent";
 import { PROBE_DIR } from "@sdrr/isolation";
 import { BASE_IMAGE, NODE_IMAGE, fakeHost, type HostKnobs } from "../../agent/test/fakehost.ts";
 import { fakeAccounts, type Call } from "../../agent/test/helpers.ts";
@@ -165,7 +165,7 @@ export function fakeMachine(root: string, o: FakeMachineOptions = {}): Machine &
     uid: () => 0, enrollProbes: PERSON,
     ask: async (q: string) => { asked.push(q); return queue.length ? queue.shift()! : null; },
     sleep: async () => undefined, now: () => new Date("2026-11-19T10:00:00Z"), log: (s: string) => { logs.push(s); },
-    rackSettings: () => rackSettings(), readable: () => true, keyStat: () => ({ mode: 0o100600, uid: 0 }),
+    rackSettings: () => rackSettings(), readable: () => true, keyFile: (p: string) => ({ ...readRegularFileNoFollow(p), mode: 0o100600, uid: 0 }),
     controls: async (_ip: string, ports?: readonly number[]) => (ports ? [...ports].slice(0, 1) : [22]),
     hostFacts: async () => HOST_FACTS, chown: null, memTotalGib: 7.1, cpuCount: 4,
     probeSource: PROBE_DIR, agentSource: REPO_ROOT, nodeBin: "/usr/bin/node", steps: TEST_STEPS,

@@ -24,7 +24,8 @@
  * A key other users could read is treated as missing (fail closed).
  */
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { NotRegularFile, readRegularFileNoFollow, type RegularFile } from "./safe-read.ts";
 import { fileURLToPath } from "node:url";
 import {
   AGENT_VERSION_RE, FLAVORS, MACHINE_ID_RE, NETWORK, PATHS, array, bool, int, isPublicKey, literal, nullable, num, object, objectWithOptional,
@@ -241,11 +242,21 @@ const keyV = object({
  * stricter only), or one owned by anyone but `owners`: the net process
  * passes its own uid (the key must be sdrr-agent's), root's `sdrr remove`
  * passes [0, sdrr-agent's uid]. Default: the current uid only.
+ *
+ * The key's directory belongs to sdrr-agent, so when root reads it the
+ * file may be anything that user planted: it is opened with O_NOFOLLOW |
+ * O_NONBLOCK and judged by fstat of that same descriptor (safe-read.ts),
+ * so a symlink (to /etc/shadow, say) or a FIFO is refused, never followed
+ * or waited on. `read` is injectable for tests only.
  */
-export function loadMachineKey(path = KEY_FILE, st: { mode: number; uid: number } = statSync(path), owners: readonly number[] = [process.getuid?.() ?? -1]): MachineKey {
-  if ((st.mode & 0o077) !== 0) throw new Error(`${path} is readable by others (mode ${(st.mode & 0o777).toString(8)}): refusing to use it`);
-  if (!owners.includes(st.uid)) throw new Error(`${path} is owned by uid ${st.uid}, not by ${owners.join(" or ")}: refusing to use it`);
-  const r = parseJson(readFileSync(path, "utf8"), keyV);
+export function loadMachineKey(path = KEY_FILE, owners: readonly number[] = [process.getuid?.() ?? -1], read: (p: string) => RegularFile = (p) => readRegularFileNoFollow(p, 64 * 1024)): MachineKey {
+  let f: RegularFile;
+  try { f = read(path); } catch (e) {
+    throw new Error(e instanceof NotRegularFile && e.reason !== "unreadable" ? `${e.message}: refusing to use it as the machine key` : (e as Error).message);
+  }
+  if ((f.mode & 0o077) !== 0) throw new Error(`${path} is readable by others (mode ${(f.mode & 0o777).toString(8)}): refusing to use it`);
+  if (!owners.includes(f.uid)) throw new Error(`${path} is owned by uid ${f.uid}, not by ${owners.join(" or ")}: refusing to use it`);
+  const r = parseJson(f.data.toString("utf8"), keyV);
   if (!r.ok) throw new Error(`${path}: ${r.error}`);
   if (!isPublicKey(r.value.public_key)) throw new Error(`${path}: public_key isn't an Ed25519 key`);
   return r.value;

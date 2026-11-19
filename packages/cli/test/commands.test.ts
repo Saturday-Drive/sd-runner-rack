@@ -6,10 +6,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { generateMachineKey } from "@sdrr/shared";
-import { loadManifest, parseLocalConfig, saveManifest, writeStatus, type Status } from "@sdrr/agent";
+import { loadManifest, parseLocalConfig, readRegularFileNoFollow, saveManifest, writeStatus, type Status } from "@sdrr/agent";
 import { EXIT, main } from "../src/index.ts";
 import { buildAgentConfig } from "../src/rack.ts";
 import { isolatedIO } from "../../agent/test/fakehost.ts";
@@ -324,9 +324,25 @@ test("remove: a container still in the rack's containerd namespace -> the rules 
 test("remove: a machine key others can read is refused, reported, and the rest still undone", () => withTmp(async (root) => {
   seed(root);
   assert.equal((await run(["enroll"], root)).code, EXIT.ok);
-  const r = await run(["remove"], root, { keyStat: () => ({ mode: 0o100644, uid: 998 }) });
+  const r = await run(["remove"], root, { keyFile: (p: string) => ({ ...readRegularFileNoFollow(p), mode: 0o100644, uid: 998 }) });
   assert.equal(r.code, EXIT.problem);
   assert.match(r.err, /machine key: .*readable by others/);
+  assert.ok(!existsSync(join(root, "etc/sd-runner-rack")));
+}));
+
+test("remove: a symlink planted where the machine key was (by sdrr-agent, whose directory it is) is reported, never followed; the rest is still undone", { timeout: 20_000 }, () => withTmp(async (root) => {
+  seed(root);
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok);
+  const key = join(root, "etc/sdrr-agent/machine.key");
+  const secret = join(root, "secret-elsewhere");
+  writeFileSync(secret, readFileSync(key)); // a perfectly valid key, so only the no-follow rule can refuse it
+  rmSync(key);
+  symlinkSync(secret, key);
+  // The real reader (O_NOFOLLOW + fstat), with the test's owner taken as root.
+  const r = await run(["remove"], root, { keyFile: (p: string) => ({ ...readRegularFileNoFollow(p), uid: 0 }) });
+  assert.equal(r.code, EXIT.problem);
+  assert.match(r.err, /machine key: .*machine\.key is a symlink: refusing to use it/);
+  assert.ok(!r.out.includes("Revoked machine"), "nothing was revoked with a key read through a link");
   assert.ok(!existsSync(join(root, "etc/sd-runner-rack")));
 }));
 

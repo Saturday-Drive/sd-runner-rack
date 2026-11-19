@@ -10,15 +10,15 @@
  * filesystem root, the broker/GitHub fetch, the terminal and the clock.
  */
 
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { cpus, hostname, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { PROBE_DIR, printable, type HostFacts } from "@sdrr/isolation";
 import {
-  collectHostFacts, defaultPaths, hostControlPorts, pathsUnder, realExec, realScratchDeps,
-  type AgentConfig, type AgentPaths, type EnrollProbes, type Exec, type FetchLike, type Pins, type ScratchDeps, type SelftestDeps, type Step,
+  collectHostFacts, defaultPaths, hostControlPorts, pathsUnder, readRegularFileNoFollow, realExec, realScratchDeps,
+  type AgentConfig, type RegularFile, type AgentPaths, type EnrollProbes, type Exec, type FetchLike, type Pins, type ScratchDeps, type SelftestDeps, type Step,
 } from "@sdrr/agent";
 
 export interface Machine {
@@ -48,8 +48,12 @@ export interface Machine {
   rackSettings: () => string | null;
   /** Can the current user read `path`? (status runs without root: the manifest is root-only.) */
   readable: (path: string) => boolean;
-  /** stat of the machine key (loadMachineKey refuses a key others can read). */
-  keyStat: (path: string) => { mode: number; uid: number };
+  /**
+   * Read the machine key for root's `sdrr remove`: O_NOFOLLOW | O_NONBLOCK + fstat
+   * (safe-read.ts), because /etc/sdrr-agent belongs to sdrr-agent. Mode and owner
+   * come from that same descriptor (loadMachineKey refuses a key others can read).
+   */
+  keyFile: (path: string) => RegularFile;
   /** Host-side controls for the self-test (touch the network). */
   controls: SelftestDeps["controls"];
   /** The host's network facts for the self-test. */
@@ -110,7 +114,7 @@ export function realMachine(root = ""): Machine {
     log,
     rackSettings: () => { try { return readFileSync(RACK_SETTINGS_FILE, "utf8"); } catch { return null; } },
     readable: canRead,
-    keyStat: (p) => statSync(p),
+    keyFile: (p) => readRegularFileNoFollow(p, 64 * 1024),
     controls: (ip, ports) => hostControlPorts(ip, ports),
     hostFacts: (c) => collectHostFacts(realExec, gatewayOf(c), c.lan, { wan4: c.network.wan4, hostname: hostname() }),
     chown: realScratchDeps(log).chown,
