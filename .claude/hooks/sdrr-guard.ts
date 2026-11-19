@@ -87,8 +87,9 @@ const BASH_RULES: Array<[Decision, RegExp, string]> = [
   ["deny", /\bgh\s+auth\s+(?:token|refresh)\b|\bgh\s+auth\s+status\s+.*--show-token\b/,
     "Printing a GitHub token puts it in the transcript. Not allowed."],
 
-  // --- Secrets on disk.
-  ["deny", rx(String.raw`(?:\bcat|\bless|\bmore|\bhead|\btail|\bbase64|\bxxd|\bcp|\bscp|\bcurl\b.*\s-[Fd]\s*@?)\s+[^|;&]*(?:\.pem\b|\.p8\b|\.key\b|/\.ssh/id_[a-z0-9]+(?!\.pub)\b|/etc/sd-runner-rack|\.env(?!\.example\b)(?:\.[\w-]+)?\b)`),
+  // --- Secrets on disk. /etc/sdrr-agent holds the machine key (the net side's,
+  // ARCHITECTURE "Trust boundaries"); /etc/sd-runner-rack the agent's config.
+  ["deny", rx(String.raw`(?:\bcat|\bless|\bmore|\bhead|\btail|\bbase64|\bxxd|\bcp|\bscp|\btar|\brsync|\bcurl\b.*\s-[Fd]\s*@?)\s+[^|;&]*(?:\.pem\b|\.p8\b|\.key\b|/\.ssh/id_[a-z0-9]+(?!\.pub)\b|/etc/sd-runner-rack|/etc/sdrr-agent\b|\.env(?!\.example\b)(?:\.[\w-]+)?\b)`),
     "That reads a key or secret file into the transcript. Secrets never pass through an agent (SECURITY.md)."],
 
   // --- Sandbox hardening (SANDBOX.md 'Each job's container').
@@ -124,6 +125,12 @@ const BASH_RULES: Array<[Decision, RegExp, string]> = [
   // --- Root: Nico runs the sudo steps (TEST-PLAN-M2 'Machines').
   ["ask", rx(CMD + String.raw`sudo\b`),
     "sudo on this machine: Nico normally runs root steps himself (`! sudo ...`). Approve only if intended."],
+  // ./setup.sh installs, updates or removes the rack on this machine (it re-runs
+  // itself with sudo). Only `status` and `help` are read-only. Its tests
+  // (bash test-setup.sh) and a syntax check (bash -n setup.sh) are not matched.
+  ["ask", rx(CMD + String.raw`(?:bash\s+)?(?:\S*/)?setup\.sh\b(?!\s+(?:status|help)\b)`),
+    "./setup.sh changes this machine (install, enroll, update, remove; it asks for sudo). On s5 Nico runs it " +
+    "himself at the terminal (docs/MANUAL-CHECKLIST.md step 8). Approve only if intended."],
 
   // --- Bench: unisolated runs are for local development only.
   ["ask", /\bbench\b.*--allow-unisolated\b/,
@@ -243,8 +250,9 @@ export function postMarkdown(ti: ToolInput): object | null {
 // ---------------------------------------------------------------- stop (tests rule)
 
 // Project rule (CLAUDE.md): every piece of code ships with tests.
-// "Code" = what runs: TypeScript, shell, nftables rules, Dockerfiles.
-const CODE_RE = /\.(?:ts|sh|nft)$|(?:^|\/)[^/]*Dockerfile[^/]*$/;
+// "Code" = what runs: TypeScript, shell, nftables rules, Dockerfiles, and the
+// broker's D1 migrations (broker/migrations/*.sql, tested by broker/test).
+const CODE_RE = /\.(?:ts|sh|nft|sql)$|(?:^|\/)[^/]*Dockerfile[^/]*$/;
 // Test files: node:test files (*.test.ts) and bash test scripts (test-*.sh).
 const TEST_RE = /\.test\.ts$|(?:^|\/)test-[^/]*\.sh$/;
 

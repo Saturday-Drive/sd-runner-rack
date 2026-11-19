@@ -4,6 +4,8 @@ description: Produce the exact, copy-pasteable command list for an M2 benchmark 
 
 Scope: `$ARGUMENTS` (empty = full session).
 
+This is the **M2 benchmark** only. For setting up and testing the rack itself on s5 (`./setup.sh`, enroll, the agent, isolation checks, remove), use `/s5-setup`. If both are planned, run the bench session first (MANUAL-CHECKLIST step 7.1: it picks the default runtime) and say so in the runbook.
+
 1. Load the `sdrr-bench` skill and recall the project memory about s5 (address, live runners, network quirks).
 2. Check the local state first (don't guess): `git status` (is `bench/` committed and pushed so s5 can pull it?), `bench/config.example.json` vs `bench/config.json`, whether `bench/setup/install-runtimes.sh` exists.
 3. Write the runbook as numbered blocks, each headed **[WSL]** or **[s5]** and **(Nico, sudo)** where root is needed:
