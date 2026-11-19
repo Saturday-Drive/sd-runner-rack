@@ -20,7 +20,7 @@
  */
 
 import { NETWORK, PATHS } from "@sdrr/shared";
-import { DOCKER_RUNTIME_NAME, assertRackRuntime, type RackRuntime } from "./runtime.ts";
+import { DOCKER_RUNTIME_NAME, assertRackRuntime, isRuncName, type RackRuntime } from "./runtime.ts";
 
 export const ENGINE_CONFIG_DIR = `${PATHS.configDir}/docker`;
 export const ENGINE_CONFIG_FILE = `${ENGINE_CONFIG_DIR}/daemon.json`;
@@ -81,9 +81,14 @@ export function rackDaemonConfig(o: EngineOptions): Record<string, unknown> {
   return cfg;
 }
 
-/** Everything that makes a daemon.json unsafe for the rack engine ([] = fine). */
-export function daemonConfigProblems(cfg: Record<string, unknown>): string[] {
+/**
+ * Everything that makes a daemon.json unsafe for the rack engine ([] = fine).
+ * With `runtime`, the default runtime must be exactly that one, and it must
+ * be registered.
+ */
+export function daemonConfigProblems(cfg: Record<string, unknown>, runtime?: RackRuntime): string[] {
   const p: string[] = [];
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return ["daemon.json is not a JSON object"];
   const hosts = cfg["hosts"];
   if (!Array.isArray(hosts) || hosts.length !== 1 || hosts[0] !== `unix://${PATHS.dockerSocket}`) p.push(`hosts must be exactly ["unix://${PATHS.dockerSocket}"] (no TCP)`);
   const exact: Array<[string, unknown]> = [
@@ -95,9 +100,29 @@ export function daemonConfigProblems(cfg: Record<string, unknown>): string[] {
   if (typeof def !== "string" || !Object.values(DOCKER_RUNTIME_NAME).includes(def)) p.push(`default-runtime must be a rack runtime, is ${JSON.stringify(def)}`);
   const rts = cfg["runtimes"];
   if (rts && typeof rts === "object" && "runc" in (rts as object)) p.push("runtimes must not register runc");
+  if (runtime !== undefined) {
+    const want = DOCKER_RUNTIME_NAME[assertRackRuntime(runtime)];
+    if (def !== want) p.push(`default-runtime must be the configured ${want}, is ${JSON.stringify(def)}`);
+    if (!rts || typeof rts !== "object" || !(want in (rts as object))) p.push(`runtime ${want} is not registered in daemon.json`);
+  }
   for (const k of ["tls", "tlsverify", "tlscacert", "authorization-plugins", "insecure-registries", "registry-mirrors", "experimental", "debug"]) {
     if (k in cfg) p.push(`${k} must not be set`);
   }
+  return p;
+}
+
+/**
+ * Why the RUNNING engine (`docker info`) isn't safe for jobs ([] = fine): the
+ * configured rack runtime must be registered and be the default, and the
+ * default must never be runc (a container started without --runtime would
+ * share the host kernel).
+ */
+export function engineInfoProblems(info: { runtimes: readonly string[]; defaultRuntime: string | null }, runtime: RackRuntime): string[] {
+  const want = DOCKER_RUNTIME_NAME[assertRackRuntime(runtime)];
+  const p: string[] = [];
+  if (!info.runtimes.includes(want)) p.push(`the rack engine doesn't have the ${want} runtime (it has: ${info.runtimes.join(", ") || "none"})`);
+  if (info.defaultRuntime === null || isRuncName(info.defaultRuntime)) p.push(`the rack engine's default runtime is ${JSON.stringify(info.defaultRuntime)}: never runc`);
+  else if (info.defaultRuntime !== want) p.push(`the rack engine's default runtime is ${info.defaultRuntime}, expected ${want}`);
   return p;
 }
 

@@ -4,7 +4,7 @@
  */
 
 import { at, fsx, type InstallCtx } from "./ctx.ts";
-import { loadManifest, newManifest, saveManifest, type Manifest, type UndoAction } from "./manifest.ts";
+import { StepFailed, loadManifest, newManifest, saveManifest, type Manifest, type UndoAction } from "./manifest.ts";
 import type { InstallInput, Step } from "./steps.ts";
 
 /**
@@ -18,7 +18,18 @@ export async function applyPlan(ctx: InstallCtx, steps: readonly Step[], input: 
   for (const s of steps) {
     if (m.entries.some((e) => e.step === s.id)) { ctx.log(`= ${s.title} (already done)`); continue; }
     ctx.log(`- ${s.title}`);
-    const undo = await s.apply(ctx, input);
+    let undo: UndoAction[];
+    try {
+      undo = await s.apply(ctx, input);
+    } catch (e) {
+      // Record what a half-applied step changed (under its own id, so a
+      // re-run still applies the step), then stop.
+      if (e instanceof StepFailed && e.undo.length) {
+        m.entries.push({ step: `${s.id}:partial`, title: `${s.title} (failed part-way)`, at: ctx.now().toISOString(), undo: e.undo });
+        saveManifest(at(ctx, manifestPath), m);
+      }
+      throw e;
+    }
     m.entries.push({ step: s.id, title: s.title, at: ctx.now().toISOString(), undo });
     saveManifest(at(ctx, manifestPath), m);
   }

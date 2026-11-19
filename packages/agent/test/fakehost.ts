@@ -31,7 +31,19 @@ export interface HostKnobs {
   duringJob?: () => void | Promise<void>;
   diag?: Record<string, string>;
   presentImages?: string[];
+  /** `docker info` output (runtimes TAB default runtime); default: runsc registered and default. */
+  engineInfo?: string;
+  /** `docker network inspect` answers by name (null = missing); default: both rack networks as created. */
+  networks?: Record<string, unknown>;
 }
+
+/** A rack network as `docker network inspect` shows it after networkCreateArgs. */
+export const rackNet = (name: string, subnet: string, over: Record<string, unknown> = {}) => ({
+  Driver: "bridge", EnableIPv6: false, IPAM: { Config: [{ Subnet: subnet }] },
+  Options: { "com.docker.network.bridge.name": name, "com.docker.network.bridge.enable_icc": "false" }, ...over,
+});
+export const RACK_NETWORKS = { "sdrr0": rackNet("sdrr0", "10.213.0.0/24"), "sdrr-svc": rackNet("sdrr-svc", "10.214.0.0/24") };
+export const GOOD_ENGINE_INFO = '{"runsc":{"path":"/opt/sdrr/runtimes/gvisor/runsc"}}\t"runsc"\n';
 
 /** A probe environment where everything is properly isolated. */
 export const isolatedIO = (over: Partial<IO> = {}): IO => ({
@@ -81,6 +93,11 @@ export function fakeHost(k: HostKnobs = {}) {
       const name = a[a.indexOf("--name") + 1]!;
       containers.set(name, a);
       return { stdout: "cid\n" };
+    }
+    if (a[0] === "info") return { stdout: k.engineInfo ?? GOOD_ENGINE_INFO };
+    if (a[0] === "network" && a[1] === "inspect") {
+      const n = (k.networks ?? RACK_NETWORKS)[a[2]! as keyof typeof RACK_NETWORKS];
+      return n ? { stdout: JSON.stringify([n]) } : { code: 1, stderr: "network not found" };
     }
     if (a[0] === "image" && a[1] === "inspect") {
       const ref = a[a.length - 1]!;

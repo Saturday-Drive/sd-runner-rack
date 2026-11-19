@@ -25,7 +25,7 @@ import {
   containerArgsProblems, jobContainerArgs, printable, type HostFacts, type Mirror, type RackRuntime, type RulesetSpec,
 } from "@sdrr/isolation";
 import { RUNNER_USER } from "@sdrr/shared";
-import { ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
+import { checkEngine, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
 import type { Docker } from "./docker.ts";
 import { runnerExpired, type ImageManager } from "./images.ts";
 import type { Registry } from "./registry.ts";
@@ -53,7 +53,7 @@ export interface JobDeps {
   registry: Registry;
   images: ImageManager;
   scratch: ScratchDeps & { root: string };
-  paths: { rulesFile: string; spoolDir: string; probeDir: string };
+  paths: { rulesFile: string; spoolDir: string; probeDir: string; engineConfig: string };
   host: () => Promise<HostFacts>;
   controls: SelftestDeps["controls"];
   freeBytes: (path: string) => number;
@@ -121,6 +121,10 @@ export async function preflight(d: JobDeps, c: JobConfig): Promise<CheckResult> 
   if (free && free < c.diskFloorBytes * 2) problems.push(`free disk ${Math.floor(free / 2 ** 30)} GiB is below twice the ${Math.floor(c.diskFloorBytes / 2 ** 30)} GiB floor`);
   const rules = await ensureRules(d.exec, c.spec, d.paths.rulesFile);
   if (!rules.ok) problems.push(...rules.problems.map((p) => `rules: ${p}`));
+  // The engine as configured and as running (S6): a default of runc, a lost
+  // runtime or a changed network would weaken every job started next.
+  const engine = await checkEngine(d.docker, d.paths.engineConfig, c.runtime, c.spec);
+  if (!engine.ok) problems.push(...engine.problems.map((p) => `engine: ${p}`));
   if (problems.length || !base) return { ok: false, problems };
   const st = await runSelftest({ docker: d.docker, registry: d.registry, scratch: d.scratch, controls: d.controls, newId: d.newId }, {
     mode: "quick", runtime: c.runtime, image: base, probeNode: c.probeNode, dnsIp: c.dnsIp, host: await d.host(),

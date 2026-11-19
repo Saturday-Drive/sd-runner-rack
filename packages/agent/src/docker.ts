@@ -111,9 +111,17 @@ export class Docker {
     await this.must(args);
   }
 
-  /** `docker info` runtimes, to confirm the rack runtime is registered. */
-  async runtimes(): Promise<string[]> {
-    const out = await this.must(["info", "--format", "{{json .Runtimes}}"]);
-    try { return Object.keys(JSON.parse(out.trim()) as object); } catch { return []; }
+  /**
+   * The engine's registered runtimes and its default, from `docker info`.
+   * Throws when the engine can't be asked; unparsable output reads as
+   * "nothing registered, no default", which every check refuses.
+   */
+  async info(): Promise<{ runtimes: string[]; defaultRuntime: string | null }> {
+    const out = await this.must(["info", "--format", "{{json .Runtimes}}\t{{json .DefaultRuntime}}"]);
+    const [rts = "", def = ""] = out.trim().split("\t");
+    let runtimes: string[] = [], defaultRuntime: string | null = null;
+    try { const v = JSON.parse(rts); runtimes = v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v) : []; } catch { runtimes = []; }
+    try { const v = JSON.parse(def); defaultRuntime = typeof v === "string" ? v : null; } catch { defaultRuntime = null; }
+    return { runtimes, defaultRuntime };
   }
 }

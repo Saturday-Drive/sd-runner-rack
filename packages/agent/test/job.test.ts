@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { JitResponse } from "@sdrr/shared";
-import { containerArgsProblems } from "@sdrr/isolation";
+import { containerArgsProblems, rackDaemonConfig } from "@sdrr/isolation";
 import { Docker } from "../src/docker.ts";
 import { ImageManager } from "../src/images.ts";
 import { flavorFor, runOneJob, type JobConfig, type JobDeps } from "../src/job.ts";
@@ -11,7 +11,7 @@ import { newRegistry } from "../src/registry.ts";
 import { listSpool } from "../src/spool.ts";
 import { spec } from "../../isolation/test/fixtures.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
-import { BASE_IMAGE, NODE_IMAGE, fakeHost, isolatedIO, type HostKnobs } from "./fakehost.ts";
+import { BASE_IMAGE, NODE_IMAGE, RACK_NETWORKS, fakeHost, isolatedIO, rackNet, type HostKnobs } from "./fakehost.ts";
 import { quietLog, withTmp } from "./helpers.ts";
 
 const GIB = 2 ** 30;
@@ -22,6 +22,13 @@ const CONFIG: JobConfig = {
   mirrors: spec().mirrors, resolvers: spec().resolvers, limits: { memory: "5.5g", cpus: "4", pids: 4096 },
   diskFloorBytes: 10 * GIB, jobMaxMs: 3_600_000, spec: spec(),
 };
+
+/** The rack engine's daemon.json as enroll writes it, in the test dir. */
+function writeDaemonJson(dir: string, over: Record<string, unknown> = {}): string {
+  const p = join(dir, "daemon.json");
+  writeFileSync(p, JSON.stringify({ ...rackDaemonConfig({ runtime: "gvisor", paths: { runsc: "/opt/sdrr/runtimes/gvisor/runsc" } }), ...over }));
+  return p;
+}
 
 /** Wire a job environment on a temp dir. */
 async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { jit?: () => Promise<JitResponse>; free?: () => number } = {}) {
@@ -37,7 +44,7 @@ async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { 
     exec: host.exec, docker, registry: newRegistry(), images,
     broker: { jit: async (slot) => { jitCalls.push(slot); return (over.jit ?? (async () => JIT))(); } },
     scratch: { root: join(dir, "scratch"), chown: null, log },
-    paths: { rulesFile: join(dir, "sdrr.nft"), spoolDir: join(dir, "spool"), probeDir: "/opt/sdrr/probe" },
+    paths: { rulesFile: join(dir, "sdrr.nft"), spoolDir: join(dir, "spool"), probeDir: "/opt/sdrr/probe", engineConfig: writeDaemonJson(dir) },
     host: async () => ({ gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: "192.168.77.20", lanHosts: [], sweep: [], hostMacs: [], hostIps: ["192.168.77.20"], hostKernel: "6.18.0-host", lanNames: ["s5"] }),
     controls: async (_ip, ports) => (ports ? [...ports].slice(0, 1) : [22]),
     freeBytes: over.free ?? (() => 100 * GIB),
@@ -100,7 +107,7 @@ for (const [what, knobs, cfg, want] of NEVER_ASKS) {
 }
 
 test("fail closed: an unwritable rules file is a problem, not a crash", () => withTmp(async (dir) => {
-  const { d, jitCalls } = await setup(dir, {}, { paths: { rulesFile: join(dir, "missing-dir", "sdrr.nft"), spoolDir: join(dir, "spool"), probeDir: "/opt/sdrr/probe" } });
+  const { d, jitCalls } = await setup(dir, {}, { paths: { rulesFile: join(dir, "missing-dir", "sdrr.nft"), spoolDir: join(dir, "spool"), probeDir: "/opt/sdrr/probe", engineConfig: writeDaemonJson(dir) } });
   const r = await runOneJob(d, CONFIG, 0);
   assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /rules: couldn't write/.test(p)), JSON.stringify(r));
   assert.deepEqual(jitCalls, []);
@@ -178,3 +185,37 @@ test("B1: Docker.raw refuses to start if a secret value would land on the comman
   await assert.rejects(docker.run(["run", "-e", "SDRR_JIT_CONFIG=abc123secret", "img"], { SDRR_JIT_CONFIG: "abc123secret" }), /secret env value is on the command line/);
   assert.equal(exec.calls.length, 0, "nothing ran");
 });
+
+// ---------------------------------------------------------------- S6: the engine is re-checked before every job
+
+const ENGINE_BAD: Array<[string, HostKnobs, RegExp]> = [
+  ["the engine's default runtime is runc", { engineInfo: '{"runsc":{},"runc":{}}\t"runc"\n' }, /engine: the rack engine's default runtime is "runc": never runc/],
+  ["the configured runtime isn't registered", { engineInfo: '{"runc":{}}\t"runsc"\n' }, /engine: the rack engine doesn't have the runsc runtime/],
+  ["docker info is unreadable", { engineInfo: "garbage" }, /engine: the rack engine doesn't have the runsc runtime/],
+  ["sdrr0 is missing", { networks: { "sdrr-svc": RACK_NETWORKS["sdrr-svc"] } }, /engine: network sdrr0 is missing/],
+  ["sdrr0 has ICC on", { networks: { ...RACK_NETWORKS, sdrr0: rackNet("sdrr0", "10.213.0.0/24", { Options: { "com.docker.network.bridge.name": "sdrr0", "com.docker.network.bridge.enable_icc": "true" } }) } }, /engine: sdrr0: inter-container traffic/],
+  ["sdrr0 has IPv6", { networks: { ...RACK_NETWORKS, sdrr0: rackNet("sdrr0", "10.213.0.0/24", { EnableIPv6: true }) } }, /engine: sdrr0: IPv6 is enabled/],
+];
+for (const [what, knobs, want] of ENGINE_BAD) {
+  test(`S6 fail closed: no JIT request when ${what}`, () => withTmp(async (dir) => {
+    const { d, jitCalls } = await setup(dir, knobs);
+    const r = await runOneJob(d, CONFIG, 0);
+    assert.ok(r.kind === "unhealthy" && r.problems.some((p) => want.test(p)), JSON.stringify(r));
+    assert.deepEqual(jitCalls, []);
+  }));
+}
+
+test("S6 fail closed: an unsafe or missing daemon.json on disk stops jobs", () => withTmp(async (dir) => {
+  for (const [over, want] of [[{ "default-runtime": "runc" }, /engine: daemon\.json: default-runtime must be a rack runtime/], [{ iptables: true }, /engine: daemon\.json: iptables must be false/], [{ "default-runtime": "kata-qemu" }, /default-runtime must be the configured runsc/]] as const) {
+    const { d, jitCalls } = await setup(dir);
+    d.paths.engineConfig = writeDaemonJson(dir, over);
+    const r = await runOneJob(d, CONFIG, 0);
+    assert.ok(r.kind === "unhealthy" && r.problems.some((p) => want.test(p)), JSON.stringify(r));
+    assert.deepEqual(jitCalls, []);
+  }
+  const { d, jitCalls } = await setup(dir);
+  d.paths.engineConfig = join(dir, "nope.json");
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /engine: can't read/.test(p)), JSON.stringify(r));
+  assert.deepEqual(jitCalls, []);
+}));

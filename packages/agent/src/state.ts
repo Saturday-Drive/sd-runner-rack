@@ -12,6 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PATHS } from "@sdrr/shared";
+import { ENGINE_CONFIG_FILE } from "@sdrr/isolation";
 
 export interface AgentPaths {
   configDir: string;
@@ -24,6 +25,8 @@ export interface AgentPaths {
   rulesFile: string;
   manifestFile: string;
   probeDir: string;
+  /** The rack engine's daemon.json (checked before every job). */
+  engineConfig: string;
 }
 
 export function defaultPaths(): AgentPaths {
@@ -38,6 +41,7 @@ export function defaultPaths(): AgentPaths {
     rulesFile: `${PATHS.configDir}/sdrr.nft`,
     manifestFile: `${PATHS.configDir}/install-manifest.json`,
     probeDir: "/opt/sdrr/probe",
+    engineConfig: ENGINE_CONFIG_FILE,
   };
 }
 

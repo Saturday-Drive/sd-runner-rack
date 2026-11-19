@@ -20,7 +20,7 @@ import { ChecksumMismatch, type InstallCtx } from "../src/install/ctx.ts";
 import { loadManifest } from "../src/install/manifest.ts";
 import { PINS, type Pins } from "../src/install/pins.ts";
 import { applyPlan, removeAll } from "../src/install/run.ts";
-import { INSTALL_STEPS, type InstallInput } from "../src/install/steps.ts";
+import { INSTALL_STEPS, engineConfigProblems, type InstallInput } from "../src/install/steps.ts";
 import { spec } from "../../isolation/test/fixtures.ts";
 import type { Call } from "./helpers.ts";
 import { fakeExec, quietLog, withTmp } from "./helpers.ts";
@@ -42,6 +42,8 @@ interface SysState {
   enabled: Set<string>;
   fingerprint: string;
   networks: Map<string, unknown>;
+  /** `docker info` of the started engine: runtimes TAB default. */
+  engineInfo?: string;
   failOn?: (c: Call) => boolean;
 }
 
@@ -85,7 +87,12 @@ function fakeUbuntu(root: string, s: SysState) {
       }
       case "docker": {
         const d = a.slice(2);
-        if (d[0] === "info") return { stdout: '{"runsc":{"path":"/opt/sdrr/runtimes/gvisor-20261102/runsc"},"runc":{"path":"runc"}}' };
+        if (d[0] === "info") {
+          if (s.engineInfo) return { stdout: s.engineInfo };
+          // Like dockerd: what daemon.json configures, plus the built-in runc.
+          const cfg = JSON.parse(readFileSync(r("/etc/sd-runner-rack/docker/daemon.json"), "utf8"));
+          return { stdout: `${JSON.stringify({ ...cfg.runtimes, runc: { path: "runc" } })}\t${JSON.stringify(cfg["default-runtime"])}\n` };
+        }
         if (d[0] === "network" && d[1] === "inspect") {
           const n = s.networks.get(d[2]!);
           return n ? { stdout: JSON.stringify([n]) } : { code: 1 };
@@ -213,11 +220,11 @@ test("a failure half-way, then a re-run continues; remove after a partial instal
   const ctx = ctxFor(root, s);
   await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /sdrr-docker\.service failed/);
   const done = loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step);
-  assert.deepEqual(done, ["dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft"]);
+  assert.deepEqual(done, ["dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft", "engine:partial"], "the engine's partial changes are recorded");
   // Fixed: the re-run skips what's done and finishes.
   s.failOn = undefined;
   const m = await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
-  assert.equal(m.entries.length, INSTALL_STEPS.length);
+  assert.equal(m.entries.length, INSTALL_STEPS.length + 1, "every step, plus the recorded partial engine step");
   assert.equal((ctx.exec as ReturnType<typeof fakeExec>).calls.filter((c) => c.cmd === "apt-get" && c.args[0] === "install").length, 1, "packages installed once");
   assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
   assert.deepEqual(snapshotTree(root), before);
@@ -282,3 +289,29 @@ test("remove refuses to delete anything outside sdrr's own paths, even from a ta
   assert.match(r.errors[0]!, /refusing to remove \/home: not an sdrr path/);
   assert.ok(readdirSync(join(root, "home")).includes("nico"));
 }));
+
+test("S6: an engine that comes up with runc as default (or without the rack runtime) stops enroll; remove still undoes all of it", () => withTmp(async (root) => {
+  for (const info of ['{"runsc":{},"runc":{}}\t"runc"\n', '{"runc":{}}\t"runc"\n', '{"runc":{},"runsc":{}}\t"kata-qemu"\n']) {
+    seedHost(root);
+    const before = snapshotTree(root);
+    const s = state({ engineInfo: info });
+    const ctx = ctxFor(root, s);
+    await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /the rack engine came up unsafe/);
+    const m = loadManifest(join(root, MANIFEST))!;
+    assert.ok(!m.entries.some((e) => e.step === "agent" || e.step === "engine"), "the engine step isn't done; the agent never installed");
+    assert.ok(m.entries.some((e) => e.step === "engine:partial"));
+    assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+    assert.deepEqual(snapshotTree(root), before, "remove after the failed engine step is exact");
+    assert.ok(!s.enabled.has("sdrr-docker.service"), "the engine unit is disabled again");
+  }
+}));
+
+test("S6: daemon.json is checked as written: missing, junk, runc default or the wrong runtime are refused", () => {
+  const good = JSON.stringify({ hosts: ["unix:///run/sdrr/docker.sock"], group: "root", "data-root": "/var/lib/sdrr/docker", bridge: "none", iptables: false, ip6tables: false, "ip-masq": false, ipv6: false, icc: false, "no-new-privileges": true, "containerd-namespace": "sdrr", "default-runtime": "runsc", runtimes: { runsc: { path: "/x" } } });
+  assert.deepEqual(engineConfigProblems(good, "gvisor"), []);
+  assert.deepEqual(engineConfigProblems(null, "gvisor"), ["daemon.json is missing"]);
+  assert.deepEqual(engineConfigProblems("{nope", "gvisor"), ["daemon.json is not valid JSON"]);
+  assert.ok(engineConfigProblems(good, "kata-qemu").some((p) => /default-runtime must be the configured kata-qemu/.test(p)));
+  assert.ok(engineConfigProblems(good.replace('"default-runtime":"runsc"', '"default-runtime":"runc"'), "gvisor").some((p) => /default-runtime/.test(p)));
+  assert.deepEqual(engineConfigProblems("[]", "gvisor"), ["daemon.json is not a JSON object"]);
+});

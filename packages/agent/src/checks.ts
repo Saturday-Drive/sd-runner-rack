@@ -7,15 +7,18 @@
  *   ensureRules   write the generated ruleset (0600), `nft -f` it (one atomic
  *                 transaction), then list both tables and verify them
  *   checkRules    list + verify only
+ *   checkEngine   the rack engine as configured AND as running: daemon.json
+ *                 (as on disk), `docker info` (the rack runtime registered
+ *                 and the default, never runc) and both rack networks
  *   runSelftest   one probe container on sdrr0 under the rack runtime, the
  *                 gate from @sdrr/isolation on its result
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RUNNER_USER } from "@sdrr/shared";
 import {
-  LIST_COMMANDS, PROBE_DIR, PROBE_MOUNT, buildSelftestInput, containerArgsProblems, generateRuleset, jobContainerArgs,
+  LIST_COMMANDS, PROBE_DIR, daemonConfigProblems, engineInfoProblems, networkProblems, rackNetworks, PROBE_MOUNT, buildSelftestInput, containerArgsProblems, generateRuleset, jobContainerArgs,
   selftestProblems, verifyLoaded, type HostFacts, type Mirror, type RackRuntime, type RulesetSpec,
 } from "@sdrr/isolation";
 import type { Docker } from "./docker.ts";
@@ -48,6 +51,26 @@ export async function ensureRules(exec: Exec, spec: RulesetSpec, rulesFile: stri
   const r = await exec.run("nft", ["-f", rulesFile], { timeoutMs: 30_000 });
   if (r.code !== 0) return { ok: false, problems: [`nft -f failed: ${(r.stderr || r.stdout).trim().split("\n").slice(0, 3).join(" | ")}`] };
   return checkRules(exec, spec);
+}
+
+/** The rack engine's config file, the running engine and its two networks. Fail closed on anything odd. */
+export async function checkEngine(docker: Docker, configFile: string, runtime: RackRuntime, spec: RulesetSpec,
+  read: (p: string) => string = (p) => readFileSync(p, "utf8")): Promise<CheckResult> {
+  const problems: string[] = [];
+  let cfg: unknown = null;
+  try { cfg = JSON.parse(read(configFile)); } catch (e) { problems.push(`can't read ${configFile}: ${String((e as Error).message ?? e).split("\n")[0]}`); }
+  if (cfg !== null) problems.push(...daemonConfigProblems(cfg as Record<string, unknown>, runtime).map((p) => `daemon.json: ${p}`));
+  try {
+    problems.push(...engineInfoProblems(await docker.info(), runtime));
+  } catch (e) {
+    problems.push(`docker info failed: ${String((e as Error).message ?? e).split("\n")[0]}`);
+  }
+  for (const n of rackNetworks(spec.jobSubnet, spec.svcSubnet)) {
+    const info = await docker.networkInspect(n.name);
+    if (!info) problems.push(`network ${n.name} is missing`);
+    else problems.push(...networkProblems(info, n));
+  }
+  return { ok: problems.length === 0, problems };
 }
 
 export interface SelftestDeps {

@@ -6,11 +6,11 @@
  * left alone and never removed.
  */
 
-import { RACK_RUNTIMES, generateRuleset, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks, ENGINE_CONFIG_FILE, ENGINE_UNIT, NEEDS_KVM, type RackRuntime, type RulesetSpec } from "@sdrr/isolation";
+import { RACK_RUNTIMES, daemonConfigProblems, engineInfoProblems, generateRuleset, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks, ENGINE_CONFIG_FILE, ENGINE_UNIT, NEEDS_KVM, type RackRuntime, type RulesetSpec } from "@sdrr/isolation";
 import { PATHS } from "@sdrr/shared";
 import { Docker } from "../docker.ts";
 import { at, downloadVerified, fsx, pins, type InstallCtx } from "./ctx.ts";
-import type { UndoAction } from "./manifest.ts";
+import { StepFailed, type UndoAction } from "./manifest.ts";
 import { HOST_PACKAGES, RUNTIME_ROOT, gvisorDir, kataDir } from "./pins.ts";
 
 export interface InstallInput {
@@ -205,26 +205,44 @@ export const engineStep: Step = {
     const unit = `/etc/systemd/system/${ENGINE_UNIT}`;
     fsx.write(ctx, ENGINE_CONFIG_FILE, JSON.stringify(rackDaemonConfig({ runtime: input.runtime, paths }), null, 2) + "\n", 0o600);
     fsx.write(ctx, unit, rackEngineUnit(), 0o644);
+    // Check the file as written (not the object we meant to write): what dockerd will read.
+    const written = engineConfigProblems(fsx.read(ctx, ENGINE_CONFIG_FILE)?.toString() ?? null, input.runtime);
     // Undo runs last-first: stop the engine, remove its unit, reload, then delete its config and data.
     const undo: UndoAction[] = [
       { op: "rm-tree", path: PATHS.dockerDataDir }, { op: "rm-tree", path: "/run/sdrr" }, { op: "rm", path: ENGINE_CONFIG_FILE },
       { op: "cmd", cmd: "systemctl", args: ["daemon-reload"], tolerate: true }, { op: "rm", path: unit },
       { op: "cmd", cmd: "systemctl", args: ["disable", "--now", ENGINE_UNIT], tolerate: true },
     ];
-    await run(ctx, "systemctl", ["daemon-reload"]);
-    await run(ctx, "systemctl", ["enable", "--now", ENGINE_UNIT]);
-    const docker = new Docker(ctx.exec);
-    const rts = await docker.runtimes();
-    if (rts.includes("runc") && rts.length === 1) throw new Error("the rack engine came up with only runc: refusing");
-    for (const n of rackNetworks(input.spec.jobSubnet, input.spec.svcSubnet)) {
-      if (!(await docker.networkInspect(n.name))) await docker.networkCreate(networkCreateArgs(n));
-      const p = networkProblems(await docker.networkInspect(n.name), n);
-      if (p.length) throw new Error(`network ${n.name}: ${p.join("; ")}`);
+    // From here on a failure still records these undo actions (StepFailed),
+    // so `sdrr remove` stops and deletes an engine that started but failed a check.
+    try {
+      // An unsafe config never starts.
+      if (written.length) throw new Error(`the rack engine's daemon.json is unsafe: ${written.join("; ")}`);
+      await run(ctx, "systemctl", ["daemon-reload"]);
+      await run(ctx, "systemctl", ["enable", "--now", ENGINE_UNIT]);
+      const docker = new Docker(ctx.exec);
+      const info = engineInfoProblems(await docker.info(), input.runtime);
+      if (info.length) throw new Error(`the rack engine came up unsafe: ${info.join("; ")}`);
+      for (const n of rackNetworks(input.spec.jobSubnet, input.spec.svcSubnet)) {
+        if (!(await docker.networkInspect(n.name))) await docker.networkCreate(networkCreateArgs(n));
+        const p = networkProblems(await docker.networkInspect(n.name), n);
+        if (p.length) throw new Error(`network ${n.name}: ${p.join("; ")}`);
+      }
+      for (const img of input.images) await docker.pull(img);
+    } catch (e) {
+      throw new StepFailed(e, undo);
     }
-    for (const img of input.images) await docker.pull(img);
     return undo; // networks and images live in the engine's data dir, removed with it
   },
 };
+
+/** Problems with daemon.json's TEXT (null = missing) for this runtime ([] = fine). */
+export function engineConfigProblems(text: string | null, runtime: RackRuntime): string[] {
+  if (text === null) return ["daemon.json is missing"];
+  let cfg: unknown;
+  try { cfg = JSON.parse(text); } catch { return ["daemon.json is not valid JSON"]; }
+  return daemonConfigProblems(cfg as Record<string, unknown>, runtime);
+}
 
 export const probeStep: Step = {
   id: "probe", title: "Install the self-test probe (read-only)",

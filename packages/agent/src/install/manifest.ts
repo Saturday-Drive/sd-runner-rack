@@ -26,6 +26,19 @@ export type UndoAction =
   /** Put a sysctl back to its previous value. */
   | { op: "sysctl"; key: string; value: string };
 
+/**
+ * A step that failed AFTER changing the system: carries the undo actions for
+ * what it did change, so applyPlan records them and `sdrr remove` still
+ * undoes them. (A plain Error from a step means nothing needs undoing.)
+ */
+export class StepFailed extends Error {
+  readonly undo: UndoAction[];
+  constructor(cause: unknown, undo: UndoAction[]) {
+    super(String((cause as Error)?.message ?? cause));
+    this.undo = undo;
+  }
+}
+
 export interface ManifestEntry { step: string; title: string; at: string; undo: UndoAction[] }
 export interface Manifest { schema: 1; tool: "sdrr"; created_at: string; entries: ManifestEntry[] }
 

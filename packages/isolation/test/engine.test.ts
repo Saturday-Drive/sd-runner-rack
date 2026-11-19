@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { daemonConfigProblems, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks } from "../src/engine.ts";
+import { daemonConfigProblems, engineInfoProblems, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks } from "../src/engine.ts";
 import { RACK_RUNTIMES, RuntimeRefused, assertRackRuntime, isRuncName } from "../src/runtime.ts";
 import { printable } from "../src/printable.ts";
 
@@ -51,6 +51,20 @@ test("daemon.json: refuses runc, a missing runtime binary, and every unsafe edit
     const p = daemonConfigProblems({ ...good, ...over });
     assert.ok(p.some((x) => want.test(x)), `${JSON.stringify(over)} -> ${JSON.stringify(p)}`);
   }
+});
+
+test("S6: daemon.json must make the CONFIGURED runtime the registered default; the running engine too (negative cases)", () => {
+  const good = rackDaemonConfig({ runtime: "gvisor", paths: PATHS });
+  assert.deepEqual(daemonConfigProblems(good, "gvisor"), []);
+  assert.ok(daemonConfigProblems(good, "kata-clh").some((p) => /default-runtime must be the configured kata-clh/.test(p)));
+  assert.ok(daemonConfigProblems({ ...good, runtimes: {} }, "gvisor").some((p) => /runsc is not registered/.test(p)));
+  assert.throws(() => daemonConfigProblems(good, "runc" as never), RuntimeRefused);
+  assert.deepEqual(engineInfoProblems({ runtimes: ["runc", "runsc"], defaultRuntime: "runsc" }, "gvisor"), []);
+  assert.ok(engineInfoProblems({ runtimes: ["runc", "runsc"], defaultRuntime: "runc" }, "gvisor").some((p) => /never runc/.test(p)));
+  assert.ok(engineInfoProblems({ runtimes: ["runsc"], defaultRuntime: "io.containerd.runc.v2" }, "gvisor").some((p) => /never runc/.test(p)));
+  assert.ok(engineInfoProblems({ runtimes: ["runsc"], defaultRuntime: null }, "gvisor").some((p) => /never runc/.test(p)));
+  assert.ok(engineInfoProblems({ runtimes: ["runc"], defaultRuntime: "runsc" }, "gvisor").some((p) => /doesn't have the runsc runtime/.test(p)));
+  assert.ok(engineInfoProblems({ runtimes: ["runsc", "kata-qemu"], defaultRuntime: "kata-qemu" }, "gvisor").some((p) => /expected runsc/.test(p)));
 });
 
 test("systemd unit: own config file, root-only run dir, no socket activation", () => {
