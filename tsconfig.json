@@ -1,6 +1,8 @@
 {
-  // Root files that don't belong to a workspace (config/ tests). Each
-  // workspace has its own tsconfig; `npm run typecheck` runs them all.
+  // Root files that don't belong to a workspace (config/ tests, the e2e
+  // test). Each workspace has its own tsconfig; `npm run typecheck` runs
+  // them all. DOM + JSON: the e2e test runs the broker in-process.
   "extends": "./tsconfig.base.json",
-  "include": ["config"]
+  "compilerOptions": { "lib": ["ES2023", "DOM"], "resolveJsonModule": true },
+  "include": ["config", "test"]
 }

@@ -54,6 +54,31 @@ export class FakeGitHub {
     this.appId = appId;
   }
 
+  /**
+   * The device flow: which App client id it accepts, which user token it
+   * hands out once the person "entered the code", and how many polls answer
+   * authorization_pending first.
+   */
+  deviceFlow = { clientId: "Iv1.testclient", token: "tok-member", pendingPolls: 1, deviceCode: "fake-device-code-1", userCode: "WDJB-MJHT" };
+  /** access_token polls seen (each one, pending or not). */
+  devicePolls = 0;
+
+  private deviceFlowAnswer(path: string, rawBody: string): Response {
+    const j = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    let b: Record<string, unknown>;
+    try { b = JSON.parse(rawBody) as Record<string, unknown>; } catch { return j({ error: "bad_request" }); }
+    // Like GitHub: errors come back as 200 + {error} when JSON is asked for.
+    if (b.client_id !== this.deviceFlow.clientId) return j({ error: "incorrect_client_credentials" });
+    if (path === "/login/device/code") {
+      return j({ device_code: this.deviceFlow.deviceCode, user_code: this.deviceFlow.userCode, verification_uri: "https://github.com/login/device", expires_in: 900, interval: 5 });
+    }
+    if (b.device_code !== this.deviceFlow.deviceCode) return j({ error: "incorrect_device_code" });
+    if (b.grant_type !== "urn:ietf:params:oauth:grant-type:device_code") return j({ error: "unsupported_grant_type" });
+    this.devicePolls++;
+    if (this.devicePolls <= this.deviceFlow.pendingPolls) return j({ error: "authorization_pending" });
+    return j({ access_token: this.deviceFlow.token, token_type: "bearer", scope: "" });
+  }
+
   addRunner(r: Omit<FakeRunner, "id" | "runner_group_id"> & { id?: number }): FakeRunner {
     const runner: FakeRunner = { id: r.id ?? this.nextId++, runner_group_id: this.group.id, ...r };
     this.runners.set(runner.id, runner);
@@ -91,6 +116,11 @@ export class FakeGitHub {
       this.jwksFetches++;
       if (this.redirectPaths.has(path)) return new Response(null, { status: 302, headers: { location: "https://evil.example/jwks" } });
       return j(200, { keys: this.jwks });
+    }
+    // GitHub's OAuth device flow (github.com, not the API): the CLI's calls during
+    // `sdrr enroll`. The broker never calls these; only a machine does.
+    if (url.host === "github.com" && method === "POST" && (path === "/login/device/code" || path === "/login/oauth/access_token")) {
+      return this.deviceFlowAnswer(path, String(init.body ?? ""));
     }
     if (url.host !== "api.github.com") return this.violation(`unexpected host ${url.host}`);
     if (init.redirect !== "manual") return this.violation(`fetch without redirect: "manual" (${String(init.redirect)})`);
