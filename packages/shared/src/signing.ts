@@ -96,19 +96,21 @@ export async function signRequest(i: SignInput): Promise<Record<string, string>>
 /**
  * Remembers nonces. `checkAndStore` returns true if the nonce was ALREADY
  * seen for this machine (a replay), and records it otherwise. Entries may be
- * dropped after `expiresAtMs`; the timestamp window rejects anything older.
- * The broker backs this with D1; tests use the in-memory one below.
+ * dropped once `expiresAtMs` is before `nowMs`; the timestamp window rejects
+ * anything older. `nowMs` is the verifier's clock: a store must never sweep
+ * by a different clock, or a nonce could be dropped the moment it's stored
+ * and the replay accepted. The broker backs this with D1 (swept by its cron);
+ * tests and local tools use the in-memory one below.
  */
 export interface NonceStore {
-  checkAndStore(machineId: string, nonce: string, expiresAtMs: number): Promise<boolean>;
+  checkAndStore(machineId: string, nonce: string, expiresAtMs: number, nowMs: number): Promise<boolean>;
 }
 
 export class MemoryNonceStore implements NonceStore {
   private seen = new Map<string, number>();
-  async checkAndStore(machineId: string, nonce: string, expiresAtMs: number): Promise<boolean> {
+  async checkAndStore(machineId: string, nonce: string, expiresAtMs: number, nowMs: number): Promise<boolean> {
     const k = `${machineId}\n${nonce}`;
-    const now = Date.now();
-    for (const [key, exp] of this.seen) if (exp < now) this.seen.delete(key);
+    for (const [key, exp] of this.seen) if (exp < nowMs) this.seen.delete(key);
     if (this.seen.has(k)) return true;
     this.seen.set(k, expiresAtMs);
     return false;
@@ -159,7 +161,7 @@ export async function verifyRequest(v: VerifyInput): Promise<VerifyResult> {
   if (!valid) return { ok: false, reason: "bad-signature" };
 
   // Keep the nonce until the window has passed for this timestamp.
-  const replay = await v.nonces.checkAndStore(machineId, nonce, tsMs + SIGNATURE_WINDOW_S * 1000);
+  const replay = await v.nonces.checkAndStore(machineId, nonce, tsMs + SIGNATURE_WINDOW_S * 1000, nowMs);
   if (replay) return { ok: false, reason: "replay" };
   return { ok: true, machineId };
 }
