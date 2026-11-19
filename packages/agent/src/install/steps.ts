@@ -9,6 +9,7 @@
 import { RACK_RUNTIMES, daemonConfigProblems, engineInfoProblems, generateRuleset, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks, ENGINE_CONFIG_FILE, ENGINE_UNIT, NEEDS_KVM, type RackRuntime, type RulesetSpec } from "@sdrr/isolation";
 import { PATHS } from "@sdrr/shared";
 import { Docker } from "../docker.ts";
+import { STATUS_DIR } from "../state.ts";
 import { at, downloadVerified, fsx, pins, type InstallCtx } from "./ctx.ts";
 import { StepFailed, type UndoAction } from "./manifest.ts";
 import { HOST_PACKAGES, RUNTIME_ROOT, gvisorDir, kataDir } from "./pins.ts";
@@ -363,6 +364,8 @@ export const agentStep: Step = {
     await run(ctx, "systemctl", ["daemon-reload"]);
     await run(ctx, "systemctl", ["enable", "--now", AGENT_UNIT]);
     return [
+      // Last: the status dir the agent made (after the agent is stopped).
+      { op: "rm-tree", path: STATUS_DIR },
       { op: "rm", path: cfg }, { op: "cmd", cmd: "systemctl", args: ["daemon-reload"], tolerate: true }, { op: "rm", path: unit },
       { op: "cmd", cmd: "systemctl", args: ["disable", "--now", AGENT_UNIT], tolerate: true },
     ];

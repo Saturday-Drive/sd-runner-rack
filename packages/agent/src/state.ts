@@ -3,16 +3,22 @@
  *
  * `sdrr status` runs without sudo (docs/INSTALL.md), so the agent writes a
  * small status file readable by everyone, with no secrets in it: health,
- * isolation result, per-slot state, the runner names of current jobs.
+ * isolation result, per-slot state, the runner names of current jobs. It
+ * lives in its OWN directory, /run/sdrr-status (0755, file 0644): /run/sdrr
+ * holds the rack engine's socket and stays root-only (0700). The modes are
+ * set explicitly, because the agent's unit runs with UMask=0077. Every
+ * problem string is redacted before it's written (token-like text never
+ * reaches a world-readable file).
  * Pausing is a root-owned flag file in the config dir, so it survives
  * reboots; `sdrr pause` (sudo) creates it, `sdrr resume` removes it. The
  * agent finishes the current job and then asks for no more while it exists.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PATHS } from "@sdrr/shared";
 import { ENGINE_CONFIG_FILE } from "@sdrr/isolation";
+import { redact } from "./redact.ts";
 
 export interface AgentPaths {
   configDir: string;
@@ -29,6 +35,9 @@ export interface AgentPaths {
   engineConfig: string;
 }
 
+/** World-readable, secret-free: only status.json lives here. */
+export const STATUS_DIR = "/run/sdrr-status";
+
 export function defaultPaths(): AgentPaths {
   return {
     configDir: PATHS.configDir,
@@ -36,7 +45,7 @@ export function defaultPaths(): AgentPaths {
     runDir: "/run/sdrr",
     scratchRoot: PATHS.scratchDir,
     spoolDir: PATHS.logSpoolDir,
-    statusFile: "/run/sdrr/status.json",
+    statusFile: `${STATUS_DIR}/status.json`,
     pauseFile: `${PATHS.configDir}/paused`,
     rulesFile: `${PATHS.configDir}/sdrr.nft`,
     manifestFile: `${PATHS.configDir}/install-manifest.json`,
@@ -69,9 +78,13 @@ export interface Status {
 
 /** Atomic write (temp + rename), world-readable: no secrets ever go in here. */
 export function writeStatus(path: string, s: Status): void {
-  mkdirSync(dirname(path), { recursive: true });
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  chmodSync(dir, 0o755); // the umask (0077 in the unit) must not make it unreadable
+  const safe: Status = { ...s, problems: s.problems.map((p) => redact(p)) };
   const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n", { mode: 0o644 });
+  writeFileSync(tmp, JSON.stringify(safe, null, 2) + "\n", { mode: 0o644 });
+  chmodSync(tmp, 0o644);
   renameSync(tmp, path);
 }
 

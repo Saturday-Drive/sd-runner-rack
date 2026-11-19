@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { generateMachineKey } from "@sdrr/shared";
 import { Agent, BACKOFF_MAX_MS, BACKOFF_MIN_MS, afterOutcome, nextBackoff, type AgentDeps } from "../src/agent.ts";
@@ -9,7 +9,7 @@ import { Docker } from "../src/docker.ts";
 import { collectHostFacts, lanNamesFor, parseDefaultRoute, parseHostIps, parsePrefix, sweepList, hostControlPorts, jobLimits } from "../src/hostfacts.ts";
 import { ImageManager, digestOf, runnerExpired } from "../src/images.ts";
 import { cleanupAll, installSignalCleanup, newRegistry, sweepLeftovers } from "../src/registry.ts";
-import { isPaused, pathsUnder, pause, readStatus, resume, writeStatus } from "../src/state.ts";
+import { defaultPaths, isPaused, pathsUnder, pause, readStatus, resume, writeStatus } from "../src/state.ts";
 import { BASE_IMAGE, fakeHost } from "./fakehost.ts";
 import { fakeExec, quietLog, withTmp } from "./helpers.ts";
 
@@ -303,3 +303,24 @@ test("S3: an exception inside a slot becomes an unhealthy outcome with the reaso
   await agent.heartbeatOnce();
   assert.equal(sent!.healthy, false);
 });
+
+test("status: its own world-readable dir (not the root-only /run/sdrr), modes survive UMask=0077, problems redacted", () => withTmp((dir) => {
+  const d = defaultPaths();
+  assert.equal(d.statusFile, "/run/sdrr-status/status.json");
+  assert.ok(!d.statusFile.startsWith(`${d.runDir}/`), "never inside the engine's socket dir");
+  const p = pathsUnder(dir);
+  // Fake token-shaped strings, built at runtime (never a literal credential in the repo).
+  const fakeGh = ["ghs", "x".repeat(36)].join("_");
+  const fakeJit = "eyJ".padEnd(300, "A");
+  const old = process.umask(0o077); // the agent unit's UMask
+  try {
+    writeStatus(p.statusFile, { schema: 1, updated_at: "x", machine_id: "abcdefghij", health: "unhealthy", isolation: "failed",
+      problems: [`broker said: Bearer ${fakeGh}`, `SDRR_JIT_CONFIG=${fakeJit}`, `token ${fakeGh}`],
+      paused: false, broker_status: "approved", runtime: "gvisor", flavors: [], slots: [] });
+  } finally { process.umask(old); }
+  assert.equal(statSync(join(dir, "run/sdrr-status")).mode & 0o777, 0o755);
+  assert.equal(statSync(p.statusFile).mode & 0o777, 0o644);
+  const text = readFileSync(p.statusFile, "utf8");
+  assert.ok(!text.includes(fakeGh) && !text.includes(fakeJit.slice(0, 40)), text);
+  assert.match(text, /REDACTED/);
+}));

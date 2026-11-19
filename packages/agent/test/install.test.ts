@@ -410,3 +410,14 @@ test("remove runs apt-get update AFTER the Docker source is gone", () => withTmp
   await removeAll(ctx, MANIFEST);
   assert.deepEqual(seen, [false], "one update, with the source already removed");
 }));
+
+test("remove also takes back the agent's world-readable status dir", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const ctx = ctxFor(root, state());
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  mkdirSync(join(root, "run/sdrr-status"), { recursive: true });
+  writeFileSync(join(root, "run/sdrr-status/status.json"), "{}");
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.deepEqual(snapshotTree(root), before);
+}));

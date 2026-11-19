@@ -10,10 +10,11 @@
  *     (the NEXT warm runner gets it). Image swaps never cost a job.
  *   - A machine whose runner version is past GitHub's deadline is unhealthy
  *     (GitHub stops sending jobs 63 days after a newer runner ships).
- *   - 🔶 Signature verification (cosign) of the image flavors: the M5 image
- *     workflow signs them; until a verifier is configured, `requireSignature`
- *     makes the agent refuse unverified images (fail closed), and it's off
- *     by default only for digest-pinned refs from this repo's config.
+ *   - ⚠️ No signature verification yet: images are trusted by digest
+ *     pinning ONLY (the reviewed digests in agent.json). Cosign signing and
+ *     verification of the flavors are M5. The optional `verify` hook is the
+ *     seam for it: when one is passed, an image becomes ready only after it
+ *     passes. main.ts passes none today.
  */
 
 import type { Flavor } from "@sdrr/shared";

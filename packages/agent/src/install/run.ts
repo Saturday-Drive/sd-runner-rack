@@ -48,7 +48,7 @@ async function undoOne(ctx: InstallCtx, a: UndoAction): Promise<void> {
     case "rm": fsx.rm(ctx, a.path); return;
     case "rm-tree": {
       // Only trees enroll creates: never "/", a top-level dir, or a home.
-      if (!/^\/(etc\/sd-runner-rack|var\/lib\/sdrr|opt\/sdrr|run\/sdrr)(\/|$)/.test(a.path)) throw new Error(`refusing to remove ${a.path}: not an sdrr path`);
+      if (!/^\/(etc\/sd-runner-rack|var\/lib\/sdrr|opt\/sdrr|run\/sdrr|run\/sdrr-status)(\/|$)/.test(a.path)) throw new Error(`refusing to remove ${a.path}: not an sdrr path`);
       fsx.rmTree(ctx, a.path);
       return;
     }
