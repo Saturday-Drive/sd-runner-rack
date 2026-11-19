@@ -86,8 +86,11 @@ test("GitHubClient.getOrgRepo: one allowlisted GET, 404 is null, bad names refus
   assert.deepEqual(await client.getOrgRepo("nf-workflows"), LIVE);
   assert.ok(gh.calls.includes("GET /repos/Saturday-Drive/nf-workflows"));
   assert.equal(await client.getOrgRepo("does-not-exist"), null);
+  // A leading dot is a valid name (Saturday-Drive/.github), same rule as the config.
+  assert.equal(await client.getOrgRepo(".github"), null);
+  assert.ok(gh.calls.includes("GET /repos/Saturday-Drive/.github"));
   const before = net;
-  for (const bad of ["..", ".", ".hidden", "a/b", "nf-workflows/../x", "", "x".repeat(101), "a b", "a?x=1", "%2e%2e"]) {
+  for (const bad of ["..", ".", "a/b", "nf-workflows/../x", "", "x".repeat(101), "a b", "a?x=1", "%2e%2e"]) {
     await assert.rejects(client.getOrgRepo(bad), GitHubRefused, bad);
   }
   // The allowlist refuses other owners and nested paths even through call().

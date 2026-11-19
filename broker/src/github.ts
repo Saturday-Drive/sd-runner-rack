@@ -24,8 +24,8 @@ export type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 const API = "https://api.github.com";
 const ORG_SEG = encodeURIComponent(ORG);
 const TEAM_SEG = encodeURIComponent(ADMIN_TEAM);
-/** A repo name segment: no leading dot (so never "." or ".."), GitHub's charset, 1-100 chars. */
-const REPO_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/;
+/** A repo name segment: GitHub's charset, 1-100 chars, never "." or ".." (".github" is fine). Same rule as runner-group.ts. */
+const REPO_NAME = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 
 /** [method, path regex, credential] — the complete list of GitHub calls the broker may make. */
 const ALLOWED: ReadonlyArray<readonly [string, RegExp, "app-jwt" | "installation" | "user"]> = [
@@ -40,7 +40,7 @@ const ALLOWED: ReadonlyArray<readonly [string, RegExp, "app-jwt" | "installation
   // The watchdog: is each workflow-only repo (runner-group.json
   // workflow_repositories) still a private org repo? Read-only (Metadata:
   // read). The name rule refuses "." / ".." and anything with a slash.
-  ["GET", new RegExp(`^/repos/${ORG_SEG}/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$`), "installation"],
+  ["GET", new RegExp(`^/repos/${ORG_SEG}/(?!\\.{1,2}$)[A-Za-z0-9._-]{1,100}$`), "installation"],
   // The daily "is the owner still in the org?" check (needs Members: read on the App).
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/members/[A-Za-z0-9-]{1,39}$`), "installation"],
   // A person's user token is used for exactly one call: who are you? Membership

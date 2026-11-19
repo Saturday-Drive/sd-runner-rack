@@ -9,6 +9,7 @@
 # flavor can bake it in and a rack E2E job needs no token.
 #
 #   wp/e2e/sync.sh import <toolkit|data> <40-hex commit>   a person, at a terminal
+#   wp/e2e/sync.sh check <toolkit|data>                    a reviewer: re-fetch and compare (provenance)
 #   wp/e2e/sync.sh verify                                  anyone, CI included (read-only)
 #   wp/e2e/sync.sh hash <dir>                              print a directory's tree hash
 #
@@ -17,8 +18,9 @@
 #   1. Refuses unless a person runs it at a terminal, outside CI (like
 #      setup.sh: THREAT-MODEL rule 6, opt-in by a person; nothing syncs
 #      automatically).
-#   2. Fetches exactly that commit into a throwaway repo in a temp dir, with
-#      the person's own git credentials (their credential helper, e.g.
+#   2. Fetches the source's default branch into a throwaway repo in a temp
+#      dir and requires the commit to be on it (never an unmerged branch or a
+#      PR head), with the person's own git credentials (their credential helper, e.g.
 #      `gh auth setup-git`). No token is read, passed or stored by this
 #      script; the remote URL carries none; the temp dir is deleted.
 #   3. Checks the commit's tree before writing anything: refuses symlinks,
@@ -42,7 +44,11 @@
 #
 # verify (CI runs it, and wp/e2e/snapshot.test.ts re-implements the hash):
 # each lock file matches its directory byte for byte, no stray files or
-# directories, nothing but regular files, and the scan still passes.
+# directories, nothing but regular files, and the scan still passes. It
+# can't tell where the files came from: a PR that edits files and rewrites
+# the lock hash passes it. check closes that gap (it rebuilds the snapshot
+# from source_commit), but needs access to the source repo, so a reviewer
+# runs it on every PR touching wp/e2e/.
 #
 # Tests: bash wp/e2e/test-sync.sh (sources this file; nothing runs on source).
 set -uo pipefail
@@ -182,6 +188,9 @@ SECRET_RES=(
 	'glpat-[A-Za-z0-9_-]{20,}'
 	'npm_[A-Za-z0-9]{36}'
 	'SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}'
+	'eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
+	'hooks\.slack\.com/(services|workflows|triggers)/[A-Za-z0-9/_-]{20,}'
+	'discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,}'
 	'https?://[^/[:space:]:@"'"'"']+:[^/[:space:]@"'"'"']+@[A-Za-z0-9.-]+'
 )
 # Personal data: email addresses, except on reserved test domains (RFC 2606 / 6761).
@@ -211,7 +220,7 @@ scan_tree() {
 	for re in "${res[@]}"; do
 		kind=credential; [ "$re" = "$EMAIL_RE" ] && kind="personal data (email)"
 		# grep: 0 = matches, 1 = none, anything else = it couldn't scan: fail closed.
-		(cd "$dir" && LC_ALL=C grep -rnoaE -e "$re" .) >"$out" 2>/dev/null
+		(cd "$dir" || exit 2; LC_ALL=C grep -rnoaE -e "$re" .) >"$out" 2>/dev/null
 		rc=$?
 		[ "$rc" -le 1 ] || { echo "sync.sh: the scan could not run (grep exit $rc)" >&2; rm -f "$out"; return 1; }
 		while IFS= read -r line; do
@@ -231,7 +240,7 @@ scan_tree() {
 	done
 	# Image metadata (camera, time, often GPS location): an EXIF block (APP1
 	# "Exif\0\0") or XMP GPS tags. Strip them in the original repo instead.
-	(cd "$dir" && LC_ALL=C grep -rlaP -e 'Exif\x00\x00|exif:GPS' .) >"$out" 2>/dev/null
+	(cd "$dir" || exit 2; LC_ALL=C grep -rlaP -e 'Exif\x00\x00|exif:GPS' .) >"$out" 2>/dev/null
 	rc=$?
 	[ "$rc" -le 1 ] || { echo "sync.sh: the metadata scan could not run (grep exit $rc)" >&2; rm -f "$out"; return 1; }
 	while IFS= read -r file; do
@@ -248,15 +257,31 @@ scan_tree() {
 
 # ---------------------------------------------------------------- import
 
-# fetch_commit <repo> <sha> <git dir>: a throwaway repo holding exactly that commit.
+# fetch_commit <repo> <sha> <git dir>: a throwaway bare repo holding the
+# source's default branch, and the commit, which must be on that branch.
+# Fetching by SHA alone would accept any commit GitHub serves (an unmerged PR
+# branch, another branch); the snapshot is of reviewed work on the default
+# branch only. Returns 1 when it can't fetch or the commit isn't there, 4
+# when the commit exists but isn't on the default branch.
 fetch_commit() {
-	local repo="$1" sha="$2" g="$3"
+	local repo="$1" sha="$2" g="$3" url head
+	url="$(source_url "$repo")"
 	git init -q --bare "$g" || return 1
-	# --depth 1 by SHA: GitHub serves any reachable commit by id. No tags, no
-	# submodules, nothing checked out (bare), no hooks run.
-	git --git-dir="$g" -c protocol.version=2 fetch --quiet --depth 1 --no-tags --no-recurse-submodules \
-		"$(source_url "$repo")" "$sha" 2>&1 | sed 's/^/  git: /' >&2
-	[ "$(git --git-dir="$g" rev-parse --verify --quiet "$sha^{commit}" 2>/dev/null)" = "$sha" ]
+	# The default branch, as the source names it (HEAD -> refs/heads/<name>).
+	head="$(git --git-dir="$g" ls-remote --symref "$url" HEAD 2>/dev/null | sed -n 's/^ref: \(refs\/heads\/[^[:space:]]*\)[[:space:]]*HEAD$/\1/p')"
+	[[ "$head" =~ ^refs/heads/[A-Za-z0-9._/-]+$ ]] || { echo "sync.sh: could not find $repo's default branch" >&2; return 1; }
+	# The whole default branch (these repos are a few MB), so ancestry can be
+	# checked. No tags, no submodules, nothing checked out (bare), no hooks run.
+	git --git-dir="$g" -c protocol.version=2 fetch --quiet --no-tags --no-recurse-submodules \
+		"$url" "+$head:refs/sdrr/default" 2>&1 | sed 's/^/  git: /' >&2
+	if [ "$(git --git-dir="$g" rev-parse --verify --quiet "$sha^{commit}" 2>/dev/null)" != "$sha" ]; then
+		# Not on the default branch's history. Does the commit exist at all? (Only for the message.)
+		git --git-dir="$g" fetch --quiet --depth 1 --no-tags --no-recurse-submodules "$url" "$sha" >/dev/null 2>&1 \
+			&& [ "$(git --git-dir="$g" rev-parse --verify --quiet "$sha^{commit}" 2>/dev/null)" = "$sha" ] \
+			|| return 1
+	fi
+	git --git-dir="$g" merge-base --is-ancestor "$sha" refs/sdrr/default || {
+		echo "sync.sh: refused: $sha is not on $repo's default branch (${head#refs/heads/})" >&2; return 4; }
 }
 
 # extract_tree <git dir> <sha> <out dir>: check every entry, write kept blobs. Prints "<files> <bytes>".
@@ -287,10 +312,35 @@ extract_tree() {
 	printf '%s %s\n' "$files" "$bytes"
 }
 
-# ignored_by_repo <staged dir> <name>: paths this repo's .gitignore would drop.
+# ignored_by_repo <staged dir> <name>: paths this repo's .gitignore would
+# drop, one per line. check-ignore exits 0 (some ignored) or 1 (none); any
+# other status means it couldn't check: return 1 (fail closed).
 ignored_by_repo() {
-	(cd "$1" && find . -type f -print0) | sed -z "s|^\./|wp/e2e/$2/|" \
-		| git -C "$REPO_ROOT" check-ignore --no-index --stdin -z 2>/dev/null | tr '\0' '\n'
+	local list rc
+	list="$( (cd "$1" || exit 2; find . -type f -print0) | sed -z "s|^\./|wp/e2e/$2/|" \
+		| git -C "$REPO_ROOT" check-ignore --no-index --stdin -z 2>/dev/null | tr '\0' '\n'; exit "${PIPESTATUS[2]}")"
+	rc=$?
+	[ "$rc" -le 1 ] || return 1
+	printf '%s' "$list"
+}
+
+# stage <name> <sha> <tmp>: fetch, check, extract, ignore-check and scan
+# into <tmp>/out. Prints "<files> <bytes>". Exits the (sub)shell on any refusal.
+stage() {
+	local name="$1" sha="$2" tmp="$3" repo counts ignored rc
+	repo="$(source_repo "$name")"
+	say "Fetching $repo at $sha (with your own git credentials) ..." >&2
+	fetch_commit "$repo" "$sha" "$tmp/src.git"
+	rc=$?
+	[ "$rc" = 4 ] && refuse "only commits on the source's default branch are imported. Nothing changed."
+	[ "$rc" = 0 ] || die "could not fetch commit $sha from $repo (wrong commit, no access, or offline). Nothing changed."
+	say "Checking the tree and writing the files ..." >&2
+	counts="$(extract_tree "$tmp/src.git" "$sha" "$tmp/out")" || exit $?
+	ignored="$(ignored_by_repo "$tmp/out" "$name")" || die "could not check the files against this repo's .gitignore"
+	[ -z "$ignored" ] || refuse "this repo's .gitignore would drop these files, so the snapshot couldn't be committed whole: $(printf '%s' "$ignored" | tr '\n' ' ')"
+	say "Scanning for credentials and personal data ..." >&2
+	scan_tree "$tmp/out" "$name/" || refuse "the scan failed. Nothing changed."
+	printf '%s\n' "$counts"
 }
 
 # write_lock <name> <repo> <sha> <dir> <files> <bytes> -> wp/e2e/<name>.lock.json
@@ -313,7 +363,7 @@ write_lock() {
 }
 
 cmd_import() {
-	local name="${1:-}" sha="${2:-}" repo tmp counts files bytes ignored
+	local name="${1:-}" sha="${2:-}" repo tmp counts files bytes
 	[ $# -eq 2 ] || die "usage: wp/e2e/sync.sh import <toolkit|data> <40-hex commit>"
 	repo="$(source_repo "$name")" || die "unknown snapshot '$name' (toolkit or data)"
 	[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "the commit must be a full 40-character lowercase SHA (got '$sha')"
@@ -322,19 +372,41 @@ cmd_import() {
 	tmp="$(mktemp -d)" || die "no temp dir"
 	# shellcheck disable=SC2064
 	trap "rm -rf '$tmp'" EXIT
-	say "Fetching $repo at $sha (with your own git credentials) ..."
-	fetch_commit "$repo" "$sha" "$tmp/src.git" || die "could not fetch commit $sha from $repo (wrong commit, no access, or offline). Nothing changed."
-	say "Checking the tree and writing the files ..."
-	counts="$(extract_tree "$tmp/src.git" "$sha" "$tmp/out")" || exit $?
+	counts="$(stage "$name" "$sha" "$tmp")" || exit $?
 	read -r files bytes <<<"$counts"
-	ignored="$(ignored_by_repo "$tmp/out" "$name")"
-	[ -z "$ignored" ] || refuse "this repo's .gitignore would drop these files, so the snapshot couldn't be committed whole: $(printf '%s' "$ignored" | tr '\n' ' ')"
-	say "Scanning for credentials and personal data ..."
-	scan_tree "$tmp/out" "$name/" || refuse "the scan failed. Nothing changed."
 	rm -rf "${E2E_DIR:?}/$name" && mv "$tmp/out" "$E2E_DIR/$name" || die "could not replace wp/e2e/$name"
 	write_lock "$name" "$repo" "$sha" "$E2E_DIR/$name" "$files" "$bytes" || die "could not write wp/e2e/$name.lock.json"
 	say "Imported $files files ($bytes bytes) into wp/e2e/$name; tree_sha256 $(jq -r .tree_sha256 "$E2E_DIR/$name.lock.json")."
-	say "Next: check that $sha is on $repo's default branch, then commit wp/e2e/$name and wp/e2e/$name.lock.json in a PR for review."
+	say "Next: commit wp/e2e/$name and wp/e2e/$name.lock.json in a PR for review. The reviewer runs: wp/e2e/sync.sh check $name"
+}
+
+# ---------------------------------------------------------------- check (provenance)
+
+# cmd_check <name>: re-fetch the lock file's source_commit (it must still be
+# on the source's default branch), rebuild the snapshot in a temp dir with
+# the same rules, and compare it with the lock file AND the committed
+# directory. This is what ties the committed files to the source: `verify`
+# only proves the files match the lock, and a PR could change both. Needs the
+# person's own access to the source repo, so CI can't run it; a reviewer runs
+# it on every PR that touches wp/e2e/. Read-only here.
+cmd_check() {
+	local name="${1:-}" lock sha tmp want rebuilt committed
+	[ $# -eq 1 ] || die "usage: wp/e2e/sync.sh check <toolkit|data>"
+	source_repo "$name" >/dev/null || die "unknown snapshot '$name' (toolkit or data)"
+	lock="$E2E_DIR/$name.lock.json"
+	sha="$(jq -er '.source_commit | select(test("^[0-9a-f]{40}$"))' "$lock" 2>/dev/null)" || die "no valid wp/e2e/$name.lock.json"
+	want="$(jq -r .tree_sha256 "$lock")"
+	tmp="$(mktemp -d)" || die "no temp dir"
+	# shellcheck disable=SC2064
+	trap "rm -rf '$tmp'" EXIT
+	stage "$name" "$sha" "$tmp" >/dev/null || exit $?
+	rebuilt="$(tree_hash "$tmp/out")" committed="$(tree_hash "$E2E_DIR/$name")"
+	if [ "$rebuilt" = "$want" ] && [ "$committed" = "$want" ]; then
+		say "check: $name: the committed snapshot is exactly $(source_repo "$name")@$sha ($want)"
+		return 0
+	fi
+	say "check: $name: MISMATCH. Rebuilt from $sha: $rebuilt; lock file: $want; committed files: $committed. Do not merge."
+	return 1
 }
 
 # ---------------------------------------------------------------- verify
@@ -372,8 +444,9 @@ main() {
 	case "${1:-}" in
 		import) shift; cmd_import "$@" ;;
 		verify) cmd_verify ;;
+		check) shift; cmd_check "$@" ;;
 		hash) [ -d "${2:-}" ] || die "usage: wp/e2e/sync.sh hash <dir>"; tree_hash "$2" ;;
-		*) die "usage: wp/e2e/sync.sh import <toolkit|data> <40-hex commit> | verify | hash <dir>" ;;
+		*) die "usage: wp/e2e/sync.sh import <toolkit|data> <40-hex commit> | check <toolkit|data> | verify | hash <dir>" ;;
 	esac
 }
 

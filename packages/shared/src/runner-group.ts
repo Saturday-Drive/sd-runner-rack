@@ -48,7 +48,9 @@ const workflowRef = str({
 /** The only refs a workflow in a `workflow_repositories` repo may be pinned to: main, or a full commit SHA. */
 const CROSS_REPO_REF = /@(?:refs\/heads\/main|[0-9a-f]{40})$/;
 
-const repoName = str({ min: 3, max: 140, pattern: new RegExp(`^${ORG}/[A-Za-z0-9._-]{1,100}$`) });
+// GitHub's repo-name charset; never "." or ".." (".github" is a real repo name). The broker's
+// GET /repos allowlist uses the same rule (broker/src/github.ts REPO_NAME).
+const repoName = str({ min: 3, max: 140, pattern: new RegExp(`^${ORG}/(?!\\.{1,2}$)[A-Za-z0-9._-]{1,100}$`) });
 
 const shape: Validator<RunnerGroupConfig> = objectWithOptional(
   {
@@ -66,7 +68,9 @@ const shape: Validator<RunnerGroupConfig> = objectWithOptional(
 
 /** The repo part (`saturday-drive/<name>`) of a workflow ref, lowercased. */
 export function workflowRepo(ref: string): string {
-  return ref.split("/.github/")[0]!.toLowerCase();
+  // The first two path segments (owner/name). Not a split on "/.github/": the
+  // repo itself may be named .github (Saturday-Drive/.github/.github/workflows/x.yml).
+  return ref.split("/").slice(0, 2).join("/").toLowerCase();
 }
 
 export function validateRunnerGroupConfig(v: unknown): Result<RunnerGroupConfig> {

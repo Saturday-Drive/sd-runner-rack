@@ -72,16 +72,27 @@ BROKER="https://127.0.0.1:$PORT"
 LABELS='["self-hosted","sd-rack","linux","x64","img-node"]'
 LABELS_C='["self-hosted","sd-rack","linux","x64","img-node"]'
 
+# pick.sh reads the broker URL from config/rack.json next to its own
+# checkout (../../config/rack.json), never from the environment. So the
+# tests run a copy in a temp "repo" whose rack config points at the fake.
+A="$T/repo/actions/pick-runner"
+mkdir -p "$A" "$T/repo/config" "$T/tmpd"
+cp "$HERE/pick.sh" "$A/pick.sh"
+rack_config() { # <json>
+	printf '%s\n' "$1" >"$T/repo/config/rack.json"
+}
+rack_config "{\"rack_config_version\":3,\"broker_url\":\"$BROKER\"}"
+
 # pick <mode> [VAR=value ...]: run pick.sh against the fake in <mode>.
 # Sets $rc, $runner, $source; output in $T/pick.out.
 pick() {
 	local mode="$1"; shift
 	printf '%s\n' "$mode" >"$LOG.mode"
 	: >"$LOG"; : >"$T/out"
-	env -i PATH="$PATH" HOME="$T" CURL_CA_BUNDLE="$T/cert.pem" GITHUB_OUTPUT="$T/out" \
-		PICK_LABELS="$LABELS" PICK_FALLBACK='"ubuntu-latest"' PICK_BROKER_URL="$BROKER" PICK_TIMEOUT=2 \
+	env -i PATH="$PATH" HOME="$T" TMPDIR="$T/tmpd" CURL_CA_BUNDLE="$T/cert.pem" GITHUB_OUTPUT="$T/out" \
+		PICK_LABELS="$LABELS" PICK_FALLBACK='"ubuntu-latest"' PICK_TIMEOUT=2 \
 		ACTIONS_ID_TOKEN_REQUEST_URL="$BROKER/oidc?api-version=2.0" ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token-1 \
-		"$@" bash "$HERE/pick.sh" >"$T/pick.out" 2>&1
+		"$@" bash "$A/pick.sh" >"$T/pick.out" 2>&1
 	rc=$?
 	runner="$(sed -n 's/^runner=//p' "$T/out")"
 	source="$(sed -n 's/^source=//p' "$T/out")"
@@ -107,8 +118,27 @@ grep -q '"path":"/capacity".*"labels":"self-hosted,sd-rack,linux,x64,img-node"' 
 grep -q '"path":"/capacity".*"authorization":"Bearer eyJ' "$LOG" && ok || bad "capacity must carry the OIDC token as a bearer"
 grep -q '::add-mask::eyJ' "$T/pick.out" && ok || bad "the OIDC token must be masked"
 [ "$(grep -c '"path":"/capacity"' "$LOG")" = 1 ] && ok || bad "exactly one capacity call"
-# A trailing slash on the broker URL is fine.
-pick idle PICK_BROKER_URL="$BROKER/"; expect_rack "broker url with a trailing slash"
+[ -z "$(ls -A "$T/tmpd")" ] && ok || bad "nothing may be written to the temp dir (the token stays in memory)"
+grep -rqs 'eyJhbGciOiJSUzI1NiJ9' "$T/tmpd" "$T/repo" && bad "the OIDC token reached a file" || ok
+
+# The broker URL can't be redirected by the caller: an env var is ignored.
+pick idle PICK_BROKER_URL="https://evil.example" BROKER_URL="https://evil.example"; expect_rack "an env broker url is ignored"
+grep -q '"path":"/capacity"' "$LOG" && ok || bad "the call still went to the configured broker"
+# Unpublished rack config (version 0, no broker_url), as committed today: the
+# fallback, and no OIDC token is even asked for.
+cp "$HERE/../../config/rack.json" "$T/repo/config/rack.json"
+pick idle; expect_hosted "unpublished rack config (the real config/rack.json)"
+[ -s "$LOG" ] && bad "an unpublished rack must not ask for a token or call anything" || ok
+grep -q 'not published' "$T/pick.out" && ok || bad "unpublished: says why"
+for cfg in '' 'not json' '{"broker_url":"http://127.0.0.1:1"}' '{"broker_url":"https://user@x.example"}' \
+	'{"broker_url":"https://x.example/path"}' '{"broker_url":"https://X.example"}' '{"broker_url":5}'; do
+	rack_config "$cfg"
+	pick idle; expect_hosted "rack config broker_url: $cfg"
+	[ -s "$LOG" ] && bad "a bad broker_url ($cfg) must not ask for a token" || ok
+done
+rm -f "$T/repo/config/rack.json"
+pick idle; expect_hosted "no rack config file"
+rack_config "{\"rack_config_version\":3,\"broker_url\":\"$BROKER\"}"
 
 # Broker failures: always the hosted fallback, never the rack.
 pick none; expect_hosted "none idle"
@@ -131,11 +161,10 @@ pick token-bad; expect_hosted "the OIDC answer isn't a JWT"
 grep -q '"path":"/capacity"' "$LOG" && bad "a bad OIDC answer must not reach the broker" || ok
 pick idle ACTIONS_ID_TOKEN_REQUEST_URL= ; expect_hosted "no id-token permission"
 pick idle ACTIONS_ID_TOKEN_REQUEST_TOKEN=wrong; expect_hosted "the OIDC request token is refused"
-# Nothing listening: a network error is the fallback.
-pick idle PICK_BROKER_URL="https://127.0.0.1:1"; expect_hosted "broker unreachable"
-# A plain-http broker is refused up front (the token never goes over http).
-pick idle PICK_BROKER_URL="http://127.0.0.1:$PORT"; expect_refused "http broker url"
-grep -q '"path":"/oidc"' "$LOG" && bad "an http broker url must be refused before any token is asked" || ok
+# Nothing listening: a network error is the fallback (the token was asked, then nothing answers).
+rack_config '{"rack_config_version":3,"broker_url":"https://127.0.0.1:1"}'
+pick idle; expect_hosted "broker unreachable"
+rack_config "{\"rack_config_version\":3,\"broker_url\":\"$BROKER\"}"
 # An http OIDC request URL (not GitHub's): curl refuses it (--proto =https), so the fallback.
 pick idle ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$PORT/oidc?x=1"; expect_hosted "http OIDC request url"
 
@@ -158,13 +187,20 @@ for l in \
 	pick idle PICK_LABELS="$l"; expect_refused "labels: $l"
 done
 [ -s "$LOG" ] && bad "a refused label set must not reach the broker" || ok
-for f in '"self-hosted"' '["ubuntu-latest","self-hosted"]' '["SD-RACK"]' 'ubuntu-latest' '[]' '""' '["ubuntu latest"]' '{"group":"x"}' ''; do
+# Fallbacks that aren't GitHub-hosted labels. GitHub matches runs-on labels
+# against self-hosted runners even without "self-hosted", so "linux" alone
+# could land on a team machine.
+for f in '"self-hosted"' '["ubuntu-latest","self-hosted"]' '["SD-RACK"]' '"linux"' '["linux","x64"]' '["img-node"]' \
+	'["ubuntu-latest","linux"]' '["ubuntu-latest","sd-rack"]' '"sdrr-rack"' '"Ubuntu-latest"' '"ubuntu-"' '"ubuntu"' \
+	'ubuntu-latest' '[]' '""' '["ubuntu latest"]' '{"group":"x"}' ''; do
 	pick idle PICK_FALLBACK="$f"; expect_refused "fallback: $f"
 done
-pick none PICK_FALLBACK='["ubuntu-24.04"]'
-[ "$rc" = 0 ] && [ "$runner" = '["ubuntu-24.04"]' ] && ok || bad "an array fallback is passed through: $runner"
-for u in "" "ftp://x.example" "https://user@x.example" "https://x.example/?q=1" "https://x.example/#f" "https://x.example/a b" 'https://x.example/$(id)'; do
-	pick idle PICK_BROKER_URL="$u"; expect_refused "broker url: $u"
+# A fallback label that is also one of the rack labels is refused.
+pick idle PICK_LABELS='["self-hosted","sd-rack","ubuntu-big"]' PICK_FALLBACK='"ubuntu-big"'; expect_refused "a fallback that is a rack label"
+[ -s "$LOG" ] && bad "a refused fallback must not reach the broker" || ok
+for f in '["ubuntu-24.04"]' '"ubuntu-24.04-arm"' '"windows-2025"' '"macos-15"' '"ubuntu-latest-m"'; do
+	pick none PICK_FALLBACK="$f"
+	[ "$rc" = 0 ] && [ "$runner" = "$(printf '%s' "$f" | jq -c .)" ] && ok || bad "hosted fallback $f is passed through: rc=$rc $runner"
 done
 for t in 0 61 abc -1; do pick idle PICK_TIMEOUT="$t"; expect_refused "timeout $t"; done
 

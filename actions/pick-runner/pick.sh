@@ -4,36 +4,50 @@
 #
 # Env (from action.yml inputs; never interpolated into code):
 #   PICK_LABELS      JSON array of rack labels (must include self-hosted, sd-rack)
-#   PICK_FALLBACK    JSON string or array of strings: a hosted runner (never self-hosted)
-#   PICK_BROKER_URL  https base URL of the broker
+#   PICK_FALLBACK    JSON string or array of strings: GitHub-hosted labels only
 #   PICK_TIMEOUT     seconds per HTTP call (1-60, default 10)
 #   ACTIONS_ID_TOKEN_REQUEST_URL / _TOKEN  set by GitHub when the job has id-token: write
 #
-# Two kinds of failure, on purpose handled differently:
-#   - The CALLER's inputs are wrong (bad labels, a self-hosted or malformed
-#     fallback, a non-https broker URL): exit 1. A misconfigured workflow
-#     should be fixed, not silently routed somewhere.
-#   - The BROKER can't answer (no OIDC token, network error, timeout, any
-#     non-200, a malformed or mismatched answer): pick the fallback and warn.
-#     This fail-open path is availability only: it routes the job to a
-#     GitHub-hosted runner, which is where it would run without the rack.
-#     It never routes a job TO the rack; only a well-formed 200 with idle > 0
-#     for exactly the requested labels does.
+# The broker URL is NOT an input: it is read from config/rack.json
+# (`broker_url`) in this action's own checkout, i.e. this repo at the commit
+# the caller pinned. A caller, a repo variable or a job `env:` can't point
+# the OIDC token at another host. Unpublished rack config (no broker_url):
+# the fallback, without asking for a token.
 #
-# The OIDC token is passed to curl on stdin (curl -K -), never on the command
-# line (visible in the process list) and never written to disk. It is masked
-# in the log first. Redirects are not followed (no -L), only https is allowed
-# (--proto =https), and answers are capped at 64 KiB.
+# Two kinds of failure, on purpose handled differently:
+#   - The CALLER's inputs are wrong (bad labels, a fallback that isn't a
+#     GitHub-hosted label): exit 1. A misconfigured workflow should be fixed,
+#     not silently routed somewhere.
+#   - The BROKER can't answer (no rack config, no OIDC token, network error,
+#     timeout, any non-200, a malformed or mismatched answer): pick the
+#     fallback and warn. This fail-open path is availability only: it routes
+#     the job to a GitHub-hosted runner, which is where it would run without
+#     the rack. Only a well-formed 200 with idle > 0 for exactly the requested
+#     labels routes a job to the rack.
+#
+# The OIDC token is passed to curl on stdin (curl -K -), never on a command
+# line (visible in the process list), and every answer is held in memory,
+# never written to disk. The token is masked in the log first. Redirects are
+# not followed, only https is allowed (--proto =https), and answers are
+# capped at 64 KiB.
 #
 # Outputs (to $GITHUB_OUTPUT): runner=<compact JSON>, source=rack|hosted
 # Tests: bash actions/pick-runner/test-pick-runner.sh
 set -uo pipefail
 
 AUDIENCE="sdrr-broker"
+# This repo's rack config, relative to this script (actions/pick-runner/pick.sh).
+RACK_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)/config/rack.json"
 # The broker's label rule (packages/shared/src/api.ts `label`): lowercase, digits, dashes.
 LABEL_RE='^[a-z0-9][a-z0-9-]{0,63}$'
-# A hosted runner label (ubuntu-latest, ubuntu-24.04, ubuntu-latest-m, windows-2025, ...).
-HOSTED_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'
+# GitHub-hosted runner labels only: ubuntu-*, windows-*, macos-* (ubuntu-latest,
+# ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15, larger runners named
+# ubuntu-latest-m, ...). GitHub matches runs-on labels against self-hosted
+# runners too, even without "self-hosted", so a bare "linux" or "x64" could
+# land on a self-hosted machine: refused.
+HOSTED_RE='^(ubuntu|windows|macos)-[a-z0-9][a-z0-9._-]{0,60}$'
+# The agent's rule for broker_url (packages/agent/src/config.ts).
+BROKER_RE='^https://[a-z0-9.-]+(:[0-9]{1,5})?$'
 
 die() {
 	printf '::error title=sd-runner-rack pick-runner::%s\n' "$1"
@@ -63,18 +77,14 @@ labels_json="$(printf '%s' "${PICK_LABELS-}" | jq -ce --arg re "$LABEL_RE" '
 	then . else error("bad") end' 2>/dev/null)" \
 	|| die "labels must be a JSON array of 1-32 unique lowercase labels ([a-z0-9-]) that includes \"self-hosted\" and \"sd-rack\""
 
-# Fallback: a JSON string or a non-empty array of strings, hosted labels only.
-fallback_json="$(printf '%s' "${PICK_FALLBACK-}" | jq -ce --arg re "$HOSTED_RE" '
+# Fallback: a JSON string or a non-empty array of GitHub-hosted labels, none of
+# them one of the rack labels.
+fallback_json="$(printf '%s' "${PICK_FALLBACK-}" | jq -ce --arg re "$HOSTED_RE" --argjson rack "$labels_json" '
 	(if type == "string" then [.] elif type == "array" then . else error("bad") end) as $l
 	| if ($l | length) >= 1 and ($l | length) <= 16
-	     and all($l[]; type == "string" and test($re) and (ascii_downcase != "self-hosted") and (ascii_downcase != "sd-rack"))
+	     and all($l[]; type == "string" and test($re) and (. as $x | $rack | index($x)) == null)
 	  then . else error("bad") end' 2>/dev/null)" \
-	|| die "fallback must be a JSON string or array of GitHub-hosted runner labels, never self-hosted or sd-rack (e.g. '\"ubuntu-latest\"')"
-
-broker="${PICK_BROKER_URL-}"
-broker="${broker%/}"
-[[ "$broker" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] \
-	|| die "broker-url must be an https:// URL with no query, user or fragment (got a value that isn't)"
+	|| die "fallback must be a JSON string or array of GitHub-hosted runner labels (ubuntu-*, windows-*, macos-*), none of them a rack label (e.g. '\"ubuntu-latest\"')"
 
 timeout="${PICK_TIMEOUT:-10}"
 [[ "$timeout" =~ ^[0-9]{1,2}$ ]] && [ "$timeout" -ge 1 ] && [ "$timeout" -le 60 ] || die "timeout-seconds must be 1-60"
@@ -88,54 +98,58 @@ hosted() { # <why>
 	exit 0
 }
 
+broker="$(jq -er --arg re "$BROKER_RE" '.broker_url | select(type == "string" and test($re))' "$RACK_CONFIG" 2>/dev/null)" \
+	|| hosted "the rack configuration (config/rack.json) has no broker_url yet: the rack is not published"
+
 if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
 	hosted "no OIDC token available (the pick job needs permissions: id-token: write)"
 fi
 
-tmp="$(mktemp -d)" || hosted "no temp dir"
-trap 'rm -rf "$tmp"' EXIT
-chmod 700 "$tmp"
-
-# curl_k <out file> <url> <header line> [extra curl args...]: one GET, header
-# from stdin (curl -K -), prints the HTTP status ("000" on a network error).
-curl_k() {
-	local o="$1" url="$2" header="$3"; shift 3
+# get <url> <header line> [extra curl args...]: one GET, the header from
+# stdin (curl -K -). Sets $code (HTTP status, "000" on a network error) and
+# $body (held in memory only).
+get() {
+	local url="$1" header="$2" resp; shift 2
+	code=000 body=""
 	# The config line quotes the header; a value with a quote or backslash
 	# would break out of it, so refuse those (tokens are base64url / JWT).
-	case "$header" in *'"'* | *'\'* | *$'\n'* | *$'\r'*) echo 000; return ;; esac
-	printf 'header = "%s"\n' "$header" | curl -K - -sS -o "$o" -w '%{http_code}' \
+	case "$header" in *'"'* | *'\'* | *$'\n'* | *$'\r'*) return ;; esac
+	resp="$(printf 'header = "%s"\n' "$header" | curl -K - -sS -o - -w '\n%{http_code}' \
 		--connect-timeout "$timeout" --max-time "$timeout" --max-filesize 65536 \
 		--proto '=https' --proto-redir '=https' --max-redirs 0 \
-		-H 'accept: application/json' "$@" "$url" 2>/dev/null || true
+		-H 'accept: application/json' "$@" "$url" 2>/dev/null)" || { code=000; return; }
+	code="${resp##*$'\n'}"
+	body="${resp%$'\n'*}"
+	[ "${#body}" -le 65536 ] || code=000
 }
 
 # 1. The OIDC token for our audience. The request URL comes from the runner
 #    (GitHub's documented flow: GET it with "&audience=..." and the request
 #    token as a bearer). It already has a query string.
-code="$(curl_k "$tmp/tok" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}")"
+get "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}"
 [ "$code" = 200 ] || hosted "could not get an OIDC token (HTTP ${code:0:3})"
-token="$(jq -er '.value | select(type == "string" and test("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"))' "$tmp/tok" 2>/dev/null)" \
+token="$(printf '%s' "$body" | jq -er '.value | select(type == "string" and test("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"))' 2>/dev/null)" \
 	|| hosted "the OIDC token answer was malformed"
-rm -f "$tmp/tok"
+body=""
 echo "::add-mask::$token"
 
 # 2. GET /capacity?labels=a,b,c. Labels are already checked against the
 #    broker's rule; --data-urlencode encodes them anyway.
 labels_csv="$(printf '%s' "$labels_json" | jq -r 'join(",")')"
-code="$(curl_k "$tmp/cap" "$broker/capacity" "Authorization: Bearer $token" -G --data-urlencode "labels=$labels_csv")"
+get "$broker/capacity" "Authorization: Bearer $token" -G --data-urlencode "labels=$labels_csv"
 unset token
 case "$code" in
 	200) ;;
-	000) hosted "the broker did not answer in time (network error or timeout)" ;;
+	000) hosted "the broker did not answer in time (network error, timeout or an oversized answer)" ;;
 	*) hosted "the broker answered HTTP ${code:0:3}" ;;
 esac
 
 # The answer must be exactly {labels: <what we asked>, idle: <int 0..100000>}
 # (packages/shared/src/api.ts capacityResponse).
-idle="$(jq -er --argjson want "$labels_json" '
+idle="$(printf '%s' "$body" | jq -er --argjson want "$labels_json" '
 	if type == "object" and (.idle | type) == "number" and .idle == (.idle | floor)
 	   and .idle >= 0 and .idle <= 100000 and .labels == $want
-	then .idle else error("bad") end' "$tmp/cap" 2>/dev/null)" \
+	then .idle else error("bad") end' 2>/dev/null)" \
 	|| hosted "the broker's answer was malformed or for other labels"
 
 if [ "$idle" -gt 0 ]; then

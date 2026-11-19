@@ -56,7 +56,6 @@ The GitHub docs confirm that organizations on the **Team plan** can create custo
 - Allowed actions: prefer "selected", or at least require SHA pinning.
 - The default `GITHUB_TOKEN` permission: **read**.
 - **This repo** (sd-runner-rack, private): Settings → Actions → General → Access → "Accessible from repositories in the Saturday-Drive organization", so other org repos can call `actions/pick-runner` (the [hosted fallback](USING-THE-RACK.md#hosted-fallback)). Callers pin it to a full commit SHA.
-- An org variable **`SDRR_BROKER_URL`** with the broker's https URL, for `pick-runner`'s `broker-url` input. It is a URL, not a credential.
 
 ## 5. Deploy the broker
 

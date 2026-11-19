@@ -32,6 +32,8 @@ test("a reusable workflow in a listed workflow repository is accepted, at main o
   assert.ok(okay({ ...base, restricted_workflows: [NF4] }));
   assert.ok(okay(base));
   assert.equal(workflowRepo(RACK_UNIT), "saturday-drive/nf-workflows");
+  // A dot-named org repo (the .github repo) is a valid workflow repository; the broker can look it up.
+  assert.ok(okay({ ...good, workflow_repositories: ["Saturday-Drive/.github"], restricted_workflows: ["Saturday-Drive/.github/.github/workflows/rack.yml@refs/heads/main"] }));
 });
 
 test("negative: a workflow repo that isn't listed is refused (no implicit cross-repo workflow)", () => {
@@ -64,11 +66,18 @@ test("negative: case and name tricks", () => {
   assert.match(why({ ...good, workflow_repositories: ["Saturday-Drive/nf-workflows", "Saturday-Drive/NF-workflows"] }), /duplicate/);
   // Another org, or the org name in another case, in the list or in the ref.
   for (const r of ["saturday-drive/nf-workflows", "SATURDAY-DRIVE/nf-workflows", "Saturday-Drive-Evil/nf-workflows", "Other/nf-workflows",
-    "Saturday-Drive/nf-workflows/extra", "Saturday-Drive/", "Saturday-Drive/nf workflows"]) {
+    "Saturday-Drive/nf-workflows/extra", "Saturday-Drive/", "Saturday-Drive/nf workflows", "Saturday-Drive/..", "Saturday-Drive/."]) {
     assert.equal(okay({ ...good, workflow_repositories: [r] }), false, r);
   }
   assert.equal(okay({ ...good, restricted_workflows: [RACK_UNIT.replace("Saturday-Drive", "saturday-drive")] }), false);
   assert.equal(okay({ ...good, restricted_workflows: [RACK_UNIT.replace("Saturday-Drive", "Saturday-Drive-Evil")] }), false);
+});
+
+test("negative: '.' and '..' are never repo names (anywhere); '.github' is", () => {
+  for (const r of ["Saturday-Drive/..", "Saturday-Drive/."]) {
+    assert.equal(okay({ ...base, repositories: [...base.repositories, r] }), false, r);
+  }
+  assert.ok(okay({ ...base, repositories: [...base.repositories, "Saturday-Drive/.github"] }));
 });
 
 test("negative: a listed workflow repo must be used, needs restricted_workflows, and the list can't be empty", () => {

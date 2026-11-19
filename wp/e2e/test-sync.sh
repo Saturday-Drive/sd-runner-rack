@@ -55,7 +55,23 @@ tree() {
 	done
 	"${SG[@]}" hash-object -t tree -w --literally "$f"
 }
-commit() { "${SG[@]}" commit-tree -m fixture "$1"; } # <tree> -> commit oid
+# commit <tree> -> commit oid, made the tip of main (the default branch), whose
+# history then holds every earlier fixture commit too (each one is a parent).
+commit() {
+	local c p
+	local -a parent=()
+	p="$("${SG[@]}" rev-parse -q --verify refs/heads/main 2>/dev/null)" && parent=(-p "$p")
+	c="$("${SG[@]}" commit-tree -m fixture "${parent[@]}" "$1")" || return 1
+	"${SG[@]}" update-ref refs/heads/main "$c"
+	printf "%s\n" "$c"
+}
+# off_branch <tree> -> a commit only on refs/heads/other, never on main.
+off_branch() {
+	local c
+	c="$("${SG[@]}" commit-tree -m off-branch "$1")" || return 1
+	"${SG[@]}" update-ref refs/heads/other "$c"
+	printf "%s\n" "$c"
+}
 
 # A good source tree: runtime files, plus everything the import must leave out.
 README="$(blob $'# Toolkit\nClone with git@github.com:Saturday-Drive/x.git; mail a@example.com or b@ci.test.\n')"
@@ -198,6 +214,38 @@ imp other "$GOOD"; refused "an unknown snapshot name" 1
 imp toolkit; refused "no commit" 1
 # The commit's tree object instead of the commit: not a commit.
 imp toolkit "$("${SG[@]}" rev-parse "$GOOD^{tree}")"; refused "a tree id instead of a commit" 1
+# A real commit that isn't on the default branch (an unmerged branch, a PR head): refused.
+OFF="$(off_branch "$("${SG[@]}" rev-parse "$GOOD^{tree}")")"
+imp toolkit "$OFF"; refused "a commit that is not on the default branch"
+grep -q 'not on Saturday-Drive/nf-e2e-testing-toolkit.s default branch (main)' "$T/imp.out" && ok || bad "off-branch: says why: $(cat "$T/imp.out")"
+# An older commit still on main's history is fine (pinning an earlier reviewed commit).
+OLD="$GOOD"; NEWER="$(with_extra "100644 newer.txt $JUNK")"
+imp toolkit "$OLD"; [ "$rc" = 0 ] && ok || bad "an older commit on main imports: $(cat "$T/imp.out")"
+mark
+
+# ---------------------------------------------------------------- check: provenance against the source
+
+(cmd_check toolkit) >"$T/c.out" 2>&1 && ok || bad "check: a fresh import matches its source: $(cat "$T/c.out")"
+grep -q 'is exactly Saturday-Drive/nf-e2e-testing-toolkit@' "$T/c.out" && ok || bad "check: says so"
+# A PR edits a file AND rewrites the lock hash to match: verify passes, check doesn't.
+printf 'evil\n' >>"$D/lib/index.js"
+jq --arg h "$(tree_hash "$D")" --argjson f "$(find "$D" -type f | wc -l)" '.tree_sha256 = $h | .files = $f' "$L" >"$T/l.json" && cp "$T/l.json" "$L"
+(cmd_verify) >/dev/null 2>&1 && ok || bad "verify alone can't see a matching hand edit (expected)"
+(cmd_check toolkit) >"$T/c.out" 2>&1 && bad "check: an edit with a rewritten lock must fail" || ok
+grep -q 'MISMATCH' "$T/c.out" && ok || bad "check: says MISMATCH"
+# A lock pointed at a commit that isn't on main fails check too.
+imp toolkit "$GOOD"
+jq --arg c "$OFF" '.source_commit = $c' "$L" >"$T/l.json" && cp "$T/l.json" "$L"
+(cmd_check toolkit) >"$T/c.out" 2>&1 && bad "check: an off-branch source_commit must fail" || ok
+imp toolkit "$GOOD"; mark
+(cmd_check other) >/dev/null 2>&1 && bad "check: unknown name must fail" || ok
+
+# The scan fails closed when it can't read the directory.
+(scan_tree "$T/does-not-exist" "x/") >"$T/s.out" 2>&1 && bad "scan: a missing directory must fail, not pass as 'no hits'" || ok
+# More credential formats.
+JWT="ey""JhbGciOiJIUzI1NiJ9.ey""JzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXZhbHVl"
+imp toolkit "$(with_extra "100644 jwt.txt $(blob "token: $JWT")")"; refused "a JWT"
+imp toolkit "$(with_extra "100644 hook.txt $(blob "https://hooks.slack"".com/services/T0000/B0000/abcdefghijklmnopqrstuvwx")")"; refused "a Slack webhook URL"
 
 # ---------------------------------------------------------------- a person, not automation
 
