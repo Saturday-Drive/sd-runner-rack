@@ -5,7 +5,7 @@
 
 name = "sdrr-broker"
 main = "src/index.ts"
-compatibility_date = "2026-11-01"
+compatibility_date = "2026-08-01"   # must be ≤ what the pinned workerd in devDependencies supports (test/workerd.test.ts reads it)
 workers_dev = false
 
 # The watchdog, JIT reconcile, retention and end-of-life checks.
@@ -26,8 +26,13 @@ bucket_name = "sdrr-broker-logs"
 GITHUB_APP_ID = "REPLACE_WITH_APP_ID"
 GITHUB_INSTALLATION_ID = "REPLACE_WITH_INSTALLATION_ID"
 GITHUB_CLIENT_ID = "REPLACE_WITH_APP_CLIENT_ID"
-CAPACITY_AUDIENCE = "https://github.com/Saturday-Drive"
+GITHUB_ORG_ID = "REPLACE_WITH_ORG_ID"          # `gh api /orgs/Saturday-Drive --jq .id`
+CAPACITY_AUDIENCE = "sdrr-broker"               # pick-runner requests its OIDC token with this audience
 MAX_RACK_RUNNERS = "50"
+# RUNNER_GROUP_RESTRICTED_WORKFLOWS = '["Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main"]'
 
+# Off for v1 (fail safe): Workers Logs would record request metadata for
+# every call, and requests carry user tokens and machine signatures. Turn it
+# on only after the 🔶 check in docs/manual-checklist/m3.md §5.
 [observability]
-enabled = true
+enabled = false

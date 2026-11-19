@@ -18,6 +18,8 @@ import { MemoryR2, SqliteD1 } from "./d1.ts";
 import { FakeGitHub } from "./fake-github.ts";
 
 export const APP_ID = "123456";
+/** Saturday-Drive's org id in tests (OIDC repository_owner_id). */
+export const ORG_ID = 4242;
 export const ORIGIN = "https://broker.test";
 
 const pemOf = (der: Uint8Array, label: string) => {
@@ -97,7 +99,8 @@ export class World {
     const client = new GitHubClient({ appId: APP_ID, installationId: "99", privateKeyPem: await pkcs8Pem(app.privateKey), fetch: w.gh.fetch, nowS: () => Math.floor(w.nowMs / 1000) });
     w.deps = {
       store: w.store, github: client, users: client, logs: w.r2, alerts: w.alerts, config: w.config,
-      jwks: new JwksCache(w.gh.fetch), settings: { clientId: "Iv1.testclient", audience: "https://github.com/Saturday-Drive", maxRackRunners: 50 },
+      jwks: new JwksCache(w.gh.fetch),
+      settings: { clientId: "Iv1.testclient", audience: "sdrr-broker", orgId: ORG_ID, maxRackRunners: 50, restrictedWorkflows: null },
       now: () => new Date(w.nowMs), ...overrides,
     };
     w.broker = new Broker(w.deps);

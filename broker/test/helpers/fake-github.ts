@@ -25,7 +25,11 @@ export class FakeGitHub {
   readonly violations: string[] = [];
   readonly calls: string[] = [];
   runners = new Map<number, FakeRunner>();
-  group = { id: 7, name: "sd-runner-rack", visibility: "selected", allows_public_repositories: false };
+  group = { id: 7, name: "sd-runner-rack", visibility: "selected", allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: [] as string[] };
+  /** Paths (exact) that answer with a 302 instead: the client must not follow them. */
+  redirectPaths = new Set<string>();
+  /** Runner ids whose DELETE fails with a 500. */
+  failDeletes = new Set<number>();
   groupRepos: Array<{ full_name: string; private: boolean }> = [
     { full_name: "Saturday-Drive/nf-four", private: true },
     { full_name: "Saturday-Drive/ninja-forms", private: true },
@@ -37,6 +41,9 @@ export class FakeGitHub {
   down = false;
   /** Permissions requested for the last installation token. */
   lastTokenPermissions: unknown = null;
+  /** How many times the org-membership endpoint was asked. */
+  memberLookups = 0;
+  jwksFetches = 0;
   private nextId = 1000;
   private readonly appPublicKey: CryptoKey;
   private readonly appId: string;
@@ -78,8 +85,15 @@ export class FakeGitHub {
     this.calls.push(`${method} ${path}${url.search}`);
     const j = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-    if (url.host === "token.actions.githubusercontent.com" && path === "/.well-known/jwks") return j(200, { keys: this.jwks });
+    if (url.host === "token.actions.githubusercontent.com" && path === "/.well-known/jwks") {
+      if (init.redirect !== "manual") return this.violation(`JWKS fetch without redirect: "manual"`);
+      this.jwksFetches++;
+      if (this.redirectPaths.has(path)) return new Response(null, { status: 302, headers: { location: "https://evil.example/jwks" } });
+      return j(200, { keys: this.jwks });
+    }
     if (url.host !== "api.github.com") return this.violation(`unexpected host ${url.host}`);
+    if (init.redirect !== "manual") return this.violation(`fetch without redirect: "manual" (${String(init.redirect)})`);
+    if (this.redirectPaths.has(path)) return new Response(null, { status: 302, headers: { location: "https://evil.example/" } });
 
     // Broker hardening tripwires first.
     if (/\/actions\/runner-groups(\/|$)/.test(path) && method !== "GET") return this.violation(`runner-group write: ${method} ${path}`);
@@ -131,6 +145,7 @@ export class FakeGitHub {
       if (method === "DELETE") {
         if (!r) return j(404, { message: "Not Found" });
         if (!isRackRunnerName(r.name)) return this.violation(`deleted a non-rack runner: ${r.name}`);
+        if (this.failDeletes.has(r.id)) return j(500, { message: "Server Error" });
         this.runners.delete(r.id);
         return new Response(null, { status: 204 });
       }
@@ -140,6 +155,11 @@ export class FakeGitHub {
     }
     if ((m = /^\/orgs\/Saturday-Drive\/actions\/runner-groups\/(\d+)\/repositories$/.exec(path)) && method === "GET") {
       return j(200, { total_count: this.groupRepos.length, repositories: this.groupRepos });
+    }
+    if ((m = /^\/orgs\/Saturday-Drive\/members\/([^/]+)$/.exec(path)) && method === "GET") {
+      this.memberLookups++;
+      const u = [...this.users.values()].find((x) => x.login === m![1]);
+      return u?.member ? new Response(null, { status: 204 }) : j(404, { message: "Not Found" });
     }
     if ((m = /^\/orgs\/Saturday-Drive\/actions\/runners\/deprecations\/([\d.]+)$/.exec(path)) && method === "GET") {
       const d = this.deprecations.get(m[1]!) ?? { registration_deprecates_at: null, runtime_deprecates_at: null };

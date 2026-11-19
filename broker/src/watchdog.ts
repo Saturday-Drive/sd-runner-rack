@@ -25,9 +25,24 @@ export interface Verdict {
   checked_at: string;
 }
 
-/** Compare the live group with the expected config. Pure; exhaustive on purpose. */
-export function compareGroup(cfg: RunnerGroupConfig, group: RunnerGroup, repos: GroupRepo[]): string[] {
+/**
+ * Compare the live group with the expected config. Pure; exhaustive on purpose.
+ *
+ * `workflows`: when set (broker setting RUNNER_GROUP_RESTRICTED_WORKFLOWS,
+ * until the shared runner-group schema grows the field), the group must be
+ * restricted to exactly those workflow refs (ADMIN-SETUP / THREAT-MODEL
+ * rule 3: `restricted_to_workflows`). When null, workflow restriction isn't
+ * compared.
+ */
+export function compareGroup(cfg: RunnerGroupConfig, group: RunnerGroup, repos: GroupRepo[], workflows: string[] | null = null): string[] {
   const problems: string[] = [];
+  if (workflows !== null) {
+    if (!group.restricted_to_workflows) problems.push("the group is not restricted to workflows");
+    const want = new Set(workflows);
+    const have = new Set(group.selected_workflows);
+    for (const w of [...have].sort()) if (!want.has(w)) problems.push(`unexpected selected workflow: ${w}`);
+    for (const w of [...want].sort()) if (!have.has(w)) problems.push(`selected workflow missing: ${w}`);
+  }
   if (group.name !== RUNNER_GROUP_NAME) problems.push(`group name is ${JSON.stringify(group.name)}, expected ${RUNNER_GROUP_NAME}`);
   if (group.visibility !== "selected") problems.push(`visibility is ${JSON.stringify(group.visibility)}, expected "selected"`);
   if (group.allows_public_repositories !== false) problems.push("public repositories are allowed");
@@ -43,13 +58,13 @@ export function compareGroup(cfg: RunnerGroupConfig, group: RunnerGroup, repos: 
 export async function checkGroup(cfg: RunnerGroupConfig, gh: {
   getRunnerGroup(id: number): Promise<RunnerGroup>;
   listRunnerGroupRepos(id: number): Promise<GroupRepo[]>;
-}, nowIso: string): Promise<Verdict> {
+}, nowIso: string, workflows: string[] | null = null): Promise<Verdict> {
   if (!runnerGroupConfigured(cfg)) return { ok: false, problems: ["runner group id not configured (config/runner-group.json group_id is null)"], checked_at: nowIso };
   try {
     const group = await gh.getRunnerGroup(cfg.group_id);
     if (group.id !== cfg.group_id) return { ok: false, problems: ["GitHub returned a different group id"], checked_at: nowIso };
     const repos = await gh.listRunnerGroupRepos(cfg.group_id);
-    const problems = compareGroup(cfg, group, repos);
+    const problems = compareGroup(cfg, group, repos, workflows);
     return { ok: problems.length === 0, problems, checked_at: nowIso };
   } catch (e) {
     return { ok: false, problems: [`could not read the runner group (${e instanceof Error ? e.message : "error"})`], checked_at: nowIso };

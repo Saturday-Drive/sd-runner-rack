@@ -29,8 +29,9 @@ No runtime or dev dependencies beyond the workspace's TypeScript: the Worker bin
 | POST | `/heartbeat` | machine signature | approved ↔ unhealthy from `healthy` + `isolation`; flavors re-derive labels |
 | POST | `/machines/{id}/revoke` | that machine's signature, its owner, or an admin | deletes the machine's rack runners; the cron retries failures |
 | GET | `/machines` | user token (org member) | |
-| GET | `/capacity?labels=a,b` | Actions OIDC token: `runner_environment = github-hosted`, owner Saturday-Drive, a rack repo, our audience | 0 while the rack is paused |
-| POST | `/logs` | machine signature | own runners only, once per runner, ≤ 8 MiB gzip, ≤ 64 MiB decompressed |
+| GET | `/health` | user token (org member) | watchdog verdict, minting allowed or not, alert delivery failures, pending machines, open runners |
+| GET | `/capacity?labels=a,b` | Actions OIDC token for audience `sdrr-broker`: `runner_environment = github-hosted`, owner Saturday-Drive by name and id, a rack repo | rate-limited per client before verification; 0 while the rack is paused |
+| POST | `/logs` | machine signature | approved/unhealthy machines, runners the broker minted for them, once per runner (reserved before the R2 write), ≤ 8 MiB gzip, ≤ 16 MiB decompressed (413 past it), redacted as a stream |
 | GET | `/logs/{runner}` | user token (`runner-rack-admins`) | gzip tarball; reads are audited |
 
 Error codes the agent and CLI must handle: `bad_request` (400), `unauthorized` (401, the same body for every signature failure), `forbidden` (403), `not_found` (404), `conflict` (409), `slot_busy` (409: the slot's runner is still registered and online), `too_large` (413), `rate_limited` (429), `rack_paused` (503: watchdog drift, stale or missing verdict, or group not configured), `rack_full` (503), `github_error` (502), `internal` (500, fixed message).
@@ -44,6 +45,6 @@ Error codes the agent and CLI must handle: `bad_request` (400), `unauthorized` (
 
 ## Tests
 
-`npm test -w broker` (or `node --test broker/test/*.test.ts`). The suite runs the real SQL on `node:sqlite` with the real migration, and the real `GitHubClient` against `test/helpers/fake-github.ts`. That fake records a violation on any runner-group write, any delete of a non-rack runner, or any unknown route. A mutation script (each security guard broken in turn) confirmed the suite catches every one.
+`npm test -w broker` (or `node --test broker/test/*.test.ts`). `test/workerd.test.ts` runs the actual Worker in workerd (miniflare, a pinned devDependency; the workerd binary arrives through its platform optionalDependency, so `npm ci --ignore-scripts` is enough), one request per endpoint plus the cron. The suite runs the real SQL on `node:sqlite` with the real migration, and the real `GitHubClient` against `test/helpers/fake-github.ts`. That fake records a violation on any runner-group write, any delete of a non-rack runner, or any unknown route. A mutation script (each security guard broken in turn) confirmed the suite catches every one.
 
 Manual steps (App setup, secrets, D1/R2, deploy, first real JIT runner): `docs/manual-checklist/m3.md`.

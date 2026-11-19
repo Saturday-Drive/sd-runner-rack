@@ -7,7 +7,7 @@ import { Store } from "../src/store.ts";
 import { SqliteD1 } from "./helpers/d1.ts";
 import { CONFIG, FACTS } from "./helpers/world.ts";
 
-const GROUP = { id: 7, name: "sd-runner-rack", visibility: "selected", allows_public_repositories: false };
+const GROUP = { id: 7, name: "sd-runner-rack", visibility: "selected", allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: [] as string[] };
 const REPOS = [{ full_name: "Saturday-Drive/nf-four", private: true }, { full_name: "Saturday-Drive/ninja-forms", private: true }];
 
 test("watchdog: the expected group passes; every kind of drift is named", () => {

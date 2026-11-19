@@ -12,7 +12,7 @@ import { WebhookAlerter } from "../src/alerts.ts";
 import { World, mintJwt } from "./helpers/world.ts";
 
 const oidc = async (w: World, over: Record<string, unknown> = {}) => await mintJwt({ alg: "RS256", kid: "k1" }, {
-  iss: OIDC_ISSUER, aud: "https://github.com/Saturday-Drive", exp: Math.floor(w.nowMs / 1000) + 300, iat: Math.floor(w.nowMs / 1000) - 5,
+  iss: OIDC_ISSUER, aud: "sdrr-broker", repository_owner_id: "4242", exp: Math.floor(w.nowMs / 1000) + 300, iat: Math.floor(w.nowMs / 1000) - 5,
   repository_owner: "Saturday-Drive", repository: "Saturday-Drive/nf-four", runner_environment: "github-hosted", ...over,
 });
 
@@ -83,14 +83,18 @@ test("/logs: a machine uploads only its own runners' logs, once; admins read the
   const other = await w.approved("tok-bob");
   const gz = new Uint8Array(gzipSync(Buffer.from("diag\n")));
   const body = (runner: string) => ({ runner_name: runner, content_base64: b64(gz), sha256: sha(gz) });
-  const mine = `sdrr-${m.id}-0-1`;
+  // Logs are accepted only for runners the broker actually minted for this machine.
+  const mine = ((await (await w.signed(m, "POST", "/jit", { slot: 0 })).json()) as { runner_name: string }).runner_name;
+  assert.equal(mine, `sdrr-${m.id}-0-1`);
   const up = await w.signed(m, "POST", "/logs", body(mine));
   assert.equal(up.status, 201);
   const v = logsResponse(await up.json());
   assert.ok(v.ok && v.value.expires_at === new Date(w.nowMs + 14 * 24 * 3600_000).toISOString());
   assert.equal((await w.signed(m, "POST", "/logs", body(mine))).status, 409, "once per runner");
   assert.equal((await w.signed(m, "POST", "/logs", body(`sdrr-${other.id}-0-1`))).status, 403, "another machine's runner");
-  assert.equal((await w.signed(m, "POST", "/logs", { ...body(`sdrr-${m.id}-0-2`), sha256: "f".repeat(64) })).status, 400);
+  for (const r of w.gh.runners.values()) w.gh.runners.delete(r.id); // the first job finished
+  const second = ((await (await w.signed(m, "POST", "/jit", { slot: 0 })).json()) as { runner_name: string }).runner_name;
+  assert.equal((await w.signed(m, "POST", "/logs", { ...body(second), sha256: "f".repeat(64) })).status, 400, "hash mismatch");
   const read = await w.req("GET", `/logs/${mine}`, { headers: { authorization: "Bearer tok-admin" } });
   assert.equal(read.status, 200);
   assert.equal(gunzipSync(Buffer.from(await read.arrayBuffer())).toString(), "diag\n");
@@ -108,13 +112,16 @@ test("keys: small-order and malformed Ed25519 keys are refused; a real key is ac
   assert.equal(await isAcceptableMachineKey((await generateMachineKey()).publicKey), true);
 });
 
-test("alerts: posted as {text} to an https webhook only; failures swallowed; no URL = no call", async () => {
-  const calls: Array<{ url: string; body: string }> = [];
-  const f = async (url: string, init?: RequestInit) => { calls.push({ url, body: String(init?.body) }); return new Response("ok"); };
-  await new WebhookAlerter("https://hooks.example/x", f).send("hello");
+test("alerts: posted as {text} to an https webhook only, never following redirects; the result says what happened", async () => {
+  const calls: Array<{ url: string; body: string; redirect: unknown }> = [];
+  const f = async (url: string, init?: RequestInit) => { calls.push({ url, body: String(init?.body), redirect: init?.redirect }); return new Response("ok"); };
+  assert.equal(await new WebhookAlerter("https://hooks.example/x", f).send("hello"), "sent");
   assert.deepEqual(JSON.parse(calls[0]!.body), { text: "[sd-runner-rack] hello" });
-  await new WebhookAlerter("http://insecure.example/x", f).send("no");
-  await new WebhookAlerter(undefined, f).send("no");
+  assert.equal(calls[0]!.redirect, "manual");
+  assert.equal(await new WebhookAlerter("http://insecure.example/x", f).send("no"), "not-configured");
+  assert.equal(await new WebhookAlerter(undefined, f).send("no"), "not-configured");
   assert.equal(calls.length, 1);
-  await new WebhookAlerter("https://hooks.example/x", async () => { throw new Error("down"); }).send("still fine");
+  assert.equal(await new WebhookAlerter("https://hooks.example/x", async () => { throw new Error("down"); }).send("x"), "failed");
+  assert.equal(await new WebhookAlerter("https://hooks.example/x", async () => new Response(null, { status: 302 })).send("x"), "failed", "a redirect isn't delivery");
+  assert.equal(await new WebhookAlerter("https://hooks.example/x", async () => new Response("no", { status: 500 })).send("x"), "failed");
 });

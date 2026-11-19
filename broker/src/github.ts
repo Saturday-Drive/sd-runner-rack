@@ -35,6 +35,8 @@ const ALLOWED: ReadonlyArray<readonly [string, RegExp, "app-jwt" | "installation
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/actions/runner-groups/\\d+$`), "installation"],
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/actions/runner-groups/\\d+/repositories\\?per_page=100&page=\\d{1,3}$`), "installation"],
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/actions/runners/deprecations/\\d+\\.\\d+\\.\\d+$`), "installation"],
+  // The daily "is the owner still in the org?" check (needs Members: read on the App).
+  ["GET", new RegExp(`^/orgs/${ORG_SEG}/members/[A-Za-z0-9-]{1,39}$`), "installation"],
   ["GET", /^\/user$/, "user"],
   ["GET", new RegExp(`^/user/memberships/orgs/${ORG_SEG}$`), "user"],
   ["GET", new RegExp(`^/orgs/${ORG_SEG}/teams/${TEAM_SEG}/memberships/[A-Za-z0-9-]{1,39}$`), "user"],
@@ -51,7 +53,10 @@ export class GitHubError extends Error {
 }
 
 export interface Runner { id: number; name: string; status: string; busy: boolean; labels: string[]; runner_group_id?: number; version?: string }
-export interface RunnerGroup { id: number; name: string; visibility: string; allows_public_repositories: boolean }
+export interface RunnerGroup {
+  id: number; name: string; visibility: string; allows_public_repositories: boolean;
+  restricted_to_workflows: boolean; selected_workflows: string[];
+}
 export interface GroupRepo { full_name: string; private: boolean }
 export interface Deprecation { runner_version: string; registration_deprecates_at: string | null; runtime_deprecates_at: string | null }
 
@@ -65,6 +70,8 @@ export interface GitHubApp {
   getRunnerGroup(id: number): Promise<RunnerGroup>;
   listRunnerGroupRepos(id: number): Promise<GroupRepo[]>;
   runnerDeprecation(version: string): Promise<Deprecation>;
+  /** Is this login an org member right now? (installation token: the owner isn't there to lend a token). */
+  isOrgMemberLogin(login: string): Promise<boolean>;
 }
 
 export interface GitHubUsers {
@@ -119,7 +126,7 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
       if (!userToken) throw new GitHubRefused("refused: user call without a user token");
       auth = `Bearer ${userToken}`;
     }
-    return await this.fetchFn(API + path, {
+    const res = await this.fetchFn(API + path, {
       method,
       headers: {
         accept: "application/vnd.github+json",
@@ -129,8 +136,12 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
         ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      redirect: "error",
+      // workerd refuses redirect: "error" ("use manual and check the status
+      // code"). Never follow a redirect; any 3xx is a failure.
+      redirect: "manual",
     });
+    if (res.status >= 300 && res.status < 400) throw new GitHubError(res.status, "redirected the call (not followed)");
+    return res;
   }
 
   private async appJwt(): Promise<string> {
@@ -203,7 +214,12 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
     if (typeof j["id"] !== "number" || typeof j["name"] !== "string" || typeof j["visibility"] !== "string" || typeof j["allows_public_repositories"] !== "boolean") {
       throw new GitHubError(200, "returned an unexpected runner group shape");
     }
-    return { id: j["id"], name: j["name"], visibility: j["visibility"], allows_public_repositories: j["allows_public_repositories"] };
+    const wf = j["selected_workflows"];
+    return {
+      id: j["id"], name: j["name"], visibility: j["visibility"], allows_public_repositories: j["allows_public_repositories"],
+      restricted_to_workflows: j["restricted_to_workflows"] === true,
+      selected_workflows: Array.isArray(wf) ? wf.filter((x): x is string => typeof x === "string") : [],
+    };
   }
 
   async listRunnerGroupRepos(id: number): Promise<GroupRepo[]> {
@@ -229,6 +245,14 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
     const j = (await r.json()) as Record<string, unknown>;
     const d = (k: string) => (typeof j[k] === "string" ? (j[k] as string) : null);
     return { runner_version: version, registration_deprecates_at: d("registration_deprecates_at"), runtime_deprecates_at: d("runtime_deprecates_at") };
+  }
+
+  async isOrgMemberLogin(login: string): Promise<boolean> {
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) throw new GitHubRefused("refused: bad login");
+    const r = await this.call("GET", `/orgs/${ORG_SEG}/members/${login}`, "installation");
+    if (r.status === 204) return true;
+    if (r.status === 404) return false;
+    throw new GitHubError(r.status, "refused the org membership lookup");
   }
 
   // ---------------------------------------------------------------- GitHubUsers

@@ -13,5 +13,8 @@
   },
   "dependencies": {
     "@sdrr/shared": "0.0.0"
+  },
+  "devDependencies": {
+    "miniflare": "4.20260730.0"
   }
 }

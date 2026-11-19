@@ -30,12 +30,15 @@ export interface MachineRow {
   last_seen: string | null;
   health_detail: string;
   runner_version: string | null;
+  owner_checked_at: string | null;
+  owner_left_at: string | null;
 }
 
 interface RawMachine {
   id: string; public_key: string; owner: string; facts_json: string; labels_json: string; runtime: string;
   status: MachineStatus; enrolled_at: string; approved_by: string | null; approved_at: string | null;
   revoked_at: string | null; last_seen: string | null; health_detail: string; runner_version: string | null;
+  owner_checked_at: string | null; owner_left_at: string | null;
 }
 
 function toMachine(r: RawMachine): MachineRow {
@@ -44,6 +47,7 @@ function toMachine(r: RawMachine): MachineRow {
     labels: JSON.parse(r.labels_json) as string[], runtime: r.runtime, status: r.status,
     enrolled_at: r.enrolled_at, approved_by: r.approved_by, approved_at: r.approved_at, revoked_at: r.revoked_at,
     last_seen: r.last_seen, health_detail: r.health_detail, runner_version: r.runner_version,
+    owner_checked_at: r.owner_checked_at, owner_left_at: r.owner_left_at,
   };
 }
 
@@ -76,6 +80,11 @@ export class Store implements NonceStore {
 
   async deleteExpiredNonces(nowMs: number): Promise<number> {
     return (await this.db.prepare("DELETE FROM nonces WHERE expires_at_ms < ?").bind(nowMs).run()).meta.changes;
+  }
+
+  /** Rate-limit rows whose window ended before `beforeMs` (they'd be reset on next use anyway). */
+  async deleteOldRateLimits(beforeMs: number): Promise<number> {
+    return (await this.db.prepare("DELETE FROM rate_limits WHERE window_start_ms < ?").bind(beforeMs).run()).meta.changes;
   }
 
   // ---------------------------------------------------------------- rate limits
@@ -147,8 +156,16 @@ export class Store implements NonceStore {
       .bind(nowIso).first<{ n: number }>())?.n ?? 0;
   }
 
-  async deleteExpiredEnrollments(nowIso: string): Promise<number> {
-    return (await this.db.prepare("DELETE FROM enrollments WHERE expires_at < ?").bind(nowIso).run()).meta.changes;
+  /** Unfinished enrollments past their expiry, and any enrollment record older than `oldIso`. */
+  async deleteExpiredEnrollments(nowIso: string, oldIso: string = nowIso): Promise<number> {
+    return (await this.db.prepare("DELETE FROM enrollments WHERE (finished = 0 AND expires_at < ?) OR created_at < ?")
+      .bind(nowIso, oldIso).run()).meta.changes;
+  }
+
+  /** Machines still pending since before `beforeIso`: nobody approved them. */
+  async stalePendingMachines(beforeIso: string): Promise<string[]> {
+    return (await this.db.prepare("SELECT id FROM machines WHERE status = 'pending' AND enrolled_at < ? ORDER BY enrolled_at LIMIT 500")
+      .bind(beforeIso).all<{ id: string }>()).results.map((r) => r.id);
   }
 
   // ---------------------------------------------------------------- machines
@@ -201,6 +218,15 @@ export class Store implements NonceStore {
     await this.db.prepare(
       "UPDATE machines SET last_seen = ?, health_detail = ?, runner_version = ?, facts_json = ?, labels_json = ? WHERE id = ?",
     ).bind(at, detail, runnerVersion, JSON.stringify(facts), JSON.stringify(labels), id).run();
+  }
+
+  async markOwnerChecked(id: string, at: string): Promise<void> {
+    await this.db.prepare("UPDATE machines SET owner_checked_at = ? WHERE id = ?").bind(at, id).run();
+  }
+
+  /** The owner left the org: permanent for this machine (re-enroll to come back). */
+  async markOwnerLeft(id: string, at: string): Promise<void> {
+    await this.db.prepare("UPDATE machines SET owner_left_at = COALESCE(owner_left_at, ?), owner_checked_at = ? WHERE id = ?").bind(at, at, id).run();
   }
 
   async touch(id: string, at: string): Promise<void> {
@@ -261,6 +287,12 @@ export class Store implements NonceStore {
     return (await this.db.prepare("SELECT count(*) AS n FROM jit WHERE state = 'open'").first<{ n: number }>())?.n ?? 0;
   }
 
+  /** Did the broker ever mint this runner for this machine (open or closed)? */
+  async jitExists(machineId: string, runnerName: string): Promise<boolean> {
+    return (await this.db.prepare("SELECT 1 AS x FROM jit WHERE machine_id = ? AND runner_name = ? AND runner_id IS NOT NULL")
+      .bind(machineId, runnerName).first()) !== null;
+  }
+
   async jitsInWindow(machineId: string, sinceIso: string): Promise<number> {
     return (await this.db.prepare("SELECT count(*) AS n FROM jit WHERE machine_id = ? AND created_at >= ?")
       .bind(machineId, sinceIso).first<{ n: number }>())?.n ?? 0;
@@ -268,19 +300,47 @@ export class Store implements NonceStore {
 
   // ---------------------------------------------------------------- logs
 
-  async insertLog(l: LogRow): Promise<boolean> {
+  /**
+   * Reserve the log slot for a runner BEFORE writing R2. False if another
+   * upload already reserved it: only the reservation holder writes the object.
+   */
+  async reserveLog(l: LogRow): Promise<boolean> {
     const r = await this.db.prepare(
-      "INSERT INTO logs (runner_name, machine_id, r2_key, bytes, stored_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+      "INSERT INTO logs (runner_name, machine_id, r2_key, bytes, stored_at, expires_at, complete) VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT DO NOTHING",
     ).bind(l.runner_name, l.machine_id, l.r2_key, l.bytes, l.stored_at, l.expires_at).run();
     return r.meta.changes === 1;
   }
 
+  async completeLog(runnerName: string): Promise<void> {
+    await this.db.prepare("UPDATE logs SET complete = 1 WHERE runner_name = ?").bind(runnerName).run();
+  }
+
+  /** Release a reservation whose R2 write failed. */
+  async releaseLog(runnerName: string): Promise<void> {
+    await this.db.prepare("DELETE FROM logs WHERE runner_name = ? AND complete = 0").bind(runnerName).run();
+  }
+
+  /** Test/admin helper: a complete log row in one step. */
+  async insertLog(l: LogRow): Promise<boolean> {
+    if (!(await this.reserveLog(l))) return false;
+    await this.completeLog(l.runner_name);
+    return true;
+  }
+
+  /** A stored (complete) log, or null. */
   async getLog(runnerName: string): Promise<LogRow | null> {
-    return await this.db.prepare("SELECT * FROM logs WHERE runner_name = ?").bind(runnerName).first<LogRow>();
+    return await this.db.prepare("SELECT runner_name, machine_id, r2_key, bytes, stored_at, expires_at FROM logs WHERE runner_name = ? AND complete = 1")
+      .bind(runnerName).first<LogRow>();
+  }
+
+  /** Any row (complete or reserved) for this runner. */
+  async logExists(runnerName: string): Promise<boolean> {
+    return (await this.db.prepare("SELECT 1 AS x FROM logs WHERE runner_name = ?").bind(runnerName).first()) !== null;
   }
 
   async expiredLogs(nowIso: string, limit = 500): Promise<LogRow[]> {
-    return (await this.db.prepare("SELECT * FROM logs WHERE expires_at < ? LIMIT ?").bind(nowIso, limit).all<LogRow>()).results;
+    return (await this.db.prepare("SELECT runner_name, machine_id, r2_key, bytes, stored_at, expires_at FROM logs WHERE expires_at < ? LIMIT ?")
+      .bind(nowIso, limit).all<LogRow>()).results;
   }
 
   async deleteLogRows(names: string[]): Promise<void> {

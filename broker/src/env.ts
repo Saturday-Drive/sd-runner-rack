@@ -66,8 +66,15 @@ export interface Env {
   GITHUB_INSTALLATION_ID: string;
   /** The App's client id: public, handed to the CLI for the device flow. */
   GITHUB_CLIENT_ID: string;
-  /** Expected `aud` of OIDC tokens on /capacity. Default: https://github.com/Saturday-Drive */
+  /** Expected `aud` of OIDC tokens on /capacity. Default: "sdrr-broker" (a dedicated audience). */
   CAPACITY_AUDIENCE?: string;
+  /** Saturday-Drive's numeric org id (checked against OIDC repository_owner_id). Unset: /capacity refuses. */
+  GITHUB_ORG_ID?: string;
+  /**
+   * Optional JSON array of workflow refs the runner group must be restricted
+   * to (watchdog). Unset: workflow restriction isn't compared.
+   */
+  RUNNER_GROUP_RESTRICTED_WORKFLOWS?: string;
   /** Global ceiling of open rack runners (default 50). */
   MAX_RACK_RUNNERS?: string;
 

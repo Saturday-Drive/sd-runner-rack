@@ -18,8 +18,11 @@ CREATE TABLE machines (
   last_seen       TEXT,
   health_detail   TEXT NOT NULL DEFAULT '',
   runner_version  TEXT,
-  next_runner_n   INTEGER NOT NULL DEFAULT 1
+  next_runner_n   INTEGER NOT NULL DEFAULT 1,
+  owner_checked_at TEXT,                          -- last daily check that the owner is still an org member
+  owner_left_at   TEXT                            -- set when the owner left the org: no JIT configs, ever, until re-enrolled
 );
+CREATE INDEX machines_pending ON machines (status, enrolled_at);
 
 -- Enrollments in progress: /enroll/start creates one, /enroll/finish consumes it.
 CREATE TABLE enrollments (
@@ -63,6 +66,7 @@ CREATE TABLE rate_limits (
   window_start_ms  INTEGER NOT NULL,
   count            INTEGER NOT NULL
 );
+CREATE INDEX rate_limits_window ON rate_limits (window_start_ms);
 
 -- Small key/value state: the watchdog verdict, last EOL check, alert de-duplication.
 CREATE TABLE state (
@@ -70,14 +74,18 @@ CREATE TABLE state (
   value  TEXT NOT NULL
 );
 
--- Uploaded runner logs (bytes live in R2), kept 14 days.
+-- Uploaded runner logs (bytes live in R2), kept 14 days. The row is
+-- inserted (complete = 0) BEFORE the R2 write: the primary key makes the
+-- first upload for a runner the only one that may write its object, so two
+-- concurrent uploads can't overwrite each other. complete = 1 once stored.
 CREATE TABLE logs (
   runner_name  TEXT PRIMARY KEY,
   machine_id   TEXT NOT NULL,
   r2_key       TEXT NOT NULL,
   bytes        INTEGER NOT NULL,
   stored_at    TEXT NOT NULL,
-  expires_at   TEXT NOT NULL
+  expires_at   TEXT NOT NULL,
+  complete     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX logs_expiry ON logs (expires_at);
 

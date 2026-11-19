@@ -31,7 +31,7 @@ async function jwks(): Promise<Jwk[]> {
   return [{ ...((await oidcSigningKey()).jwk as Jwk), kid: "k1", alg: "RS256" }];
 }
 const good = (over: Record<string, unknown> = {}) => ({
-  iss: OIDC_ISSUER, aud: "https://github.com/Saturday-Drive", exp: NOW + 300, iat: NOW - 10, nbf: NOW - 10,
+  iss: OIDC_ISSUER, aud: "sdrr-broker", repository_owner_id: "4242", exp: NOW + 300, iat: NOW - 10, nbf: NOW - 10,
   repository_owner: "Saturday-Drive", repository: "Saturday-Drive/nf-four", runner_environment: "github-hosted", ...over,
 });
 
@@ -63,7 +63,7 @@ function fixedJwks(keys: Jwk[]): { cache: JwksCache; fetches: () => number } {
   return { cache, fetches: () => n };
 }
 
-const opts = (cache: JwksCache) => ({ jwks: cache, audience: "https://github.com/Saturday-Drive", allowedRepos: ["Saturday-Drive/nf-four"], nowS: NOW });
+const opts = (cache: JwksCache) => ({ jwks: cache, audience: "sdrr-broker", orgId: 4242, allowedRepos: ["Saturday-Drive/nf-four"], nowS: NOW });
 
 test("OIDC: only a hosted job in a rack repo of Saturday-Drive, for our audience", async () => {
   const { cache } = fixedJwks(await jwks());
@@ -79,7 +79,7 @@ test("OIDC: only a hosted job in a rack repo of Saturday-Drive, for our audience
     [{ repository: "Saturday-Drive/public-site" }, "repository"],
   ];
   for (const [over, reason] of cases) assert.deepEqual(await verifyActionsToken(await mint(over), opts(cache)), { ok: false, reason }, JSON.stringify(over));
-  assert.deepEqual(await verifyActionsToken(await mint({ aud: ["x", "https://github.com/Saturday-Drive"] }), opts(cache)), { ok: true, repository: "Saturday-Drive/nf-four" });
+  assert.deepEqual(await verifyActionsToken(await mint({ aud: ["x", "sdrr-broker"] }), opts(cache)), { ok: true, repository: "Saturday-Drive/nf-four" });
 });
 
 test("OIDC: the JWKS is cached, and refetched once when a kid is unknown (key rotation)", async () => {

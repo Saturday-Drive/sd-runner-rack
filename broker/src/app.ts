@@ -9,61 +9,77 @@
  *   POST /enroll/start            none (per-IP + global limits)
  *   POST /enroll/finish           user token (org member) + machine-key proof
  *   POST /machines/{id}/approve   user token (runner-rack-admins)
- *   POST /jit                     machine signature, approved, rack not paused
+ *   POST /jit                     machine signature, approved, owner still in the org, rack not paused
  *   POST /heartbeat               machine signature
  *   POST /machines/{id}/revoke    that machine's signature, its owner, or an admin
  *   GET  /machines                user token (org member)
+ *   GET  /health                  user token (org member): watchdog, alert delivery, pending count
  *   GET  /capacity?labels=…       Actions OIDC token from a hosted job in a rack repo
- *   POST /logs                    machine signature (its own runner names only)
+ *   POST /logs                    machine signature (approved/unhealthy, its own minted runners only)
  *   GET  /logs/{runner}           user token (runner-rack-admins)
  *
  * Fail closed everywhere: an unknown status, a missing or stale watchdog
- * verdict, an unconfigured group, a GitHub error: no JIT config.
+ * verdict, an unconfigured group or org id, a GitHub error: no JIT config.
  */
 
 import {
-  MACHINE_ID_RE, MAX_LOG_BYTES, ORG, deriveLabels, enrollFinishRequest, enrollStartRequest, fromBase64Url,
+  MAX_LOG_BYTES, ORG, deriveLabels, enrollFinishRequest, enrollStartRequest, fromBase64Url,
   heartbeatRequest, isRackRunnerName, jitRequest, logsRequest, mayRequestJit, parseCapacityLabels,
   parseJson, parseRunnerName, randomBase64Url, revokeRequest, runnerName, runnerGroupConfigured, utf8, verifyRequest,
   HEADERS, type ApproveResponse, type Bytes, type CapacityResponse, type EnrollFinishResponse, type EnrollStartResponse,
   type HardwareFacts, type HeartbeatResponse, type JitResponse, type LogsResponse, type MachinesResponse,
   type RevokeResponse, type RunnerGroupConfig, type Validator,
 } from "@sdrr/shared";
-import { BodyTooLarge, bearer, decoder, fail, json, readBody } from "./http.ts";
+import { BodyTooLarge, bearer, clientKey, decoder, fail, json, readBody } from "./http.ts";
 import type { R2Bucket } from "./env.ts";
 import type { Store, MachineRow } from "./store.ts";
 import type { GitHubApp, GitHubUsers, Runner } from "./github.ts";
 import type { Alerter } from "./alerts.ts";
 import { verifyActionsToken, type JwksCache } from "./oidc.ts";
 import { checkGroup, mintingAllowed, type Verdict } from "./watchdog.ts";
-import { LOG_RETENTION_DAYS, LogRejected, processLog } from "./logs.ts";
+import { LOG_RETENTION_DAYS, LogRejected, LogTooLarge, processLog } from "./logs.ts";
 import { isAcceptableMachineKey } from "./keys.ts";
 
 // ---------------------------------------------------------------- limits
+
+const HOUR = 3600 * 1000;
+const DAY = 24 * HOUR;
 
 export const LIMITS = {
   jsonBody: 64 * 1024,
   logsBody: Math.ceil((MAX_LOG_BYTES * 4) / 3) + 64 * 1024,
   enrollTtlMs: 15 * 60 * 1000,
   enrollStartPerIpPerHour: 10,
+  enrollFinishPerIpPerHour: 30,
   openEnrollmentsMax: 50,
   userCallsPerIpPerHour: 300,
   jitPerMachinePerHour: 60,
   heartbeatsPerMachinePerHour: 240,
   logsPerMachinePerHour: 240,
+  capacityPerIpPerHour: 600,
   capacityPerRepoPerHour: 600,
   jitTtlMs: 10 * 60 * 1000,
   /** A reservation without a GitHub runner id this old is treated as abandoned. */
   reservationGraceMs: 2 * 60 * 1000,
   eolWarnDays: 14,
+  /** The owner's org membership is re-checked at most this often. */
+  ownerRecheckMs: DAY,
+  /** Pending machines and enrollment records older than this are purged. */
+  staleAfterMs: 7 * DAY,
 } as const;
 
-const HOUR = 3600 * 1000;
+/** Sandbox runtimes a machine may enroll with (SANDBOX.md: never plain runc). */
+export const RUNTIMES = ["gvisor", "kata-qemu", "kata-clh"] as const;
 
 export interface Settings {
   clientId: string;
+  /** OIDC audience for /capacity (default "sdrr-broker"). */
   audience: string;
+  /** Saturday-Drive's numeric org id, matched against repository_owner_id. Null: /capacity refuses (fail closed). */
+  orgId: number | null;
   maxRackRunners: number;
+  /** When set, the watchdog also requires the group restricted to exactly these workflow refs. */
+  restrictedWorkflows: string[] | null;
 }
 
 export interface Deps {
@@ -119,11 +135,6 @@ function parse<T>(bytes: Bytes, v: Validator<T>): T {
   return (r as { ok: true; value: T }).value;
 }
 
-function clientIp(req: Request): string {
-  const ip = req.headers.get("cf-connecting-ip") ?? "";
-  return /^[0-9a-fA-F:.]{2,45}$/.test(ip) ? ip : "unknown";
-}
-
 // ---------------------------------------------------------------- the app
 
 export class Broker {
@@ -151,6 +162,7 @@ export class Broker {
     if (p === "/jit") { allow("POST"); return await this.jit(req, url); }
     if (p === "/heartbeat") { allow("POST"); return await this.heartbeat(req, url); }
     if (p === "/machines") { allow("GET"); return await this.machines(req); }
+    if (p === "/health") { allow("GET"); return await this.health(req); }
     if (p === "/capacity") { allow("GET"); return await this.capacity(req, url); }
     if (p === "/logs") { allow("POST"); return await this.uploadLogs(req, url); }
     let mm = /^\/machines\/([a-z2-7]{10})\/(approve|revoke)$/.exec(p);
@@ -161,6 +173,20 @@ export class Broker {
     mm = /^\/logs\/([a-z0-9-]{5,64})$/.exec(p);
     if (mm) { allow("GET"); return await this.readLogs(req, mm[1]!); }
     return fail(404, "not_found", "no such endpoint");
+  }
+
+  // ---------------------------------------------------------------- alerts
+
+  /** Send an alert; a failed delivery is audited and shown on /health, never silent. */
+  private async alert(text: string): Promise<void> {
+    const r = await this.d.alerts.send(text);
+    if (r === "failed") {
+      const at = iso(this.d.now());
+      await this.d.store.audit(at, "alert.failed", "system", null, { text: text.slice(0, 300) });
+      await this.d.store.setState("alert_failed_at", at);
+      const n = Number((await this.d.store.getState("alert_failed_count")) ?? "0");
+      await this.d.store.setState("alert_failed_count", String(n + 1));
+    }
   }
 
   // ---------------------------------------------------------------- auth
@@ -181,9 +207,7 @@ export class Broker {
 
   /** A person's GitHub user token → their login, if they're an active org member (and an admin when asked). */
   private async userAuth(req: Request, needAdmin: boolean): Promise<string> {
-    if (!(await this.d.store.rateHit(`ip:${clientIp(req)}`, LIMITS.userCallsPerIpPerHour, HOUR, this.d.now().getTime()))) {
-      stop(429, "rate_limited", "too many requests");
-    }
+    await this.rate(`user:${clientKey(req)}`, LIMITS.userCallsPerIpPerHour);
     const token = bearer(req);
     if (!token) stop(401, "unauthorized", "a GitHub user token is required");
     const login = await this.d.users.login(token!);
@@ -197,12 +221,35 @@ export class Broker {
     if (!(await this.d.store.rateHit(key, limit, HOUR, this.d.now().getTime()))) stop(429, "rate_limited", "too many requests");
   }
 
+  /**
+   * Is the machine's owner still in the org? Checked at most daily with the
+   * installation token (the owner isn't present to lend a token). A machine
+   * whose owner left is flagged for good: unhealthy, no JIT configs, alert.
+   * Returns false if the owner is gone. GitHub errors throw (the caller decides).
+   */
+  private async ownerStillMember(machine: MachineRow): Promise<boolean> {
+    if (machine.owner_left_at) return false;
+    const now = this.d.now();
+    if (machine.owner_checked_at && now.getTime() - Date.parse(machine.owner_checked_at) < LIMITS.ownerRecheckMs) return true;
+    const member = await this.d.github.isOrgMemberLogin(machine.owner);
+    if (member) {
+      await this.d.store.markOwnerChecked(machine.id, iso(now));
+      return true;
+    }
+    await this.d.store.markOwnerLeft(machine.id, iso(now));
+    await this.d.store.transition(machine.id, ["approved"], "unhealthy", iso(now));
+    await this.d.store.audit(iso(now), "machine.owner_left", "system", machine.id, { owner: machine.owner });
+    await this.alert(`machine ${machine.id}: its owner ${machine.owner} is no longer in ${ORG}; it gets no more jobs (revoke it)`);
+    return false;
+  }
+
   // ---------------------------------------------------------------- enrollment
 
   private async enrollStart(req: Request): Promise<Response> {
     const now = this.d.now();
-    await this.rate(`enroll:${clientIp(req)}`, LIMITS.enrollStartPerIpPerHour);
+    await this.rate(`enroll-start:${clientKey(req)}`, LIMITS.enrollStartPerIpPerHour);
     const r = parse(await body(req, LIMITS.jsonBody), enrollStartRequest);
+    if (!(RUNTIMES as readonly string[]).includes(r.runtime)) stop(400, "bad_request", `runtime must be one of ${RUNTIMES.join(", ")} (never plain runc)`);
     if (!(await isAcceptableMachineKey(r.public_key))) stop(400, "bad_request", "public_key is not an acceptable Ed25519 key");
     if (await this.d.store.publicKeyInUse(r.public_key)) stop(409, "conflict", "this key is already enrolled");
     if ((await this.d.store.countOpenEnrollments(iso(now))) >= LIMITS.openEnrollmentsMax) stop(429, "rate_limited", "too many enrollments in progress");
@@ -221,7 +268,7 @@ export class Broker {
 
   private async enrollFinish(req: Request): Promise<Response> {
     const now = this.d.now();
-    await this.rate(`enroll:${clientIp(req)}`, LIMITS.enrollStartPerIpPerHour * 3);
+    await this.rate(`enroll-finish:${clientKey(req)}`, LIMITS.enrollFinishPerIpPerHour);
     const r = parse(await body(req, LIMITS.jsonBody), enrollFinishRequest);
     const e = await this.d.store.getEnrollment(r.enrollment_id);
     if (!e || e.finished || Date.parse(e.expires_at) < now.getTime()) stop(404, "not_found", "unknown or expired enrollment");
@@ -245,8 +292,9 @@ export class Broker {
       id: enr.machine_id, public_key: enr.public_key, owner: login!, facts: enr.facts,
       labels: deriveLabels(enr.facts), runtime: enr.runtime, enrolled_at: iso(now),
     });
+    await this.d.store.markOwnerChecked(enr.machine_id, iso(now));
     await this.d.store.audit(iso(now), "enroll.finish", `user:${login}`, enr.machine_id, { status: "pending" });
-    await this.d.alerts.send(`machine ${enr.machine_id} enrolled by ${login} is waiting for approval`);
+    await this.alert(`machine ${enr.machine_id} enrolled by ${login} is waiting for approval`);
     const out: EnrollFinishResponse = { machine_id: enr.machine_id, owner: login!, status: "pending" };
     return json(201, out);
   }
@@ -257,6 +305,7 @@ export class Broker {
     const now = this.d.now();
     const m = await this.d.store.getMachine(id);
     if (!m) stop(404, "not_found", "no such machine");
+    if (m!.owner_left_at) stop(409, "conflict", "the machine's owner left the org");
     if (!(await this.d.store.transition(id, ["pending"], "approved", iso(now), login))) stop(409, "conflict", `machine is ${m!.status}, not pending`);
     await this.d.store.audit(iso(now), "machine.approve", `user:${login}`, id);
     const out: ApproveResponse = { machine_id: id, status: "approved", approved_by: login };
@@ -300,6 +349,9 @@ export class Broker {
     const gate = mintingAllowed(await this.watchdogVerdict(), now.getTime());
     if (!gate.allowed) stop(503, "rack_paused", gate.reason);
     await this.rate(`jit:${machine.id}`, LIMITS.jitPerMachinePerHour);
+    let ownerOk: boolean;
+    try { ownerOk = await this.ownerStillMember(machine); } catch { return stop(502, "github_error", "couldn't confirm the owner's org membership"); }
+    if (!ownerOk) stop(403, "forbidden", "the machine's owner is no longer in the org");
 
     await this.freeSlot(machine.id, r.slot, now);
     if ((await this.d.store.countOpenJit()) >= this.d.settings.maxRackRunners) stop(503, "rack_full", "the rack is at its runner ceiling");
@@ -315,6 +367,18 @@ export class Broker {
       return stop(502, "github_error", "GitHub didn't create the JIT config");
     }
     await this.d.store.setRunnerId(name, created.runnerId);
+
+    // Race with revoke: the machine may have been revoked (or flagged) while
+    // GitHub was creating the runner. Re-read it; if it can no longer have
+    // runners, delete the one just made and hand nothing out.
+    const fresh = await this.d.store.getMachine(machine.id);
+    if (!fresh || !mayRequestJit(fresh.status) || fresh.owner_left_at) {
+      try { await this.d.github.deleteRackRunner(created.runnerId); } catch { /* the cron reconcile deletes runners of revoked machines */ }
+      await this.d.store.closeJit(name, "revoked-during-mint", iso(now));
+      await this.d.store.audit(iso(now), "jit.revoked_during_mint", "system", machine.id, { runner: name });
+      return stop(403, "forbidden", "the machine was revoked while its runner was being created");
+    }
+
     await this.d.store.audit(iso(now), "jit.mint", `machine:${machine.id}`, machine.id, { runner: name, slot: r.slot, runner_id: created.runnerId });
     const out: JitResponse = { runner_name: name, labels: machine.labels, encoded_jit_config: created.encodedJitConfig, expires_at: iso(after(now, LIMITS.jitTtlMs)) };
     return json(201, out);
@@ -330,15 +394,20 @@ export class Broker {
     await this.rate(`hb:${machine.id}`, LIMITS.heartbeatsPerMachinePerHour);
     const facts: HardwareFacts = { ...machine.facts, flavors: r.flavors };
     await this.d.store.recordHeartbeat(machine.id, iso(now), r.detail, r.runner_version, facts, deriveLabels(facts));
-    const healthy = r.healthy && r.isolation === "ok";
-    let status = machine.status;
+    // Owner check: a GitHub error here doesn't fail the heartbeat (the JIT path fails closed on it).
+    let ownerOk = !machine.owner_left_at;
+    if (ownerOk && machine.status !== "pending") {
+      try { ownerOk = await this.ownerStillMember(machine); } catch { /* re-checked on /jit */ }
+    }
+    const healthy = r.healthy && r.isolation === "ok" && ownerOk;
+    let status = (await this.d.store.getMachine(machine.id))?.status ?? machine.status;
     if (healthy && status === "unhealthy" && (await this.d.store.transition(machine.id, ["unhealthy"], "approved", iso(now)))) {
       status = "approved";
       await this.d.store.audit(iso(now), "machine.healthy", `machine:${machine.id}`, machine.id);
     } else if (!healthy && status === "approved" && (await this.d.store.transition(machine.id, ["approved"], "unhealthy", iso(now)))) {
       status = "unhealthy";
-      await this.d.store.audit(iso(now), "machine.unhealthy", `machine:${machine.id}`, machine.id, { isolation: r.isolation });
-      await this.d.alerts.send(`machine ${machine.id} is unhealthy (isolation: ${r.isolation})`);
+      await this.d.store.audit(iso(now), "machine.unhealthy", `machine:${machine.id}`, machine.id, { isolation: r.isolation, owner_ok: ownerOk });
+      await this.alert(`machine ${machine.id} is unhealthy (isolation: ${r.isolation}${ownerOk ? "" : ", owner left the org"})`);
     }
     const verdict = await this.watchdogVerdict();
     const out: HeartbeatResponse = { status, paused_by_watchdog: !mintingAllowed(verdict, now.getTime()).allowed };
@@ -395,14 +464,35 @@ export class Broker {
     return json(200, out);
   }
 
+  /** Broker health for org members (not in the shared contract yet): watchdog, alert delivery, pending machines. */
+  private async health(req: Request): Promise<Response> {
+    await this.userAuth(req, false);
+    const now = this.d.now();
+    const verdict = await this.watchdogVerdict();
+    return json(200, {
+      watchdog: verdict,
+      minting: mintingAllowed(verdict, now.getTime()),
+      alerts: {
+        last_failure_at: await this.d.store.getState("alert_failed_at"),
+        failures: Number((await this.d.store.getState("alert_failed_count")) ?? "0"),
+      },
+      pending_machines: await this.d.store.countByStatus("pending"),
+      open_runners: await this.d.store.countOpenJit(),
+    });
+  }
+
   private async capacity(req: Request, url: URL): Promise<Response> {
+    // Rate-limit by client BEFORE any token verification or JWKS fetch.
+    await this.rate(`cap-ip:${clientKey(req)}`, LIMITS.capacityPerIpPerHour);
     const labels = parseCapacityLabels(url.searchParams.get("labels"));
     if (!labels) stop(400, "bad_request", "labels must be 1-32 comma-separated labels");
     const token = bearer(req);
     if (!token) stop(401, "unauthorized", "a GitHub Actions OIDC token is required");
+    if (this.d.settings.orgId === null) stop(503, "not_configured", "the broker's org id isn't configured");
     const now = this.d.now();
     const v = await verifyActionsToken(token!, {
-      jwks: this.d.jwks, audience: this.d.settings.audience, allowedRepos: this.d.config.repositories, nowS: Math.floor(now.getTime() / 1000),
+      jwks: this.d.jwks, audience: this.d.settings.audience, orgId: this.d.settings.orgId!,
+      allowedRepos: this.d.config.repositories, nowS: Math.floor(now.getTime() / 1000),
     });
     if (!v.ok) stop(401, "unauthorized", "the OIDC token isn't from a hosted job in a rack repository");
     await this.rate(`cap:${(v as { ok: true; repository: string }).repository.toLowerCase()}`, LIMITS.capacityPerRepoPerHour);
@@ -424,23 +514,33 @@ export class Broker {
     const machine = await this.machineAuth(req, url, raw);
     const r = parse(raw, logsRequest);
     const now = this.d.now();
+    if (machine.status !== "approved" && machine.status !== "unhealthy") stop(403, "forbidden", `machine is ${machine.status}: no logs accepted`);
     await this.rate(`logs:${machine.id}`, LIMITS.logsPerMachinePerHour);
     if (parseRunnerName(r.runner_name)?.machineId !== machine.id) stop(403, "forbidden", "a machine may upload logs only for its own runners");
+    if (!(await this.d.store.jitExists(machine.id, r.runner_name))) stop(403, "forbidden", "the broker never minted this runner for this machine");
+    if (await this.d.store.logExists(r.runner_name)) stop(409, "conflict", "logs for this runner are already stored");
     let gz: Bytes;
     let redactions: number;
     try {
       ({ gz, redactions } = await processLog(r.content_base64, r.sha256));
     } catch (e) {
+      if (e instanceof LogTooLarge) return stop(413, "too_large", e.message);
       if (e instanceof LogRejected) return stop(400, "bad_request", e.message);
       throw e;
     }
     const key = `logs/${machine.id}/${r.runner_name}.tar.gz`;
-    const expires = after(now, LOG_RETENTION_DAYS * 24 * HOUR);
-    if (await this.d.store.getLog(r.runner_name)) stop(409, "conflict", "logs for this runner are already stored");
-    await this.d.logs.put(key, gz, { httpMetadata: { contentType: "application/gzip" }, customMetadata: { machine: machine.id, runner: r.runner_name } });
-    if (!(await this.d.store.insertLog({ runner_name: r.runner_name, machine_id: machine.id, r2_key: key, bytes: gz.byteLength, stored_at: iso(now), expires_at: iso(expires) }))) {
+    const expires = after(now, LOG_RETENTION_DAYS * DAY);
+    // Reserve first, write second: only the upload that wins the row writes the object.
+    if (!(await this.d.store.reserveLog({ runner_name: r.runner_name, machine_id: machine.id, r2_key: key, bytes: gz.byteLength, stored_at: iso(now), expires_at: iso(expires) }))) {
       stop(409, "conflict", "logs for this runner are already stored");
     }
+    try {
+      await this.d.logs.put(key, gz, { httpMetadata: { contentType: "application/gzip" }, customMetadata: { machine: machine.id, runner: r.runner_name } });
+    } catch {
+      await this.d.store.releaseLog(r.runner_name);
+      return stop(502, "storage_error", "couldn't store the logs");
+    }
+    await this.d.store.completeLog(r.runner_name);
     await this.d.store.audit(iso(now), "logs.store", `machine:${machine.id}`, machine.id, { runner: r.runner_name, bytes: gz.byteLength, redactions });
     const out: LogsResponse = { stored: true, expires_at: iso(expires) };
     return json(201, out);
@@ -477,13 +577,13 @@ export class Broker {
 
     // 1. Watchdog.
     const previous = await this.watchdogVerdict();
-    const verdict = await checkGroup(this.d.config, this.d.github, at);
+    const verdict = await checkGroup(this.d.config, this.d.github, at, this.d.settings.restrictedWorkflows);
     await s.setState("watchdog", JSON.stringify(verdict));
     await s.audit(at, verdict.ok ? "watchdog.ok" : "watchdog.drift", "watchdog", null, { problems: verdict.problems });
     if (!verdict.ok && (previous === null || previous.ok || previous.problems.join("|") !== verdict.problems.join("|"))) {
-      await this.d.alerts.send(`watchdog: JIT minting STOPPED: ${verdict.problems.join("; ")}`);
+      await this.alert(`watchdog: JIT minting STOPPED: ${verdict.problems.join("; ")}`);
     } else if (verdict.ok && previous && !previous.ok) {
-      await this.d.alerts.send("watchdog: runner group matches config/runner-group.json again; JIT minting resumed");
+      await this.alert("watchdog: runner group matches config/runner-group.json again; JIT minting resumed");
     }
 
     const task = async (name: string, f: () => Promise<void>) => {
@@ -493,7 +593,9 @@ export class Broker {
       }
     };
 
-    // 2. Reconcile runners: close JIT rows whose runner is gone; delete rack runners of revoked/unknown machines.
+    // 2. Reconcile runners: close JIT rows whose runner is gone; delete rack
+    //    runners of revoked/unknown machines, each on its own (one failure
+    //    doesn't stop the rest; it's audited and retried next run).
     await task("reconcile", async () => {
       const runners = await this.d.github.listRunners();
       const byId = new Map(runners.map((r) => [r.id, r]));
@@ -506,16 +608,26 @@ export class Broker {
         const parsed = parseRunnerName(r.name);
         if (!parsed) continue; // never touch runners that aren't ours
         const m = await s.getMachine(parsed.machineId);
-        if (!m || m.status === "revoked") {
+        if (m && m.status !== "revoked") continue;
+        const why = m ? "machine revoked" : "unknown machine";
+        try {
           await this.d.github.deleteRackRunner(r.id);
-          await s.audit(at, "runner.delete", "system", parsed.machineId, { runner: r.name, why: m ? "machine revoked" : "unknown machine" });
+          await s.audit(at, "runner.delete", "system", parsed.machineId, { runner: r.name, why });
+        } catch (e) {
+          await s.audit(at, "runner.delete_failed", "system", parsed.machineId, { runner: r.name, why, error: e instanceof Error ? e.message.slice(0, 200) : "error" });
         }
       }
     });
 
     // 3. Housekeeping.
     await task("nonces", async () => { await s.deleteExpiredNonces(now.getTime()); });
-    await task("enrollments", async () => { await s.deleteExpiredEnrollments(at); });
+    await task("rate-limits", async () => { await s.deleteOldRateLimits(now.getTime() - 2 * HOUR); });
+    await task("enrollments", async () => { await s.deleteExpiredEnrollments(at, iso(new Date(now.getTime() - LIMITS.staleAfterMs))); });
+    await task("stale-pending", async () => {
+      for (const id of await s.stalePendingMachines(iso(new Date(now.getTime() - LIMITS.staleAfterMs)))) {
+        if (await s.transition(id, ["pending"], "revoked", at)) await s.audit(at, "machine.expired", "system", id, { why: "pending for 7 days without approval" });
+      }
+    });
     await task("log-retention", async () => {
       const old = await s.expiredLogs(at);
       if (old.length) {
@@ -524,19 +636,19 @@ export class Broker {
       }
     });
 
-    // 4. Runner end-of-life (once a day): GitHub stops jobs for old runner versions.
-    // Per version: a version that appears later (a machine updated) is checked on the next run.
+    // 4. Runner end-of-life (once a day per version): GitHub stops jobs for old runner versions.
+    //    Per version, so a version that appears later (a machine updated) is checked on the next run.
     await task("runner-eol", async () => {
       for (const v of await s.runnerVersionsInUse()) {
         const last = await s.getState(`eol_checked_at:${v}`);
-        if (last && now.getTime() - Date.parse(last) < 24 * HOUR) continue;
+        if (last && now.getTime() - Date.parse(last) < DAY) continue;
         const d = await this.d.github.runnerDeprecation(v);
         for (const [kind, when] of [["registration", d.registration_deprecates_at], ["runtime", d.runtime_deprecates_at]] as const) {
           if (!when) continue;
-          const days = (Date.parse(when) - now.getTime()) / (24 * HOUR);
+          const days = (Date.parse(when) - now.getTime()) / DAY;
           if (days <= LIMITS.eolWarnDays) {
             await s.audit(at, "runner.eol", "system", null, { version: v, kind, at: when });
-            await this.d.alerts.send(`runner ${v}: ${kind} support ends ${when} (${Math.max(0, Math.floor(days))} days): merge the image rebuild PR`);
+            await this.alert(`runner ${v}: ${kind} support ends ${when} (${Math.max(0, Math.floor(days))} days): merge the image rebuild PR`);
           }
         }
         await s.setState(`eol_checked_at:${v}`, at);
@@ -546,6 +658,3 @@ export class Broker {
     return { watchdog: verdict, errors };
   }
 }
-
-/** Machine ids in paths are validated by the router; exported for tests. */
-export const PATH_MACHINE_ID = MACHINE_ID_RE;
