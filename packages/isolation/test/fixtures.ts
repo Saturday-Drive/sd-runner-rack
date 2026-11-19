@@ -29,6 +29,8 @@ export function spec(over: Partial<RulesetSpec> = {}): RulesetSpec {
     mirrors: MIRRORS,
     resolvers: ["9.9.9.9", "1.1.1.2"],
     wan4: ["203.0.113.99"],
+    // As on a host where enroll turned ip_forward on (the common case): the foreign-forward drop is in.
+    dropForeignForward: true,
     ...over,
   };
 }

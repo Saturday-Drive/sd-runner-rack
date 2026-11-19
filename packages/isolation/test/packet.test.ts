@@ -76,3 +76,13 @@ test("packets: with the generated rules each probe is blocked or allowed exactly
   const got = run(generateInet(spec()));
   assert.deepEqual(got, EXPECT);
 });
+
+test("packets: when the owner already forwarded (no foreign-forward drop), their routing still works and the rack policy is unchanged", { skip, timeout: 180_000 }, () => {
+  const got = run(generateInet(spec({ dropForeignForward: false })));
+  // The owner's own forwarding (LAN -> internet through this host) passes: the rack didn't break it.
+  assert.match(got.lan_to_internet ?? "", /^connected /);
+  // Every rack probe is exactly as with the drop.
+  const { lan_to_internet: _a, ...rest } = got;
+  const { lan_to_internet: _b, ...want } = EXPECT;
+  assert.deepEqual(rest, want);
+});

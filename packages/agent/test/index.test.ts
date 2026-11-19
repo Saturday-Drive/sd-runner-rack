@@ -51,4 +51,29 @@ test("buildAgent wires a real agent from config + key: held until the broker app
   assert.match(a.brokerHold!, /pending/);
   assert.deepEqual((await a.slotOnce(0, 0)).outcome, { kind: "paused" });
   assert.deepEqual(urls, ["https://broker.example.org/heartbeat"], "only the heartbeat: never /jit while pending");
+  // No install manifest under dir: the fail-closed side, the foreign-forward drop is in.
+  assert.equal(a.o.config.spec.dropForeignForward, true);
+}));
+
+test("buildAgent takes the foreign-forward drop from the install manifest; unreadable = drop (fail closed)", () => withTmp(async (dir) => {
+  const cfg = parseAgentConfig(JSON.stringify({
+    broker_url: "https://broker.example.org", slots: 1, runtime: "gvisor", images: { base: BASE_IMAGE },
+    runner_version: "2.338.2", runner_deadline: null, probe_node: "/usr/local/bin/node",
+    network: { job_subnet: "10.213.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9", "1.1.1.2"], wan4: [] },
+    mirrors: [], lan: { hosts: [], names: [] }, limits: { memory: "auto", cpus: "auto", pids: 4096, reserve_gib: 1.5 },
+    disk_floor_gib: 10, job_max_hours: 6,
+  }));
+  assert.ok(cfg.ok);
+  if (!cfg.ok) return;
+  const k = await generateMachineKey();
+  const key = { machine_id: "abcdefghij", public_key: k.publicKey, private_key: k.privateKey };
+  const manifest = (value: string) => () => ({ schema: 1 as const, tool: "sdrr" as const, created_at: "x",
+    entries: [{ step: "sysctl", title: "t", at: "x", undo: [{ op: "sysctl" as const, key: "net.ipv4.ip_forward", value }] }] });
+  const build = (readManifest: (p: string) => never | ReturnType<ReturnType<typeof manifest>>, log = quietLog()) =>
+    ({ a: buildAgent(cfg.value, key, pathsUnder(dir), { exec: fakeExec(), log, memTotalGib: 8, cpuCount: 2, readManifest }), log });
+  assert.equal(build(manifest("1")).a.o.config.spec.dropForeignForward, false, "owner already forwarded");
+  assert.equal(build(manifest("0")).a.o.config.spec.dropForeignForward, true, "enroll turned it on");
+  const bad = build(() => { throw new Error("not an sdrr install manifest"); });
+  assert.equal(bad.a.o.config.spec.dropForeignForward, true);
+  assert.ok(bad.log.lines.some((l) => /can't read the install manifest.*forwarding only rack traffic/.test(l)));
 }));

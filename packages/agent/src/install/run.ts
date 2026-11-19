@@ -20,7 +20,7 @@ export async function applyPlan(ctx: InstallCtx, steps: readonly Step[], input: 
     ctx.log(`- ${s.title}`);
     let undo: UndoAction[];
     try {
-      undo = await s.apply(ctx, input);
+      undo = await s.apply(ctx, input, m);
     } catch (e) {
       // Record what a half-applied step changed (under its own id, so a
       // re-run still applies the step), then stop.

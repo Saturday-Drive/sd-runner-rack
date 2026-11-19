@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BLOCKED_IPV4 } from "@sdrr/shared";
 import {
-  CHAIN_LINES, cidrRange, generateBridge, generateInet, generateRuleset, inCidr, isBlockedAddress, nftBlocks,
+  CHAIN_LINES, FOREIGN_FORWARD_DROP, chainLines, cidrRange, generateBridge, generateInet, generateRuleset, inCidr, isBlockedAddress, nftBlocks,
   nftSetElements, serviceElements, specProblems, verifyBridge, verifyInet, verifyLoaded,
 } from "../src/ruleset.ts";
 import { canUseBridgeFamily, canUseNetns, loadAndList, spec } from "./fixtures.ts";
@@ -45,6 +45,9 @@ test("specProblems: a good spec passes; every bad field is refused (negative cas
     [{ mirrors: [{ name: "x", ip: "10.214.0.9", ports: [1], upstreams: [] }] }, /no upstreams/],
     [{ mirrors: [{ name: "x", ip: "10.214.0.9", ports: [1], upstreams: ["192.168.1.5"] }] }, /must be a public host name or public IP/],
     [{ mirrors: [{ name: "Bad Name", ip: "10.214.0.9", ports: [1], upstreams: ["a.example.org"] }] }, /plain lowercase name/],
+    // The forward-drop flag must be decided, never left to truthiness.
+    [{ dropForeignForward: undefined as unknown as boolean }, /dropForeignForward must be true or false/],
+    [{ dropForeignForward: "yes" as unknown as boolean }, /dropForeignForward must be true or false/],
   ];
   for (const [over, want] of bad) {
     const p = specProblems(spec(over));
@@ -132,6 +135,42 @@ test("verifier refuses weakened tables, not only missing ones (negative cases)",
   // Missing tables.
   assert.ok(verifyInet("", spec()).some((p) => /missing/.test(p)));
   assert.ok(verifyBridge("").some((p) => /missing/.test(p)));
+});
+
+// Task: the foreign-forward drop only when enroll turned ip_forward on.
+const FWD_DROP_LISTED = /\t\tiifname != \{ "sdrr0", "sdrr-svc" \} oifname != \{ "sdrr0", "sdrr-svc" \} counter packets \d+ bytes \d+ drop\n/;
+
+test("generator: the foreign-forward drop is the forward chain's first rule iff dropForeignForward", () => {
+  const on = generateInet(spec({ dropForeignForward: true }));
+  const off = generateInet(spec({ dropForeignForward: false }));
+  assert.ok(on.includes(`\t\t${FOREIGN_FORWARD_DROP}\n`));
+  assert.ok(!off.includes(FOREIGN_FORWARD_DROP), "left out when the owner already forwarded");
+  // First rule after the hook line, so nothing before it can let foreign traffic through.
+  assert.deepEqual(chainLines(spec({ dropForeignForward: true }), "forward").slice(0, 2), [CHAIN_LINES.forward[0], FOREIGN_FORWARD_DROP]);
+  // Nothing else differs between the two.
+  assert.equal(on.replace(`\t\t${FOREIGN_FORWARD_DROP}\n`, ""), off);
+  // Only the forward chain ever gets it.
+  for (const c of ["input", "postrouting"] as const) assert.deepEqual(chainLines(spec({ dropForeignForward: true }), c), CHAIN_LINES[c]);
+});
+
+test("verifier: requires exactly what dropForeignForward says, both ways (negative cases)", () => {
+  const withDrop = realOrFixtureListing().inet; // generated from spec() = dropForeignForward: true
+  assert.match(withDrop, FWD_DROP_LISTED);
+  const withoutDrop = withDrop.replace(FWD_DROP_LISTED, "");
+  // The right pairs verify.
+  assert.deepEqual(verifyInet(withDrop, spec({ dropForeignForward: true })), []);
+  assert.deepEqual(verifyInet(withoutDrop, spec({ dropForeignForward: false })), []);
+  // Should have it, doesn't: the host would route for the LAN.
+  assert.ok(verifyInet(withoutDrop, spec({ dropForeignForward: true })).some((p) => /chain forward lacks: iifname != \{ "sdrr0", "sdrr-svc" \} oifname != \{ "sdrr0", "sdrr-svc" \} counter drop/.test(p)));
+  // Shouldn't have it, does: the owner's own forwarding is broken (and the table isn't the generated one).
+  assert.ok(verifyInet(withDrop, spec({ dropForeignForward: false })).some((p) => /chain forward has an unexpected statement: iifname != \{ "sdrr0", "sdrr-svc" \}/.test(p)));
+});
+
+test("the inet table without the foreign-forward drop loads in a real kernel and verifies", { skip }, () => {
+  const s = spec({ dropForeignForward: false });
+  const listed = loadAndList(generateInet(s), ["inet"]);
+  assert.deepEqual(verifyInet(listed.inet, s), []);
+  assert.ok(verifyInet(listed.inet, spec()).some((p) => /chain forward lacks/.test(p)));
 });
 
 test("bridge verifier refuses an accept or a removed layer-2 drop", () => {

@@ -22,10 +22,14 @@
  *   mirrors -> DNS outside                    only the pinned resolvers
  *   jobs/mirrors -> the host itself           dropped (input chain)
  *   all IPv6 on both bridges                  dropped
- *   forwarding that touches neither bridge    dropped: enroll turns on
- *                                             net.ipv4.ip_forward for the rack's NAT,
- *                                             which must not make the host a router
- *                                             for anything else (LAN to LAN, a VPN, ...)
+ *   forwarding that touches neither bridge    dropped ONLY when enroll turned on
+ *                                             net.ipv4.ip_forward (spec.dropForeignForward):
+ *                                             the rack's NAT must not make the host a
+ *                                             router for anything else (LAN to LAN, ...).
+ *                                             If the owner already forwarded (their own
+ *                                             Docker, VMs, a Tailscale subnet router),
+ *                                             the rule is left out: the host was a router
+ *                                             before the rack, and the rack mustn't break it
  * and masquerades both bridges' egress (the rack engine runs with Docker's
  * own iptables management off, as Docker documents for a second daemon, so
  * NAT is ours too).
@@ -83,6 +87,15 @@ export interface RulesetSpec {
   resolvers: string[];
   /** The home connection's public IPv4 address(es): blocked for jobs (hairpin NAT). May be empty. */
   wan4: string[];
+  /**
+   * True when `sdrr enroll` turned net.ipv4.ip_forward on (it was 0 before;
+   * recorded in the install manifest): then the forward chain's first rule
+   * drops every forwarded packet that touches neither sdrr bridge
+   * (FOREIGN_FORWARD_DROP), so the rack doesn't make the host a router.
+   * False when the owner already had forwarding on: their own routing is
+   * left alone. The verifier requires exactly what this says, both ways.
+   */
+  dropForeignForward: boolean;
 }
 
 // ---------------------------------------------------------------- IPv4 helpers
@@ -183,6 +196,8 @@ export function specProblems(spec: RulesetSpec): string[] {
   if (!spec.resolvers.length) p.push("no upstream resolvers");
   for (const r of spec.resolvers) if (!isIpv4(r) || isBlockedAddress(r)) p.push(`resolver ${r} must be a public IPv4 address`);
   for (const w of spec.wan4) if (!isIpv4(w) || isBlockedAddress(w)) p.push(`wan4 ${w} must be a public IPv4 address`);
+  // Exactly a boolean: a missing or mistyped flag is a bad spec, never a silent choice.
+  if (typeof spec.dropForeignForward !== "boolean") p.push("dropForeignForward must be true or false (did enroll turn ip_forward on?)");
   return p;
 }
 
@@ -200,9 +215,7 @@ const BOTH = `{ ${J}, ${S} }`;
 export const CHAIN_LINES = {
   forward: [
     "type filter hook forward priority filter - 10; policy accept;",
-    // Not rack traffic at all: the host is no router for anyone else (S5).
-    // Replies to job/mirror traffic still pass: they leave through a bridge.
-    `iifname != ${BOTH} oifname != ${BOTH} counter drop`,
+    // FOREIGN_FORWARD_DROP goes here when spec.dropForeignForward (chainLines).
     // jobs
     `iifname ${J} oifname ${J} counter drop`,
     `iifname ${J} meta nfproto ipv6 counter drop`,
@@ -234,6 +247,27 @@ export const CHAIN_LINES = {
 } as const;
 
 export type ChainName = keyof typeof CHAIN_LINES;
+
+/**
+ * Not rack traffic at all: the host is no router for anyone else (S5).
+ * Replies to job/mirror traffic still pass: they leave through a bridge.
+ * In the forward chain only when enroll turned forwarding on
+ * (spec.dropForeignForward).
+ */
+export const FOREIGN_FORWARD_DROP = `iifname != ${BOTH} oifname != ${BOTH} counter drop`;
+
+/**
+ * A chain's statement lines for this spec: CHAIN_LINES, plus
+ * FOREIGN_FORWARD_DROP as the forward chain's first rule when the spec asks
+ * for it. The generator and the verifier both use this, so "present iff the
+ * flag is set" holds in both directions: a table missing the rule when it
+ * should have it is refused, and so is a table carrying it when it shouldn't.
+ */
+export function chainLines(spec: RulesetSpec, name: ChainName): readonly string[] {
+  const lines = CHAIN_LINES[name];
+  if (name !== "forward" || spec.dropForeignForward !== true) return lines;
+  return [lines[0], FOREIGN_FORWARD_DROP, ...lines.slice(1)];
+}
 
 /** Every block `inet sdrr` holds: its sets and chains, nothing else. */
 export const INET_MEMBERS: readonly string[] = [
@@ -282,7 +316,7 @@ export function generateRuleset(spec: RulesetSpec): string {
 export function generateInet(spec: RulesetSpec): string {
   const problems = specProblems(spec);
   if (problems.length) throw new Error(`refusing to generate rules from a bad spec: ${problems.join("; ")}`);
-  const chain = (name: ChainName) => `\tchain ${name} {\n${CHAIN_LINES[name].map((l) => `\t\t${l}`).join("\n")}\n\t}\n`;
+  const chain = (name: ChainName) => `\tchain ${name} {\n${chainLines(spec, name).map((l) => `\t\t${l}`).join("\n")}\n\t}\n`;
   return [
     `table ${NFT_FAMILY} ${NFT_TABLE} {}`,
     `delete table ${NFT_FAMILY} ${NFT_TABLE}`,
@@ -448,7 +482,7 @@ export function verifyInet(listing: string, spec: RulesetSpec): string[] {
     const block = b[`chain ${chain}`];
     if (block === undefined) { problems.push(`chain ${chain} is missing`); continue; }
     const have = chainStatements(block);
-    const want = CHAIN_LINES[chain];
+    const want = chainLines(spec, chain);
     for (const w of want) if (!have.includes(w)) problems.push(`chain ${chain} lacks: ${w}`);
     for (const h of have) {
       if ((want as readonly string[]).includes(h)) continue;

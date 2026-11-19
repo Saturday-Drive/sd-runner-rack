@@ -73,11 +73,16 @@ export const agentConfigV = object({
 
 export type AgentConfig = ReturnType<typeof agentConfigV> extends Result<infer T> ? T : never;
 
-/** The ruleset spec (isolation) the config describes. */
-export function rulesetSpec(c: AgentConfig): RulesetSpec {
+/**
+ * The ruleset spec (isolation) the config describes. `dropForeignForward`
+ * isn't in agent.json: it's what enroll recorded in the install manifest
+ * (enrollTurnedOnForwarding). The default, true, is the fail-closed side:
+ * the host forwards nothing but rack traffic.
+ */
+export function rulesetSpec(c: AgentConfig, dropForeignForward = true): RulesetSpec {
   return {
     jobSubnet: c.network.job_subnet, svcSubnet: c.network.svc_subnet, dnsCacheIp: c.network.dns_cache_ip,
-    mirrors: c.mirrors as Mirror[], resolvers: c.network.resolvers, wan4: c.network.wan4,
+    mirrors: c.mirrors as Mirror[], resolvers: c.network.resolvers, wan4: c.network.wan4, dropForeignForward,
   };
 }
 

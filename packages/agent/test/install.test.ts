@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { dirname, join, relative } from "node:path";
 import { PROBE_DIR } from "@sdrr/isolation";
 import { ChecksumMismatch, type InstallCtx } from "../src/install/ctx.ts";
-import { loadManifest } from "../src/install/manifest.ts";
+import { enrollTurnedOnForwarding, loadManifest } from "../src/install/manifest.ts";
 import { PINS, type Pins } from "../src/install/pins.ts";
 import { applyPlan, removeAll } from "../src/install/run.ts";
 import { INSTALL_STEPS, engineConfigProblems, type InstallInput } from "../src/install/steps.ts";
@@ -185,6 +185,75 @@ test("install then remove leaves the filesystem exactly as it was, and puts syst
   // Calling remove again is harmless.
   assert.deepEqual(await removeAll(ctx, MANIFEST), { undone: 0, errors: [] });
 }));
+
+const FWD_DROP = 'iifname != { "sdrr0", "sdrr-svc" } oifname != { "sdrr0", "sdrr-svc" } counter drop';
+
+test("ip_forward was 0: enroll records it, the rules get the foreign-forward drop, remove puts 0 back", () => withTmp(async (root) => {
+  seedHost(root);
+  const s = state({ forward: "0" });
+  const ctx = ctxFor(root, s);
+  // The caller's spec says false: the manifest (what enroll saw) wins.
+  await applyPlan(ctx, INSTALL_STEPS, { ...INPUT(), spec: spec({ dropForeignForward: false }) }, MANIFEST);
+  const m = loadManifest(join(root, MANIFEST))!;
+  assert.deepEqual(m.entries.find((e) => e.step === "sysctl")!.undo.find((a) => a.op === "sysctl"), { op: "sysctl", key: "net.ipv4.ip_forward", value: "0" });
+  assert.equal(enrollTurnedOnForwarding(m), true);
+  assert.ok(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FWD_DROP));
+  assert.equal(s.forward, "1");
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.equal(s.forward, "0");
+}));
+
+test("ip_forward was already 1: no foreign-forward drop (the owner's routing keeps working), and remove leaves it at 1", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state({ forward: "1" });
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST); // INPUT's spec says true: the manifest wins here too
+  const m = loadManifest(join(root, MANIFEST))!;
+  assert.equal(enrollTurnedOnForwarding(m), false);
+  const rules = readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8");
+  assert.ok(!rules.includes(FWD_DROP), "the rules leave the owner's forwarding alone");
+  assert.ok(rules.includes('iifname "sdrr0" oifname "sdrr0" counter drop'), "the rack's own rules are all there");
+  // Remove puts back the value from before enroll: 1, not a blanket 0.
+  s.forward = "1";
+  const calls = (ctx.exec as ReturnType<typeof fakeExec>).calls;
+  const start = calls.length;
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.equal(s.forward, "1");
+  assert.ok(calls.slice(start).some((c) => c.cmd === "sysctl" && c.args.join(" ") === "-w net.ipv4.ip_forward=1"));
+  assert.deepEqual(snapshotTree(root), before, "the sysctl.d drop-in is gone too");
+}));
+
+test("a re-run of enroll keeps the first run's ip_forward record (it never re-reads the 1 enroll set)", () => withTmp(async (root) => {
+  seedHost(root);
+  const s = state({ forward: "0", failOn: (c) => c.cmd === "systemctl" && c.args.join(" ") === "enable --now sdrr-docker.service" });
+  const ctx = ctxFor(root, s);
+  await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST));
+  assert.equal(s.forward, "1");
+  s.failOn = undefined;
+  rmSync(join(root, "etc/sd-runner-rack/sdrr.nft"));
+  // Re-run from a manifest without the nft step: it regenerates the rules from the ORIGINAL record.
+  const m0 = loadManifest(join(root, MANIFEST))!;
+  m0.entries = m0.entries.filter((e) => e.step !== "nft");
+  writeFileSync(join(root, MANIFEST), JSON.stringify(m0));
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.ok(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FWD_DROP));
+  await removeAll(ctx, MANIFEST);
+  assert.equal(s.forward, "0");
+}));
+
+test("enrollTurnedOnForwarding: only a recorded '1' leaves the drop out; anything unknown keeps it (fail closed)", () => {
+  const m = (undo: unknown[], step = "sysctl") => ({ schema: 1 as const, tool: "sdrr" as const, created_at: "x", entries: [{ step, title: "t", at: "x", undo: undo as never }] });
+  const rec = (value: string) => ({ op: "sysctl", key: "net.ipv4.ip_forward", value });
+  assert.equal(enrollTurnedOnForwarding(m([rec("1")])), false);
+  assert.equal(enrollTurnedOnForwarding(m([rec("0")])), true);
+  assert.equal(enrollTurnedOnForwarding(m([rec("")])), true);
+  assert.equal(enrollTurnedOnForwarding(m([rec("1 ")])), true, "not exactly 1: unknown");
+  assert.equal(enrollTurnedOnForwarding(m([{ op: "sysctl", key: "net.ipv4.conf.all.forwarding", value: "1" }])), true, "another key doesn't count");
+  assert.equal(enrollTurnedOnForwarding(m([rec("1")], "evil")), true, "only the sysctl step's record counts");
+  assert.equal(enrollTurnedOnForwarding(m([])), true);
+  assert.equal(enrollTurnedOnForwarding(null), true, "no manifest");
+});
 
 test("an owner's own Docker repo and packages are used, not replaced, and survive remove", () => withTmp(async (root) => {
   seedHost(root, (r) => {

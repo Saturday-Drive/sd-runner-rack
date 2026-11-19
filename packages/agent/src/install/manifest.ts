@@ -56,6 +56,28 @@ export function loadManifest(path: string): Manifest | null {
   return m;
 }
 
+export const IP_FORWARD_KEY = "net.ipv4.ip_forward";
+
+/**
+ * Did `sdrr enroll` turn net.ipv4.ip_forward on? The record is the sysctl
+ * step's own undo action: `{ op: "sysctl", key: "net.ipv4.ip_forward",
+ * value: <the value before enroll> }`. Written once, at the first install
+ * (a re-run skips the recorded step, so it never re-reads the "1" enroll
+ * itself set).
+ *
+ *   value "1"  the owner already forwarded: false (leave their routing alone)
+ *   value "0"  enroll turned it on: true (the rack must not make the host a router)
+ *   anything else, no sysctl step recorded, or no manifest: true. Fail
+ *   closed: when we can't tell, the host routes nothing but rack traffic.
+ *   That can cost an owner their own forwarding; it never makes the host a
+ *   router for the LAN.
+ */
+export function enrollTurnedOnForwarding(m: Manifest | null): boolean {
+  const entry = m?.entries.find((e) => e.step === "sysctl");
+  const rec = entry?.undo.find((a): a is Extract<UndoAction, { op: "sysctl" }> => a.op === "sysctl" && a.key === IP_FORWARD_KEY);
+  return rec?.value !== "1";
+}
+
 /** Atomic, root-only save. */
 export function saveManifest(path: string, m: Manifest): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });

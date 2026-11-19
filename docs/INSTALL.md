@@ -26,7 +26,7 @@ An admin approves every new machine (step 4).
 Every download comes from the vendor's official source and is checked against a pinned checksum, signature or key fingerprint before use. Everything is recorded, and `sdrr remove` undoes all of it.
 
 - **Docker Engine** from Docker's official apt repo (signing key fingerprint pinned), run as a **separate rack instance** (`sdrr-docker.service`, socket `/run/sdrr/docker.sock`). If the machine already has a Docker apt source, enroll uses it only when it's signed (`signed-by`) by a keyring holding exactly Docker's pinned key; otherwise it stops and says how to fix it, and never changes your file.
-- **IPv4 forwarding** (`net.ipv4.ip_forward=1`) for the rack's NAT. The rack rules drop every forwarded packet that isn't rack traffic, so the machine doesn't route for anything else (including your own Docker containers or VMs, while enrolled).
+- **IPv4 forwarding** (`net.ipv4.ip_forward=1`) for the rack's NAT. If it was off, enroll turns it on and the rack rules drop every forwarded packet that isn't rack traffic, so the machine doesn't start routing for anything else. If it was already on (your own Docker, VMs or a subnet router), your forwarding is left alone. `sdrr remove` puts the old value back.
 - **The hardened runtime** chosen in M2: gVisor (`runsc`) or a micro-VM runtime.
 - **nftables rules** (table `inet sdrr`) for the `sdrr0` (jobs) and `sdrr-svc` (mirrors) bridges.
 - **The rack image flavors** (pinned digests) and the **cache mirrors** (see [CACHING.md](CACHING.md)).
