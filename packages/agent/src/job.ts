@@ -117,7 +117,7 @@ const RUNNER = (() => { const [u, g] = RUNNER_USER.split(":").map(Number); retur
  * ephemeral runner, which the job already controls. Host processes don't
  * see the sandbox's /proc: gVisor's sentry and Kata's guest kernel keep the
  * sandboxed argv out of the host's process table (🔶 checked on s5,
- * docs/manual-checklist/m4.md).
+ * docs/MANUAL-CHECKLIST.md).
  */
 export const RUNNER_CMD = ["/bin/sh", "-c", `jit="$${JIT_CONFIG_ENV}"; unset ${JIT_CONFIG_ENV}; exec /home/runner/run.sh --jitconfig "$jit"`];
 

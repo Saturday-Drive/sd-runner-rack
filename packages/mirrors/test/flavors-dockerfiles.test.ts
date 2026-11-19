@@ -233,6 +233,60 @@ test("flavors: Node and Composer pins are full SHA-256 values and the runner ver
   assert.match(t, new RegExp(`actions-runner:${contract.runnerVersion.replace(/\./g, "\\.")}@sha256:`));
 });
 
+/**
+ * Where one pin is written in more than one file, every copy must agree
+ * ([] = they do). `dockerfiles` maps path -> text for every Dockerfile under
+ * images/; `runtimeTest` is images/test-flavors-runtime.sh, whose expected
+ * versions are written out by hand so it checks the built image independently.
+ */
+export function crossFilePinProblems(dockerfiles: Record<string, string>, runtimeTest: string): string[] {
+  const p: string[] = [];
+  // One Ubuntu base for every image we build on Ubuntu (tag and digest).
+  const ubuntu = new Set<string>();
+  for (const [path, text] of Object.entries(dockerfiles)) {
+    for (const m of text.matchAll(/^ARG \w+=(ubuntu:[^\s@]+@sha256:[0-9a-f]{64})$/gm)) ubuntu.add(`${m[1]}`);
+    if (/^ARG \w+=ubuntu:[^\s@]+$/m.test(text)) p.push(`${path}: Ubuntu base without a digest`);
+  }
+  if (ubuntu.size > 1) p.push(`Ubuntu base differs between images: ${[...ubuntu].join(", ")}`);
+  // Toolchain versions: the runtime test expects exactly what the Dockerfile pins.
+  const flavors = dockerfiles["images/flavors.Dockerfile"] ?? "";
+  const arg = (k: string) => new RegExp(`^ARG ${k}=(\\S+)$`, "m").exec(flavors)?.[1];
+  const want: Array<[string, RegExp]> = [
+    ["NODE24_VERSION", /'node --version' '(v[\d.]+)'/],
+    ["NODE22_VERSION", /'\/opt\/node22\/bin\/node --version' '(v[\d.]+)'/],
+    ["COMPOSER_VERSION", /'Composer version ([\d.]+)'/],
+  ];
+  for (const [k, re] of want) {
+    const pinned = arg(k), expected = re.exec(runtimeTest)?.[1];
+    if (!pinned || !expected || pinned !== expected) p.push(`${k}: Dockerfile ${pinned ?? "missing"}, test-flavors-runtime.sh expects ${expected ?? "nothing"}`);
+  }
+  return p;
+}
+
+const allDockerfiles = () => Object.fromEntries(
+  ["images/flavors.Dockerfile", ...readdirSync(join(IMAGES, "mirrors")).filter((f) => f.endsWith(".Dockerfile")).map((f) => `images/mirrors/${f}`)]
+    .map((p) => [p, read(p)]));
+
+test("pins written in several files agree: one Ubuntu base, and the runtime test expects the pinned versions", () => {
+  assert.deepEqual(crossFilePinProblems(allDockerfiles(), read("images/test-flavors-runtime.sh")), []);
+});
+
+test("cross-file pin checker catches each disagreement (negative cases)", () => {
+  const files = allDockerfiles();
+  const rt = read("images/test-flavors-runtime.sh");
+  const unbound = files["images/mirrors/unbound.Dockerfile"]!;
+  const otherUbuntu = "ubuntu:noble-20990101@sha256:" + "a".repeat(64);
+  const cases: Array<[Record<string, string>, string, RegExp]> = [
+    [{ ...files, "images/mirrors/unbound.Dockerfile": unbound.replace(/ubuntu:\S+/, otherUbuntu) }, rt, /Ubuntu base differs/],
+    [{ ...files, "images/mirrors/unbound.Dockerfile": unbound.replace(/(ubuntu:[^\s@]+)@sha256:[0-9a-f]{64}/, "$1") }, rt, /without a digest/],
+    [files, rt.replace(/'node --version' 'v[\d.]+'/, "'node --version' 'v24.0.0'"), /NODE24_VERSION/],
+    [files, rt.replace(/(\/opt\/node22\/bin\/node --version' )'v[\d.]+'/, "$1'v22.0.0'"), /NODE22_VERSION/],
+    [files, rt.replace(/Composer version [\d.]+/, "Composer version 2.0.0"), /COMPOSER_VERSION/],
+    [{ ...files, "images/flavors.Dockerfile": files["images/flavors.Dockerfile"]!.replace(/^ARG COMPOSER_VERSION=.*$/m, "") }, rt, /COMPOSER_VERSION: Dockerfile missing/],
+  ];
+  for (const [f, r, want] of cases) assert.ok(crossFilePinProblems(f, r).some((p) => want.test(p)), String(want));
+});
+
 test("committed keyrings: fingerprint lists are well-formed", () => {
   const fprs = read("images/keys/nodejs-release-keys.fingerprints").trim().split("\n");
   assert.ok(fprs.length >= 5);

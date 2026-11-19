@@ -1,5 +1,5 @@
 -- sd-runner-rack broker schema (D1 / SQLite). ARCHITECTURE "State".
--- Apply with: wrangler d1 migrations apply sdrr-broker --remote  (a person does that; see docs/manual-checklist/m3.md)
+-- Apply with: wrangler d1 migrations apply sdrr-broker --remote  (a person does that; see docs/MANUAL-CHECKLIST.md)
 -- Times are ISO-8601 UTC strings unless the column name ends in _ms (epoch milliseconds).
 
 -- Machines: one row per enrolled machine. Never deleted (revoked is terminal and keeps the audit trail).

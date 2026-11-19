@@ -32,8 +32,9 @@
 # actions/runner v2.338.2 (released 2026-10-26), image index digest from
 # `docker buildx imagetools inspect ghcr.io/actions/actions-runner:2.338.2`.
 ARG RUNNER_IMAGE=ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
-# Ubuntu 24.04 build of 2026-10-24, only for the verify-and-fetch stage.
-ARG FETCH_IMAGE=ubuntu:noble-20261024.1@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
+# Ubuntu 24.04 build of 2026-11-10, only for the verify-and-fetch stage. Index
+# digest from the Docker Hub registry manifest for ubuntu:noble-20261110.
+ARG FETCH_IMAGE=ubuntu:noble-20261110@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
 
 # ---------------------------------------------------------------------------
 # fetch: download and verify toolchains. Nothing from this stage reaches a
@@ -50,18 +51,20 @@ COPY keys/ /fetch/keys/
 ARG TARGETARCH
 # Node.js: SHA-256 values from each release's GPG-signed SHASUMS256.txt
 # (signed by 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356, an active releaser
-# listed in nodejs/node's README; checked again at build time).
-ARG NODE24_VERSION=v24.22.2
-ARG NODE24_SHA256_X64=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
-ARG NODE24_SHA256_ARM64=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
-ARG NODE22_VERSION=v22.23.4
-ARG NODE22_SHA256_X64=1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce
-ARG NODE22_SHA256_ARM64=6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b
-# Composer 2.11.1 (released 2026-10-30), signed by the Packagist Conductors
+# listed in nodejs/node's README; checked again at build time). 24.22.3
+# (2026-11-10) and 22.23.5 (2026-11-11): both signatures checked on 2026-11-19
+# with gpgv against images/keys/nodejs-release-keys.asc.
+ARG NODE24_VERSION=v24.22.3
+ARG NODE24_SHA256_X64=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
+ARG NODE24_SHA256_ARM64=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
+ARG NODE22_VERSION=v22.23.5
+ARG NODE22_SHA256_X64=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8
+ARG NODE22_SHA256_ARM64=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09
+# Composer 2.11.2 (released 2026-11-10), signed by the Packagist Conductors
 # key 161DFBE342889F01DDAC4E61CBB3D576F2A0946F, the key composer/composer's
 # own release workflow signs with (.github/workflows/release.yml).
-ARG COMPOSER_VERSION=2.11.1
-ARG COMPOSER_SHA256=6f1b891e1d4927d62740276c540fb490e47689e19e102c49e8da849794882f8c
+ARG COMPOSER_VERSION=2.11.2
+ARG COMPOSER_SHA256=dd158c0afd41d15fac89e1b4e47b5d42911fe316c3687cd5edac98319b25d028
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \

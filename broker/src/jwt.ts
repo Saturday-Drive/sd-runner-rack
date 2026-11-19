@@ -23,7 +23,7 @@ export async function importAppKey(pem: string): Promise<CryptoKey> {
   const text = pem.trim();
   if (text.startsWith(PKCS1_BEGIN)) {
     // GitHub downloads App keys as PKCS#1; WebCrypto only imports PKCS#8.
-    throw new KeyFormatError("App key is PKCS#1: convert it to PKCS#8 once (see docs/manual-checklist/m3.md)");
+    throw new KeyFormatError("App key is PKCS#1: convert it to PKCS#8 once (see docs/MANUAL-CHECKLIST.md)");
   }
   if (!text.startsWith(PKCS8_BEGIN) || !text.endsWith(PKCS8_END)) throw new KeyFormatError("App key is not a PKCS#8 PEM");
   const b64 = text.slice(PKCS8_BEGIN.length, text.length - PKCS8_END.length).replace(/\s+/g, "");

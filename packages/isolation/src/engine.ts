@@ -12,7 +12,7 @@
  * read 2026-11-19). That's what this does: the rack engine never touches
  * iptables, and the `inet sdrr` table (ruleset.ts) does all filtering and NAT.
  *
- * 🔶 unverified until tested on s5 (docs/manual-checklist/m4.md):
+ * 🔶 unverified until tested on s5 (docs/MANUAL-CHECKLIST.md):
  *   - the rack engine beside an existing system Docker (SANDBOX marks this 🔶);
  *   - containerd namespace separation when both share the system containerd;
  *   - userns-remap with the chosen runtime ("where compatible"): off unless

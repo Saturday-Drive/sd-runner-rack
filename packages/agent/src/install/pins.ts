@@ -25,8 +25,10 @@ export const DOCKER_APT = {
 
 /**
  * gVisor and Kata: the same pins as bench/setup/install-runtimes.sh (hashes
- * verified there on 2026-11-18 against gVisor's .sha512 files and GitHub's
- * release-asset digest for Kata). x86_64 only for now.
+ * verified there on 2026-11-18 and again 2026-11-19 against gVisor's .sha512
+ * file and GitHub's release-asset digest for Kata). New releases are taken
+ * only after a 14-day soak (20261116 is pending until 2026-11-30).
+ * test/pins.test.ts checks the two files agree. x86_64 only for now.
  */
 export const GVISOR = {
   release: "20261102",

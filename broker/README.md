@@ -47,4 +47,4 @@ Error codes the agent and CLI must handle: `bad_request` (400), `unauthorized` (
 
 `npm test -w broker` (or `node --test broker/test/*.test.ts`). `test/workerd.test.ts` runs the actual Worker in workerd (miniflare, a pinned devDependency; the workerd binary arrives through its platform optionalDependency, so `npm ci --ignore-scripts` is enough), one request per endpoint plus the cron. The suite runs the real SQL on `node:sqlite` with the real migration, and the real `GitHubClient` against `test/helpers/fake-github.ts`. That fake records a violation on any runner-group write, any delete of a non-rack runner, or any unknown route. A mutation script (each security guard broken in turn) confirmed the suite catches every one.
 
-Manual steps (App setup, secrets, D1/R2, deploy, first real JIT runner): `docs/manual-checklist/m3.md`.
+Manual steps (App setup, secrets, D1/R2, deploy, first real JIT runner): `docs/MANUAL-CHECKLIST.md`, steps 1–5 and 12.

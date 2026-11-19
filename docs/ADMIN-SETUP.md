@@ -56,7 +56,7 @@ The GitHub docs confirm that organizations on the **Team plan** can create custo
 
 ## 5. Deploy the broker
 
-Decided: a Cloudflare Worker with D1, R2 and a cron trigger (see [ARCHITECTURE.md](ARCHITECTURE.md#broker-implementation-two-options)). The exact deploy steps are in `docs/manual-checklist/m3.md`. It needs:
+Decided: a Cloudflare Worker with D1, R2 and a cron trigger (see [ARCHITECTURE.md](ARCHITECTURE.md#broker-implementation-two-options)). The exact deploy steps are in the [manual checklist](MANUAL-CHECKLIST.md#step-4-cloudflare-d1-r2-the-audit-lock-deploy), steps 4 and 5. It needs:
 
 - Secrets: the App's private key (a Worker secret). Not secret, set in `broker/wrangler.toml` by PR: the App id, installation id, client id and **`GITHUB_ORG_ID`** (`gh api /orgs/Saturday-Drive --jq .id`). Without the org id, `/capacity` refuses every request. The runner group id goes in `config/runner-group.json`.
 - HTTPS only, and nothing else exposed.

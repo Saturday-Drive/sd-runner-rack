@@ -174,7 +174,7 @@ export class Broker {
    * One audit event, written twice: a D1 row (what the broker queries) and a
    * write-once JSON object in R2 under `audit/<day>/`. The R2 copy is the
    * tamper-evident one: with a bucket lock on the `audit/` prefix (an admin
-   * sets it, docs/manual-checklist/m3.md), not even this Worker can delete
+   * sets it, docs/MANUAL-CHECKLIST.md), not even this Worker can delete
    * or overwrite it during the retention period, so a compromised broker
    * can't rewrite history. The broker never deletes under `audit/` (its
    * log cleanup only deletes the `logs/` keys it recorded).

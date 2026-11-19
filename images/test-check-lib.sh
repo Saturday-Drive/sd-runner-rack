@@ -28,7 +28,7 @@ no  out_exact $'warning: x\nrc=134' "rc=134"  # noise before the value fails too
 no  out_exact $'61000\n61000\n61000\n27' $'61000\n61000\n61000'
 
 # out_contains: substring, for banners and lists only.
-yes out_contains "Composer version 2.11.1 2026-10-30" "Composer version 2.11.1"
+yes out_contains "Composer version 2.11.2 2026-11-10" "Composer version 2.11.2"
 yes out_contains "Core mbstring zip" "mbstring"
 no  out_contains "Core zip" "mbstring"
 no  out_contains "anything" ""              # empty expectation refused: it'd match all
