@@ -5,8 +5,10 @@
 # Runs on GitHub-hosted runners only, never on the rack (rule 3). Actions are
 # pinned to full commit SHAs from their own repos (SECURITY.md). The top-level
 # token is read-only; the two jobs that write ask for exactly what they need,
-# and only run from main or on a schedule, so a pull request's code never runs
-# with a write token. .claude/tests/repo-policy.test.ts enforces the rules.
+# and both require github.ref == 'refs/heads/main' (a push to main, a schedule,
+# which always runs main, or a manual run started on main). So neither a pull
+# request's code nor a manual run of another branch ever gets a write token.
+# .claude/tests/repo-policy.test.ts enforces the rules, this one included.
 
 name: images
 
@@ -132,7 +134,11 @@ jobs:
 
   watch-runner:
     name: new actions/runner release?
-    if: github.event.schedule == '41 5 * * *' || github.event_name == 'workflow_dispatch'
+    # Writes (branch, PR, issue): main only, like publish. Without the ref
+    # check, a manual run of any branch would run that branch's code here.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event.schedule == '41 5 * * *' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
