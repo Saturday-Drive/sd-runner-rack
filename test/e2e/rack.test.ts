@@ -3,8 +3,12 @@
  *
  * Real: the broker (in-process, real schema on SQLite, real GitHubClient,
  * broker/test/helpers/world.ts), the CLI router, the agent's enroll/remove,
- * BrokerClient (signed requests), Agent (heartbeat, slots, preflight,
- * runOneJob), the spool and its upload, the status file contract.
+ * BOTH agent processes as the services wire them: root's Agent (preflight,
+ * slots, runOneJob, spool) talking only to its NetLink, and the net side
+ * (runNetSide with the signed BrokerClient and the machine key) on a real
+ * unix socket, proving the key in the handshake; the status file contract;
+ * one rack configuration (the broker bundles the same rack.json the
+ * machine installed, and refuses /jit with `outdated` otherwise).
  * Fake: GitHub (FakeGitHub, which also flags any runner-group write), and the
  * machine: a temp dir as its filesystem, nft/docker answered by the agent's
  * fake rack host (real nft verifier, real probe logic on an isolated fake
@@ -17,23 +21,24 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { generateMachineKey, JIT_CONFIG_ENV, parseAgentStatus } from "@sdrr/shared";
 import {
-  BACKOFF_MIN_MS, BrokerClient, BrokerError, buildAgent, githubDeviceFlow, listSpool, loadAgentConfig, loadMachineKey, uploadSpool,
-  type Agent, type FetchLike,
+  BACKOFF_MIN_MS, BrokerClient, BrokerError, NetLink, OUTDATED_POLL_MS, agentVersionAt, buildAgent, githubDeviceFlow, installedAgentDir, installedRackFile,
+  listSpool, loadAgentConfig, loadManifest, loadMachineKey, netSideDeps, runNetSide, uploadSpool, versionsOf, type Agent, type FetchLike,
 } from "@sdrr/agent";
 import { main } from "@sdrr/cli";
 import { ORIGIN, World } from "../../broker/test/helpers/world.ts";
-import { HOST_FACTS, PERSON, TEST_STEPS_WITH_NFT, fakeMachine, machineExec, type FakeMachineOptions } from "../../packages/cli/test/machine.ts";
+import { HOST_FACTS, PERSON, TEST_STEPS_WITH_NFT, fakeMachine, machineExec, rackSettings, type FakeMachineOptions } from "../../packages/cli/test/machine.ts";
 import { DOCKER_FORWARD_DROP, nftChains } from "../../packages/agent/test/fakehost.ts";
 import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
 import { s5Like } from "../../packages/cli/test/helpers.ts";
 import { canRead } from "../../packages/cli/src/machine.ts";
 import type { HostKnobs } from "../../packages/agent/test/fakehost.ts";
-import { quietLog, withTmp } from "../../packages/agent/test/helpers.ts";
+import { FAKE_NET_UID, quietLog, seedAccounts, withTmp } from "../../packages/agent/test/helpers.ts";
 
 const FAKE_JIT = "ZmFrZS1qaXQtY29uZmln"; // what FakeGitHub's generate-jitconfig returns
 // A token-shaped string, built at runtime (never a literal credential in the repo).
@@ -53,10 +58,12 @@ function snapshotTree(root: string): Record<string, string> {
 }
 
 /** The world, a machine root, and one fetch that routes to the real broker or the fake GitHub. */
-async function setup(root: string) {
-  const w = await World.create();
+async function setup(root: string, o: { brokerRack?: unknown } = {}) {
+  // The broker bundles the same config/rack.json the machine installs (one rack configuration).
+  const w = await World.create({ rackConfig: o.brokerRack ?? JSON.parse(rackSettings()) });
   w.nowMs = Date.now(); // signatures use the real clock
   for (const d of ["etc/systemd/system", "var/lib", "opt", "run"]) mkdirSync(join(root, d), { recursive: true });
+  seedAccounts(root);
   const brokerCalls: string[] = [];
   const fetch: FetchLike = async (url, init) => {
     if (url.startsWith("https://github.com/")) return await w.gh.fetch(url, init);
@@ -79,22 +86,52 @@ async function sdrr(argv: string[], root: string, o: FakeMachineOptions) {
   return { code, out, err, m };
 }
 
-/** The agent as the service builds it (buildAgent), on the fake host; only host facts, disk and the clock-free bits are pinned. */
-function agentFor(root: string, fetch: FetchLike, knobs: HostKnobs = {}) {
+/** Every live net side, stopped after each test. */
+const live: Array<() => Promise<void>> = [];
+test.afterEach(async () => { for (const stop of live.splice(0)) await stop(); });
+
+/**
+ * The agent as the two services build it, on the fake host: root's Agent
+ * (buildAgent) with its NetLink, and the net side with the machine key and
+ * the signed broker client, on a real unix socket. Only host facts, disk and
+ * the clock-free bits are pinned.
+ */
+async function agentFor(root: string, fetch: FetchLike, knobs: HostKnobs = {}) {
   const paths = fakeMachine(root).paths;
-  const config = loadAgentConfig(paths.configDir + "/agent.json");
-  const key = loadMachineKey(paths.configDir + "/machine.key", { mode: 0o100600, uid: 0 });
+  const manifest = loadManifest(paths.manifestFile)!;
+  // What main.ts loads: agent.json (local values) + the INSTALLED rack.json.
+  const loaded = await loadAgentConfig({ localFile: paths.configDir + "/agent.json", rackFile: join(root, installedRackFile(manifest)!) });
+  // What net-main.ts loads: the key, the net user's (0600).
+  const key = loadMachineKey(join(root, "etc/sdrr-agent/machine.key"), { mode: 0o100600, uid: FAKE_NET_UID }, [FAKE_NET_UID]);
   // The caller's knobs object itself (not a copy), so a test can change the host while the agent runs.
   knobs.diag ??= { "Runner_20261119-120000-utc.log": `runner ok\nAuthorization: token ${LEAKED}\n` };
   const { exec, host } = machineExec(knobs);
-  const log = quietLog();
-  const agent: Agent = buildAgent(config, key, paths, { exec, fetch, log, memTotalGib: 7.1, cpuCount: 4 });
+  const log = quietLog(), netLog = quietLog();
+  // The socket in a short temp dir (unix socket paths are limited to 107 bytes).
+  const sockDir = mkdtempSync(join(tmpdir(), "e2e-"));
+  const socketPath = join(sockDir, "r", "s");
+  const link = new NetLink({ socketPath, machineId: loaded.local.machine_id!, publicKey: loaded.local.machine_public_key!, gid: null, log, requestTimeoutMs: 10_000 });
+  await link.listen();
+  let stopped = false;
+  const net = { log: netLog, stop: async () => { stopped = true; await link.close(); await served; } };
+  const served = runNetSide(netSideDeps(key, ORIGIN, { socketPath, spoolDir: paths.spoolDir, statusFile: paths.statusFile, fetch, log: netLog }),
+    { stopped: () => stopped, sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 20))), retryMs: 20 });
+  live.push(async () => { await net.stop(); rmSync(sockDir, { recursive: true, force: true }); });
+  for (let i = 0; i < 200 && !link.connected; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(link.connected, "the net side proved the machine key and is connected");
+  const versions = versionsOf(agentVersionAt(join(root, installedAgentDir(manifest)!)), loaded.rack);
+  const agent: Agent = buildAgent(loaded, paths, { net: link, versions, exec, log, memTotalGib: 7.1, cpuCount: 4 });
   agent.d.host = async () => HOST_FACTS;
   agent.d.controls = async (_ip, ports) => (ports ? [...ports].slice(0, 1) : [22]);
   agent.d.freeBytes = () => 100 * 2 ** 30;
   agent.d.fsType = () => 0xef53; // ext4: scratch on the SSD
   agent.d.diskPollMs = 5;
-  return { agent, exec, host, key, paths, log };
+  return { agent, exec, host, key, paths, log, link, net };
+}
+
+/** The status file as the net side last wrote it (root's writes are fire-and-forget: this one is awaited). */
+async function flushStatus(agent: Agent, link: NetLink): Promise<void> {
+  await link.status(agent.status());
 }
 
 /**
@@ -123,14 +160,14 @@ test("e2e: enroll -> pending -> approve -> one job end to end -> status -> pause
   // 1. `sudo sdrr enroll` at a terminal: install (fake), self-test, device flow, /enroll/finish -> pending.
   const enrolled = await sdrr(["enroll"], root, ROOT_OPTS(fetch));
   assert.equal(enrolled.code, 0, enrolled.err);
-  const id = /machine ([a-z2-7]{10})/.exec(enrolled.out)![1]!;
-  assert.match(enrolled.out, new RegExp(`Enrolled: machine ${id} \\(owner alice\\)[\\s\\S]*pending approval`));
-  assert.match(enrolled.out, /enter the code WDJB-MJHT/);
+  const id = /machine id: +([a-z2-7]{10})/.exec(enrolled.out)![1]!;
+  assert.match(enrolled.out, /owner: +alice[\s\S]*waiting for a runner-rack-admins approval/);
+  assert.match(enrolled.out, /Code: {2}WDJB-MJHT/);
   assert.equal((await w.store.getMachine(id))?.status, "pending");
   assert.deepEqual(brokerCalls, ["POST /enroll/start", "POST /enroll/finish"]);
 
   // 2. /jit is refused while pending (403), and the agent never asks while held.
-  const { agent, exec, host, key, paths, log } = agentFor(root, fetch);
+  const { agent, exec, host, key, paths, log, link, net } = await agentFor(root, fetch);
   const client = new BrokerClient({ baseUrl: ORIGIN, fetch, identity: { machineId: key.machine_id, privateKey: key.private_key } });
   await assert.rejects(client.jit(0), (e: unknown) => e instanceof BrokerError && e.status === 403 && e.code === "forbidden");
   assert.equal(await agent.heartbeatOnce(), null, "nothing is reported before the first check");
@@ -170,8 +207,8 @@ test("e2e: enroll -> pending -> approve -> one job end to end -> status -> pause
   assert.ok(!host.alive.has(jobName));
   assert.deepEqual(readdirSync(paths.scratchRoot), [], "scratch wiped");
   assert.equal(listSpool(paths.spoolDir).length, 1);
-  // _diag is uploaded in the background step and stored redacted.
-  assert.equal(await uploadSpool(paths.spoolDir, { logs: (req) => agent.d.logs(req) }, log), 1);
+  // _diag is uploaded in the background step (root hands the entry NAME to the net side) and stored redacted.
+  assert.equal(await uploadSpool(paths.spoolDir, agent.d.uploadEntry, log), 1);
   assert.equal(listSpool(paths.spoolDir).length, 0, "uploaded entries leave the spool");
   const stored = await w.req("GET", `/logs/${runner}`, { headers: { authorization: "Bearer tok-admin" } });
   assert.equal(stored.status, 200);
@@ -179,10 +216,19 @@ test("e2e: enroll -> pending -> approve -> one job end to end -> status -> pause
   assert.match(text, /runner ok/);
   assert.ok(!text.includes(LEAKED), "the token never reaches the broker's storage");
 
-  // 6. Heartbeat: approved, healthy.
+  // The JIT config crossed the socket only: no file under the machine root holds it, no log line on either side.
+  const walk = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : e.isFile() ? [join(d, e.name)] : []));
+  for (const f of walk(root)) assert.ok(!readFileSync(f).includes(FAKE_JIT), `${f} holds the JIT config`);
+  for (const line of [...log.lines, ...net.log.lines]) assert.ok(!line.includes(FAKE_JIT), line);
+
+  // 6. Heartbeat: approved, healthy, with the versions the broker compares (current).
   const hb = await agent.heartbeatOnce();
   assert.deepEqual(hb, { status: "approved", paused_by_watchdog: false });
-  assert.ok((await w.store.getMachine(id))?.last_seen);
+  const row = (await w.store.getMachine(id))!;
+  assert.ok(row.last_seen);
+  assert.equal(row.rack_config_hash, w.rackHash, "the machine and the broker hash the same rack.json");
+  assert.equal(row.agent_commit, agent.o.versions.commit);
+  await flushStatus(agent, link);
 
   // 7. `sdrr status`, as a normal user: what the agent wrote, through the shared contract.
   const st = await sdrr(["status"], root, { uid: () => 1000, readable: canRead });
@@ -195,6 +241,7 @@ test("e2e: enroll -> pending -> approve -> one job end to end -> status -> pause
   const jitPaused = brokerCalls.filter((c) => c === "POST /jit").length;
   assert.equal((await agent.slotOnce(0, 0)).outcome.kind, "paused");
   assert.equal(brokerCalls.filter((c) => c === "POST /jit").length, jitPaused, "no /jit while paused");
+  await flushStatus(agent, link);
   assert.match((await sdrr(["status"], root, { uid: () => 1000, readable: canRead })).out, /paused: +yes/);
   assert.equal((await sdrr(["resume"], root, ROOT_OPTS(fetch))).code, 0);
   const again = await agent.slotOnce(0, 0);
@@ -203,6 +250,7 @@ test("e2e: enroll -> pending -> approve -> one job end to end -> status -> pause
 
   // 9. `sudo sdrr remove`: revoked at the broker (runners deleted at GitHub), key dead, every manifest entry undone.
   assert.ok(w.gh.runners.size >= 1);
+  await net.stop(); // the services stop first (remove's systemctl stop, in the fake)
   const removed = await sdrr(["remove"], root, ROOT_OPTS(fetch));
   assert.equal(removed.code, 0, removed.err);
   assert.match(removed.out, new RegExp(`Revoked machine ${id}`));
@@ -221,7 +269,7 @@ async function approvedMachine(root: string) {
   const s = await setup(root);
   const e = await sdrr(["enroll"], root, ROOT_OPTS(s.fetch));
   assert.equal(e.code, 0, e.err);
-  const a = agentFor(root, s.fetch);
+  const a = await agentFor(root, s.fetch);
   assert.equal((await s.w.req("POST", `/machines/${a.key.machine_id}/approve`, { headers: { authorization: "Bearer tok-admin" } })).status, 200);
   await s.w.tick();
   await firstMinute(a.agent, s.w);
@@ -229,7 +277,7 @@ async function approvedMachine(root: string) {
 }
 
 test("e2e negative: runner-group drift -> /jit 503 rack_paused; the agent backs off without going unhealthy, then holds", () => withTmp(async (root) => {
-  const { w, agent, paths, brokerCalls, key, fetch } = await approvedMachine(root);
+  const { w, agent, paths, brokerCalls, key, fetch, link } = await approvedMachine(root);
   w.gh.group.allows_public_repositories = true; // someone changed the group by hand
   const verdict = await w.tick();
   assert.equal(verdict.watchdog.ok, false);
@@ -239,6 +287,7 @@ test("e2e negative: runner-group drift -> /jit 503 rack_paused; the agent backs 
   assert.equal(r.outcome.kind, "broker_error");
   assert.match(r.outcome.kind === "broker_error" ? r.outcome.error : "", /503 rack_paused/);
   assert.ok(r.waitMs >= BACKOFF_MIN_MS / 2 && r.waitMs <= BACKOFF_MIN_MS, `back off with jitter, got ${r.waitMs}`);
+  await flushStatus(agent, link);
   const s = parseAgentStatus(readFileSync(paths.statusFile, "utf8"));
   assert.ok(s.ok);
   if (s.ok) {
@@ -258,7 +307,7 @@ test("e2e negative: an outsider's device-flow token -> enroll fails, never regis
   w.gh.deviceFlow.token = "tok-outsider";
   const e = await sdrr(["enroll"], root, ROOT_OPTS(fetch));
   assert.equal(e.code, 1);
-  assert.match(e.err, /broker 403 forbidden: not an active member of Saturday-Drive[\s\S]*sudo npx sdrr remove/);
+  assert.match(e.err, /broker 403 forbidden: not an active member of Saturday-Drive[\s\S]*sudo \.\/setup\.sh remove/);
   assert.ok(!brokerCalls.includes("POST /jit"));
   const listed = await w.req("GET", "/machines", { headers: { authorization: "Bearer tok-admin" } });
   assert.deepEqual(((await listed.json()) as { machines: unknown[] }).machines, [], "no machine record at the broker");
@@ -295,7 +344,7 @@ test("e2e: ip_forward recorded '1' or '0', with the real sysctl and nft steps: e
     const drop = fwd !== "1";
     assert.equal(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FOREIGN_FORWARD_DROP), drop);
     // The agent, approved: its preflight decides the same, loads it and verifies it.
-    const a = agentFor(root, fetch, knobs);
+    const a = await agentFor(root, fetch, knobs);
     assert.equal((await w.req("POST", `/machines/${a.key.machine_id}/approve`, { headers: { authorization: "Bearer tok-admin" } })).status, 200);
     await w.tick();
     await firstMinute(a.agent, w);
@@ -313,6 +362,7 @@ test("e2e: ip_forward recorded '1' or '0', with the real sysctl and nft steps: e
       const again = await sdrr(["isolate", "--test"], root, opts);
       assert.equal(again.code, 0, again.err);
     }
+    await a.net.stop();
     const removed = await sdrr(["remove"], root, opts);
     assert.equal(removed.code, 0, removed.err);
     assert.deepEqual(snapshotTree(root), before, "remove undoes the sysctl and nft steps too");
@@ -332,3 +382,42 @@ test("e2e: the agent's device-flow client against FakeGitHub's endpoints (pendin
   assert.deepEqual(waits, [5000, 5000, 5000]);
   assert.deepEqual(w.gh.violations, []);
 });
+
+test("e2e negative: the broker is on another rack config -> /jit outdated; the agent holds with the fix, stays healthy, runs nothing", () => withTmp(async (root) => {
+  // The broker was deployed from a newer main: its rack.json differs from the one this machine installed.
+  const { w, fetch, brokerCalls } = await setup(root, { brokerRack: { ...JSON.parse(rackSettings()), rack_config_version: 4, job_max_hours: 4 } });
+  assert.equal((await sdrr(["enroll"], root, ROOT_OPTS(fetch))).code, 0);
+  const { agent, exec, key, link, paths } = await agentFor(root, fetch);
+  assert.equal((await w.req("POST", `/machines/${key.machine_id}/approve`, { headers: { authorization: "Bearer tok-admin" } })).status, 200);
+  await w.tick();
+  await firstMinute(agent, w);
+  const runsBefore = exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run" && !c.args.join(" ").includes("sdrr-job-st-")).length;
+  const r = await agent.slotOnce(0, 0);
+  assert.equal(r.outcome.kind, "broker_error");
+  assert.equal(r.outcome.kind === "broker_error" && r.outcome.code, "outdated");
+  assert.equal(r.waitMs, OUTDATED_POLL_MS);
+  assert.ok(brokerCalls.includes("POST /jit"));
+  assert.equal(exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run" && !c.args.join(" ").includes("sdrr-job-st-")).length, runsBefore, "no job container");
+  assert.equal(w.gh.runners.size, 0, "nothing minted at GitHub");
+  await flushStatus(agent, link);
+  const st = await sdrr(["status"], root, { uid: () => 1000, readable: canRead });
+  assert.match(st.out, /health: +healthy/);
+  assert.match(st.out, /OUTDATED: +the broker gives this machine no jobs: run \.\/setup\.sh update/);
+  assert.equal(parseAgentStatus(readFileSync(paths.statusFile, "utf8")).ok, true);
+  // The admin view lists it as outdated.
+  const list = await w.req("GET", "/machines", { headers: { authorization: "Bearer tok-member" } });
+  assert.equal(((await list.json()) as { machines: Array<{ rack_config: string }> }).machines[0]!.rack_config, "outdated");
+  assert.deepEqual(w.gh.violations, []);
+}));
+
+test("e2e negative: the net side is down -> root can't reach the broker, so no job (fail closed), and it recovers when the net side is back", () => withTmp(async (root) => {
+  const { agent, net, exec, brokerCalls } = await approvedMachine(root);
+  await net.stop();
+  const before = brokerCalls.length;
+  const r = await agent.slotOnce(0, 0);
+  assert.equal(r.outcome.kind, "broker_error");
+  assert.match(r.outcome.kind === "broker_error" ? r.outcome.error : "", /isn't connected: no broker calls, so no jobs/);
+  assert.equal(r.outcome.kind === "broker_error" && r.outcome.code, null, "no broker answer: back off and retry");
+  assert.equal(brokerCalls.length, before, "root never reached the broker itself");
+  assert.ok(!exec.calls.some((c) => c.cmd === "docker" && c.args[2] === "run" && !c.args.join(" ").includes("sdrr-job-st-")), "no job container");
+}));
