@@ -19,7 +19,7 @@ Scope: `$ARGUMENTS` (empty = everything that is possible right now, in checklist
    - step 7: Node 22.18+ that `sudo` finds, a fresh clone of `main` under `/home` (on purpose: the service must not run from it), `npm ci --ignore-scripts`, doctor, scan (on Nico's own network only, typed by him), the refusal checks, the nft bridge family, the generated ruleset with `nft -c`;
    - step 8: `./setup.sh` enroll, the manifest, the agent code location and clean-commit checks, re-run and resume, the refusal checks, approval (the admin's commands run on **[WSL]**), the two agent processes and the locked user (8.6), update/outdated (8.7) once the rack config can be bumped;
    - step 9: the isolation checks in scope;
-   - step 13: `sudo ./setup.sh remove` and every check after it (last, or on a scratch box), then restart the live runner units and confirm they're active.
+   - step 13: `./setup.sh remove` (it asks for sudo itself and runs the installed copy, `/usr/local/sbin/sdrr-setup`) and every check after it (last, or on a scratch box), then restart the live runner units and confirm they're active.
 4. For each block, give the **Expect** from the doc and the gate: "if this doesn't match, stop, record the output, don't continue". Steps 7–13 stop at the first failure (checklist rule).
 5. End with **What to send back**: the outputs that let a 🔶 become ✅ (the doc's "Proves / marker" lines), and which checkbox each ticks. Markers change only with that evidence, in every doc that describes the mechanism (`sdrr-docs`).
 6. Don't run any s5 command or any `sudo` yourself. Read-only checks on WSL (git, the config files) are fine.
