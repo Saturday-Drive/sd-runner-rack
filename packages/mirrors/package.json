@@ -1,0 +1,17 @@
+{
+  "name": "@sdrr/mirrors",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Warm-start layers (docs/CACHING.md): the image flavor contract and the cache mirrors on sdrr-svc (npm, PyPI, apt, the rack DNS cache, the flagged-off GitHub cache mirror) with their pinned images, generated configs, hardened container args and cache purge.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@sdrr/shared": "0.0.0"
+  }
+}

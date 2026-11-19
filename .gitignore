@@ -12,3 +12,9 @@ __pycache__/
 # Claude Code: personal overrides and agent worktrees stay local.
 .claude/settings.local.json
 .claude/worktrees/
+
+# Cloudflare tooling state: .wrangler/cache/cf.json records the developer's
+# location (city, ASN, coordinates). Never commit it. Local secrets too.
+.wrangler/
+.mf/
+.dev.vars

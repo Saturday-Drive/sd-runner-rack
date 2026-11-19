@@ -18,7 +18,7 @@ Every cache in this doc must follow all of these. A design that breaks one is re
 | C6 | **Jobs can only reach mirrors on the mirrors' listed ports**, and mirrors can never connect to jobs | Mirrors being used as stepping stones |
 | C7 | **Mirrors are hardened like jobs:** pinned image digests, non-root, read-only root filesystem except their data volume, `--cap-drop ALL`, gVisor, and updates only by reviewed PR | Mirror software bugs becoming persistent footholds |
 | C8 | **Mirrors never store or log job tokens** (`ACTIONS_RUNTIME_TOKEN`, registry credentials) | Token theft from the host disk or logs |
-| C9 | **Integrity checks stay on:** npm/pnpm/yarn lockfile hashes, and Gradle dependency verification where a repo enables it. `sdrr cache purge` wipes every mirror. | A poisoned mirror going unnoticed |
+| C9 | **Integrity checks stay on:** npm/pnpm/yarn lockfile hashes, and Gradle dependency verification where a repo enables it. `sdrr cache purge` wipes every mirror (it first verifies the isolation rules are loaded, and refuses with exit 3 otherwise: it starts mirrors again). | A poisoned mirror going unnoticed |
 
 ## The layers
 
@@ -32,7 +32,7 @@ This repo's CI builds, signs and publishes a few **image flavors**:
 |--------|-------------------|-------|
 | `base` | git, curl, jq, build-essential, Node LTS, Python 3 | (default) |
 | `node` | base + pnpm, yarn, Playwright browsers | `img-node` |
-| `php` | base + PHP 8.x, Composer, common extensions | `img-php` |
+| `php` | node + PHP 8.0, 8.1, 8.2, 8.3 (default), 8.4 and 8.5 side by side at `/opt/php/<ver>/bin/php`, each with mbstring, xml/dom, curl, zip, gd, intl, sodium, mysqli, pdo_mysql, bcmath, sqlite3, plus Xdebug and pcov installed but off; Composer 2, wp-cli, zip, rsync, svn. Details in [WP-TESTING.md](WP-TESTING.md#23-the-image-a-php-flavor-that-already-has-every-version) | `img-php` |
 | `android` | base + JDK 17/21, Android SDK command-line tools, Gradle | `img-android` |
 
 Images are pinned by digest, and every machine pre-pulls them. A machine advertises a flavor label only when it has that image locally. Images are rebuilt weekly for security patches, **and immediately when GitHub releases a new runner version**: runners more than 63 days behind stop receiving jobs (see [ARCHITECTURE.md](ARCHITECTURE.md#runner-version-lifecycle)).
@@ -42,7 +42,7 @@ One mirror service per ecosystem, on each machine, on their own Docker network `
 
 | Ecosystem | Software (proposal) | Upstreams (fixed list) | How jobs use it |
 |-----------|---------------------|------------------------|-----------------|
-| npm / pnpm / yarn | Verdaccio | `registry.npmjs.org` | The image sets `NPM_CONFIG_REGISTRY` (and yarn/pnpm equivalents) |
+| npm / pnpm / yarn | Verdaccio (on by default once its image digest is pinned; quota enforced by the agent, see below) | `registry.npmjs.org` | The image sets `NPM_CONFIG_REGISTRY` (and yarn/pnpm equivalents); while the mirror isn't up, the agent overrides them to `registry.npmjs.org` |
 | Maven / Gradle | Reposilite | Maven Central, Google Maven, Gradle Plugin Portal | A Gradle init script and a Maven `settings.xml` mirror entry in the image |
 | PyPI | proxpi or devpi | `pypi.org`, `files.pythonhosted.org` | `PIP_INDEX_URL` |
 | apt | apt-cacher-ng | `archive.ubuntu.com`, `security.ubuntu.com` | apt proxy config in the image |
@@ -50,6 +50,18 @@ One mirror service per ecosystem, on each machine, on their own Docker network `
 Composer has no simple pull-through mirror, so PHP dependencies rely on layer 4 (Composer's cache through `actions/cache`).
 
 Each mirror has a disk quota and evicts least-recently-used entries. Expect 10–30 GB in total; `doctor` checks there's room.
+
+**A quota nothing enforces doesn't count** (fail closed). Docker's local volumes have no size limit, so a mirror whose software can't cap its own disk use could fill the host's disk. Verdaccio (npm) is one: it has no size limit. It's marked `eviction: "agent"` in `packages/mirrors`, and the agent's **quota watchdog** enforces its 15 GiB and 2,000,000 files:
+
+- Every 10 minutes the agent measures each running `eviction: "agent"` mirror's volume: `docker volume inspect` on the rack engine for the volume's path (refused unless it's exactly `/var/lib/sdrr/docker/volumes/<volume>/_data`), then `du -s -B1 -x` (**allocated** bytes: never `-b`, the apparent size, which a million tiny or empty files keep near zero while they fill the disk) and `du -s --inodes -x` (files and directories) on it. Each must print exactly one `<number><TAB><path>` line.
+- **Inode quota:** each mirror also has `quotaInodes` in `packages/mirrors` (npm 2,000,000; Verdaccio keeps about two files per cached version, so that's far above real use), so tiny files can't run the filesystem out of inodes either.
+- **Under both limits:** nothing happens.
+- **Over either limit:** the mirror is purged with the same plan as `sdrr cache purge`: stop it, remove the container and its volume, start it fresh and empty. The status file and the heartbeat say so.
+- **Can't measure (either `du` fails or prints anything unexpected), or the purge fails:** the mirror is **stopped**. It never grows unchecked. It stays stopped until someone runs `sdrr cache purge` (which restarts it empty) or the agent restarts. The watchdog still measures it every round, so a mirror someone started again never runs unwatched. It counts as up again only when its container is running and it's under quota. The status file and the heartbeat say so. A stopped mirror isn't a health problem, so jobs keep running.
+
+Whenever a mirror isn't up (not pinned, off, or stopped by the watchdog), the agent starts each job with that mirror's registry variables pointing at the public upstream (`jobEnvOverrides`). npm, pnpm and yarn then go straight to `registry.npmjs.org` (lockfile hashes still checked, C9), so installs stay cold, and pip goes to `pypi.org` over TLS. The container checker accepts only those registry variables, and only as public `https://` URLs. `notRunnable` allows an `eviction: "agent"` mirror to be enabled by default only if it's listed in `AGENT_ENFORCED_QUOTAS` (just `npm`). The agent's tests check that the watchdog covers every name on that list. proxpi (PyPI) caps its own file cache (`PROXPI_CACHE_SIZE`). ⚠️ The watchdog checks every 10 minutes, so a mirror can overshoot its quota in between. A **hard filesystem quota** would be the stronger layer: an XFS project quota on the volume's directory, or a fixed-size loop-mounted filesystem per mirror volume. That's a follow-up, not in v1. 🔶 Until s5 runs it ([manual checklist 11.3](MANUAL-CHECKLIST.md#113-known-decisions-to-revisit-from-m5-8)), the watchdog is tested only against a fake engine. npm still stays cold until its image digest is pinned.
+
+Every mirror resolves names only through the rack's pinned public resolvers, never through the host's resolvers (C4); the isolation rules drop mirror-to-mirror traffic, the DNS cache included (see [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md)). Their upstreams are HTTPS, so a forged answer can only make a fetch fail. Mirror containers run as uids above 60000 like jobs, so none can be a host account; for npm that's our own thin rebuild of the pinned Verdaccio image (uid 61024).
 
 **Why jobs can't poison a mirror:** jobs can only *read* (C1). The mirror writes only bytes it fetched from its fixed upstream over TLS (C3), and lockfile hashes still check what's installed (C9). The remaining risk is a job exploiting a bug in the mirror software itself, which is what C4, C6 and C7 contain.
 
@@ -68,8 +80,10 @@ Spike questions:
 - How to route the runner's cache calls to the mirror: an endpoint override in our runner image (preferred), or intercepting only GitHub's cache hostnames with a rack CA trusted only inside job images.
 - Confirming that the storage object path is stable for each cache entry.
 
-### DNS cache ✅
-A small caching resolver (Unbound) on `sdrr-svc`. It's the **only** DNS server jobs can reach, and it forwards only to Quad9 and Cloudflare's malware-blocking resolver. Each fresh container would otherwise start with an empty DNS cache and repeat the same lookups (registry, GitHub, CDN) every job. Safety: jobs can only query it, never add records (C1). It validates DNSSEC where available, refuses private and LAN answers, and is hardened like the mirrors (C7). `sdrr cache purge` flushes it.
+### DNS cache 🔶
+A small caching resolver (Unbound) on `sdrr-svc`. It's the **only** DNS server jobs can reach, and it forwards only to Quad9 and Cloudflare's malware-blocking resolver. Each fresh container would otherwise start with an empty DNS cache and repeat the same lookups (registry, GitHub, CDN) every job. Safety: jobs can only query it, never add records (C1). It validates DNSSEC where available, refuses private and LAN answers (including IPv6 forms that embed an IPv4 address: 6to4 and NAT64), and is hardened like the mirrors (C7). `sdrr cache purge` flushes it.
+
+🔶 Tested only in Docker on a dev machine, not yet on a rack host: `packages/mirrors/test/runtime.test.ts` runs the generated config in the pinned image on an internal network (mirror names answer, LAN names don't, private and 6to4/NAT64 answers from an upstream are dropped). DNS-over-TLS to the real upstreams and DNSSEC failures (`SERVFAIL` for a broken signature) need the internet, so they're checked on s5 ([manual checklist](MANUAL-CHECKLIST.md#step-10-dns-cache-checks), step 10).
 
 ### 5. Git checkout ✅
 Use the default shallow clone (`fetch-depth: 1`). A local git mirror would need repo credentials on the host, so it's deferred (v2 at the earliest).

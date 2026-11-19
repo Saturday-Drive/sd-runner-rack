@@ -1,0 +1,14 @@
+{
+  "name": "@sdrr/shared",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The contract between the sdrr CLI, the agent and the broker: API types and validators, request signing, labels, constants. Runs in Node 22 and Cloudflare Workers.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.contract.json"
+  }
+}

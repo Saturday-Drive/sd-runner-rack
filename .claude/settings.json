@@ -10,6 +10,7 @@
       "Read(~/.ssh/**)",
       "Read(~/.config/gh/hosts.yml)",
       "Read(//etc/sd-runner-rack/**)",
+      "Read(//etc/sdrr-agent/**)",
       "Edit(**/*.pem)",
       "Edit(**/*.key)",
       "Edit(**/.env)",
@@ -126,7 +127,7 @@
     ],
     "environment": [
       "$defaults",
-      "**This repo**: Saturday-Drive/sd-runner-rack (private), a design-phase project for ephemeral self-hosted GitHub Actions runners on teammates' spare machines. Hard rules live in CLAUDE.md and docs/THREAT-MODEL.md",
+      "**This repo**: Saturday-Drive/sd-runner-rack (private), ephemeral self-hosted GitHub Actions runners on teammates' spare machines. v1 code (CLI, agent, broker, mirrors, images, setup.sh) is built and tested against fakes but not yet run on a real machine. Hard rules live in CLAUDE.md and docs/THREAT-MODEL.md",
       "**Machines**: this WSL2 dev box (bench dev runs only, results never count) and s5, Nico's Ubuntu 26.04 test laptop on his home LAN, reached over SSH; s5 also runs live runners for New0/deviceRack and New0/appNow",
       "**Secrets**: the GitHub App private key lives only in the (not yet deployed) broker's secret store; no secrets belong in this repo or on rack machines"
     ]

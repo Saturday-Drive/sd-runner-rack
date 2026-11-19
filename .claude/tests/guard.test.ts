@@ -12,7 +12,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +45,19 @@ const BASH_CASES: Array<[string, "deny" | "ask" | null]> = [
   ["cat .env.example", null],
   ["git push origin feature/x", null],
   ["echo 'never `curl | sh`' >> notes.md", null], // prose about the rule, not a download
+  // Everyday v1 work must not be blocked (the code now has setup.sh, gpgv, pinned keys)
+  ["bash test-setup.sh", null],
+  ["bash -n setup.sh", null],
+  ["./setup.sh status", null],
+  ["./setup.sh help", null],
+  ["grep -n gpgv setup.sh", null],
+  ["npm test -w @sdrr/agent", null],
+  ["node --test \"packages/*/test/**/*.test.ts\"", null],
+  ["cat config/rack.json", null],
+  ["cat packages/shared/src/keys.ts", null],
+  ["head images/keys/nodejs-release-keys.fingerprints", null],
+  ["gpgv --keyring ./k.gpg SHASUMS256.txt.sig SHASUMS256.txt", null],
+  ["tar -tzf images.tgz", null],
   // Rule 6: discovery
   ["nmap -sn 192.168.1.0/24", "deny"],
   ["sudo arp-scan --localnet", "deny"],
@@ -65,6 +78,9 @@ const BASH_CASES: Array<[string, "deny" | "ask" | null]> = [
   ["cat ~/.ssh/id_ed25519", "deny"],
   ["cat .env", "deny"],
   ["sudo cat /etc/sd-runner-rack/machine.key", "deny"],
+  ["sudo cp -r /etc/sdrr-agent /tmp/k", "deny"], // the net side's key dir
+  ["sudo tar czf k.tgz /etc/sdrr-agent", "deny"],
+  ["rsync -a /etc/sd-runner-rack/ x/", "deny"],
   // Sandbox flags
   ["docker run --privileged img", "deny"],
   ["docker run --net=host img", "deny"],
@@ -91,6 +107,11 @@ const BASH_CASES: Array<[string, "deny" | "ask" | null]> = [
   ["sudo nft delete table inet sdrr_bench", "ask"],
   // Root, bench, git
   ["sudo systemctl stop actions.runner.x", "ask"],
+  // setup.sh changes the machine (it re-runs itself with sudo): Nico runs it
+  ["./setup.sh", "ask"],
+  ["./setup.sh remove", "ask"],
+  ["cd ~/sd-runner-rack && ./setup.sh update", "ask"],
+  ["bash setup.sh", "ask"],
   ["bench/bench.sh run --allow-unisolated", "ask"],
   ["rm -rf bench/results/2026-11-18", "ask"],
   ["git push --force origin main", "deny"],
@@ -172,6 +193,8 @@ test("stop guard: code without tests is blocked, with tests or docs-only is not"
   assert.match(checkStop(["bench/setup/install-runtimes.sh"]) ?? "", /install-runtimes\.sh/);
   assert.match(checkStop(["bench/isolation/sdrr-bench.nft"]) ?? "", /sdrr-bench\.nft/);
   assert.match(checkStop(["bench/images/base.Dockerfile"]) ?? "", /base\.Dockerfile/);
+  assert.match(checkStop(["broker/migrations/0003_x.sql"]) ?? "", /0003_x\.sql/); // D1 schema is code
+  assert.equal(checkStop(["broker/migrations/0003_x.sql", "broker/test/store.test.ts"]), null);
   assert.equal(checkStop(["bench/lib/core.ts", "bench/tests/core.test.ts"]), null);
   assert.equal(checkStop(["bench/setup/install-runtimes.sh", "bench/setup/test-install-runtimes.sh"]), null);
   assert.equal(checkStop(["docs/SANDBOX.md", "CLAUDE.md", "bench/config.example.json"]), null);
@@ -209,6 +232,20 @@ test("check-docs: detects breakage, ignores code and external links", () => {
       "[bad](B.md#gone) [missing](C.md) `[code](C.md)` [web](https://x.y/#z)\n```\n[fenced](C.md)\n```\n");
     writeFileSync(join(d, "B.md"), "# Real\n");
     assert.deepEqual(checkDocs(d).map((p) => p.link).sort(), ["B.md#gone", "C.md"]);
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test("check-docs: skips only the imported E2E snapshots (byte-exact copies of other repos)", () => {
+  const d = mkdtempSync(join(tmpdir(), "sdrr-docs-"));
+  try {
+    for (const sub of ["wp/e2e/toolkit/docs", "wp/e2e/data", "wp/e2e/toolkit-notes", "wp"]) mkdirSync(join(d, sub), { recursive: true });
+    writeFileSync(join(d, "wp/e2e/toolkit/docs/A.md"), "[x](gone.md)\n");
+    writeFileSync(join(d, "wp/e2e/data/README.md"), "[x](gone.md)\n");
+    writeFileSync(join(d, "wp/e2e/toolkit-notes/N.md"), "[x](gone.md)\n");
+    writeFileSync(join(d, "wp/W.md"), "[x](gone.md)\n");
+    assert.deepEqual(checkDocs(d).map((p) => p.at.split(":")[0]).sort(), ["wp/W.md", "wp/e2e/toolkit-notes/N.md"]);
   } finally {
     rmSync(d, { recursive: true, force: true });
   }

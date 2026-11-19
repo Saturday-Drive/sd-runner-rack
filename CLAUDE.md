@@ -1,6 +1,28 @@
 # CLAUDE.md
 
-sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-level rack of ephemeral, self-hosted GitHub Actions runners for Saturday-Drive private repos. Status: design phase. The docs are the spec; the only code is the M2 benchmark harness in `bench/` (TypeScript + bash) and the `.claude/` kit. See `docs/ROADMAP.md`.
+sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-level rack of ephemeral, self-hosted GitHub Actions runners for Saturday-Drive private repos.
+
+**Status:** the v1 code (CLI, agent, broker, mirrors, images, `setup.sh`) is built across PRs #1–#8 and tested in CI against fakes. **Nothing has run on a real machine yet.** The manual steps are Nico's, in order, in `docs/MANUAL-CHECKLIST.md`: the GitHub App and runner group, the broker deploy, publishing `config/rack.json`, the images, then the s5 checks (`./setup.sh`, isolation, real jobs, remove). Until a step there is done, say "tested against fakes", never "works". The docs remain the design spec; `docs/ROADMAP.md` has the milestones.
+
+## Code map
+Details, trust boundaries, where each rule is enforced and the code change map: skill `sdrr-code`.
+
+| Path | What |
+|---|---|
+| `packages/shared` | The contract: broker API types + validators, request signing, agent IPC, status file, rack config hash, constants. Runtime-neutral (Node and Worker) |
+| `packages/cli` | The `sdrr` command a person runs |
+| `packages/agent` | Root `sdrr-agent` (nft, engine, jobs), `sdrr-agent-net` (machine key, broker client), the socket between them, enroll/remove with an undo manifest |
+| `packages/isolation` | nftables rules + verifier, hardened container args + checker, rack engine, runtimes (never runc), self-test gate and probe |
+| `packages/mirrors` | Flavors contract, cache mirrors, sdrr-svc network, cache purge |
+| `packages/scanner` | `sdrr scan` (ported from New0/deviceRack), person-only guards |
+| `broker/` | Cloudflare Worker + D1 + R2: enrollment, approval, JIT, watchdog. The only place the App key exists |
+| `images/` | Job image flavors, verified toolchain fetch, pinned release keys, mirror images, runner pin bumps |
+| `config/` | `rack.json` (the one rack configuration) and `runner-group.json` (what the watchdog enforces), with tests |
+| `setup.sh` | Guided per-machine setup (bash); tests in `test-setup.sh` |
+| `test/e2e` | CLI + both agent processes + the real broker, fake GitHub and machine |
+| `bench/` | The M2 benchmark harness (skill `sdrr-bench`) |
+
+**Tests by area:** all of CI: `npm ci --ignore-scripts && npm run typecheck && npm test` · one workspace: `npm test -w @sdrr/agent` (or `@sdrr/shared`, `cli`, `isolation`, `mirrors`, `scanner`, `broker`) · `bash test-setup.sh` · `bash images/test-fetch-toolchains.sh` (and the other `images/test-*.sh`) · `node --test bench/tests/*.test.ts` · kit: `node --test .claude/tests/*.test.ts` and `node .claude/scripts/check-docs.ts`.
 
 ## Read before changing anything
 - `docs/THREAT-MODEL.md`: the six security rules. They are hard constraints, not preferences.
@@ -10,7 +32,8 @@ sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-l
 - `docs/CACHING.md`: warm starts, mirrors, the DNS cache and the M2 speed test plan. Rules C1–C9 are hard constraints. Above all: nothing a job writes is ever served to another job, except through GitHub's own cache authorization.
 - The broker never calls runner-group-changing endpoints. A watchdog stops JIT minting if the group drifts. Enrollment needs admin approval.
 - `docs/HARDWARE.md`: host requirements. A host OS without security updates is refused; Ubuntu is the answer for old machines.
-- `sdrr enroll` installs every dependency itself (pinned checksums, keys or digests), and `sdrr remove` must undo all of it.
+- `./setup.sh` (bash, on the machine itself) installs a verified Node and runs `sdrr enroll`, which installs every dependency itself (pinned checksums, keys or digests); `sdrr remove` and `./setup.sh remove` must undo all of it.
+- The agent is two processes: root `sdrr-agent` (nft, engine, containers; never talks to the broker) and `sdrr-agent-net` as the locked `sdrr-agent` user (machine key, broker client). `config/rack.json` is the only source of rack settings; `agent.json` holds only the machine's own values.
 
 ## Hard rules
 - Jobs are ephemeral: one JIT runner per job, and the sandbox is destroyed or wiped afterwards.
@@ -20,16 +43,16 @@ sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-l
 - Never claim an isolation mechanism works until it has been tested on that OS. Update the ✅/🔶/⚠️ markers in NETWORK-ISOLATION.md when you test one.
 - Job scratch space (`_work`, `/tmp`) is a fresh volume on the SSD per job, never tmpfs (RAM). Log uploads and image pulls always happen in the background.
 - **Every piece of code ships with proper tests** (Nico, 2026-11-18): new behaviour and every bug fix get a test, a fix gets a test that fails without it, security checks get negative cases (prove the guard refuses), and tests are run with their real output reported. TypeScript uses `node:test` (`*.test.ts`); bash uses a `test-*.sh` script. A Stop hook blocks once when code changed without any test change.
-- Job containers never run as a uid that could be a host account: jobs are `61000:61000`, the W5 runner `61001:61001` (above Ubuntu's UID_MAX 60000). `bench/tests/config.test.ts` enforces it.
+- Job containers never run as a uid that could be a host account: jobs are `61000:61000`, the W5 runner `61001:61001` (above Ubuntu's UID_MAX 60000). `packages/shared/test/misc.test.ts`, `packages/mirrors/test/flavors-dockerfiles.test.ts` and `bench/tests/config.test.ts` enforce it.
 
-## Stack (planned)
-TypeScript (strict, ESM), Node 20+. Scanner code is ported from New0/deviceRack (`packages/scanner`).
+## Stack
+TypeScript (strict, ESM) on Node 22.18+, npm workspaces (see ARCHITECTURE "Implementation layout"); `packages/shared` is the contract and must stay runtime-neutral (Node and Workers). The broker is a Cloudflare Worker + D1. Scanner code is ported from New0/deviceRack (`packages/scanner`). Checks: `npm ci --ignore-scripts && npm run typecheck && npm test`.
 
 **No Python in this project** (Nico, 2026-11-18): bash for host scripts, TypeScript for everything else. Don't add Python files, embedded Python or `python3` calls. The `.claude/` kit runs its `.ts` files directly on Node 22.18+ (type stripping, no build), so it uses erasable syntax only.
 
 ## Claude kit (`.claude/`)
-- **Skills:** `sdrr-rules` (hard constraints + pre-change checklist; load before any change to isolation, agent, broker, caching, bench or workflows), `sdrr-bench` (M2 harness, s5 sessions), `sdrr-docs` (style, markers, the "change X → update Y" map).
+- **Skills:** `sdrr-rules` (hard constraints + pre-change checklist; load before any change to isolation, agent, broker, caching, images, bench or workflows), `sdrr-code` (package map, trust boundaries, where each rule is enforced, per-area tests, the code change map; load before reading or changing code), `sdrr-bench` (M2 harness, s5 sessions), `sdrr-docs` (style, markers, the docs change map).
 - **Agents (read-only):** `rack-security-reviewer`, `isolation-auditor`, `docs-consistency`, `bench-analyst`, `supply-chain-auditor`, `upstream-fact-checker`.
-- **Commands:** `/rack-review` (before commit/PR), `/threat-check <idea>` (before building), `/check-docs`, `/bench-status`, `/pin-check`, `/milestone`, `/s5-runbook`.
-- **Hooks:** `.claude/hooks/sdrr-guard.ts` refuses obvious rule breaks (LAN scans, runner-group writes, unsafe docker flags, piping downloads into a shell, secrets, unpinned `uses:`) and Python files, and asks before sudo. Markdown edits get a link/anchor check. It's a guardrail, not the boundary. Tests: `node --test .claude/tests/*.test.ts`.
+- **Commands:** `/rack-review` (before commit/PR), `/threat-check <idea>` (before building), `/check-docs`, `/bench-status`, `/pin-check`, `/milestone`, `/s5-runbook` (M2 bench session on s5), `/s5-setup` (the s5 command list for `./setup.sh`, enroll, isolation checks and remove).
+- **Hooks:** `.claude/hooks/sdrr-guard.ts` refuses obvious rule breaks (LAN scans, runner-group writes, unsafe docker flags, piping downloads into a shell, reading the machine key or agent config, secrets, unpinned `uses:`) and Python files, and asks before sudo and before `./setup.sh` (it changes the machine). Kit tests also fail when a kit file names a repo path in backticks that doesn't exist. Markdown edits get a link/anchor check. It's a guardrail, not the boundary. Tests: `node --test .claude/tests/*.test.ts`.
 - Root steps, s5's live runners and GitHub org/repo settings are Nico's: hand him exact commands, saying which machine (WSL or s5).

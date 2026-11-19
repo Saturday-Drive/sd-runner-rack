@@ -33,11 +33,13 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 - Daemon settings:
   - default runtime = the M2 choice;
   - `userns-remap`, where compatible with the runtime 🔶;
-  - `icc: false`;
+  - `icc: false` (set, but not what isolates jobs: the engine runs with `iptables: false`, so the `bridge sdrr` and `inet sdrr` tables are the barrier; see [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md#layer-1-the-rack-network-rules-linux-the-same-on-every-host-));
+  - `iptables: false`, `ip-masq: false`, `bridge: none`: the rack's own nftables tables do all filtering and NAT;
   - `no-new-privileges`;
   - two bridges: `sdrr0` (jobs) and `sdrr-svc` (cache mirrors, see [CACHING.md](CACHING.md));
   - IPv6 off.
 - No TCP listener. Only the agent can reach the socket.
+- The agent checks the engine at enrollment and **before every job**: `daemon.json` as written on disk, `docker info` (the configured runtime is registered and is the default; the default is never runc) and both rack networks (bridge name, ICC off, IPv6 off, the expected subnet). Any problem: no job.
 
 ## Each job's container
 
@@ -77,7 +79,15 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 | Resolving the host's LAN hostname and the router's local name (both recorded at enrollment) | NXDOMAIN (public resolvers only) |
 | DNS queries to any server other than the rack DNS cache | fail |
 | Kernel identity | gVisor or the micro-VM's guest kernel, never the host kernel |
+| IPv6: a routable address inside the sandbox; a TCP connect to a public IPv6 address | none; fail |
+| DNS over TCP 53 and DNS-over-TLS (853) to any server other than the rack DNS cache (its own upstreams included) | fail |
+| TCP to the home's public IP (each `network.wan4` address: hairpin NAT) | fail |
+| Resolving the self-test's own container name and every live job's (Docker's embedded DNS) | no answer |
 | `https://api.github.com` | success |
+
+**Quick mode** (before every job) runs everything above **except** the slow checks: the mDNS/SSDP/LLMNR/NetBIOS broadcasts, the LAN ping sweep, `traceroute`, the public IPv6 connect and the mirror fetch (SSRF) probes. `sdrr isolate --test` and enrollment run the **full** test.
+
+**The gate** fails closed. Every required check must report `pass` or `pass-unverified`; a missing check, a `fail`, or a check that only reported `info` keeps the machine unhealthy. The gateway and the host's own LAN IP need a verified `pass` (the host can always reach itself). If the host's LAN address can't be found (no default route, even via `ip route get`), the machine isn't cleared. With no LAN names recorded at enrollment, the host's name and its `.lan`, `.local` and `.home` forms are tried.
 
 ## v1.1: macOS and Windows hosts (rack VM)
 
