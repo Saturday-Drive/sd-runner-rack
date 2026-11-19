@@ -21,7 +21,7 @@ import { enrollTurnedOnForwarding, loadManifest } from "../src/install/manifest.
 import { PINS, type Pins } from "../src/install/pins.ts";
 import { applyPlan, removeAll } from "../src/install/run.ts";
 import { removeMachine, rulesRemovalProblems } from "../src/ops.ts";
-import { INSTALL_STEPS, agentCodeStep, agentStep, engineConfigProblems, installedAgentDir, nodeBinProblems, type InstallInput } from "../src/install/steps.ts";
+import { INSTALL_STEPS, agentCodeStep, agentStep, engineConfigProblems, installedAgentDir, nodeBinProblems, type InstallInput, type NodeBinFs } from "../src/install/steps.ts";
 import { spawnSync } from "node:child_process";
 import { symlinkSync } from "node:fs";
 
@@ -233,18 +233,91 @@ test("the agent runs from a root-owned copy under /opt/sdrr/agent, never from th
   assert.deepEqual(snapshotTree(root), before);
 }));
 
-test("agent install refuses (negative cases): a node under /home or not root-owned, a source that isn't a checkout, a symlink in it, no recorded copy", () => withTmp(async (root) => {
-  // node binary rules.
-  assert.match(nodeBinProblems("/home/nico/.nvm/versions/node/v22/bin/node", { uid: 1000, mode: 0o755 })[0]!, /under home.*Install Node 22\.18\+ system-wide/);
-  assert.match(nodeBinProblems("/root/node", { uid: 0, mode: 0o755 })[0]!, /under root/);
-  assert.match(nodeBinProblems("node", null)[0]!, /absolute plain path/);
-  assert.match(nodeBinProblems("/usr/../home/x/node", null)[0]!, /absolute plain path/);
-  assert.deepEqual(nodeBinProblems("/usr/local/bin/node", { uid: 1000, mode: 0o755 }), ["node binary /usr/local/bin/node isn't owned by root"]);
-  assert.deepEqual(nodeBinProblems("/usr/bin/node", { uid: 0, mode: 0o775 }), ["node binary /usr/bin/node is writable by group or others"]);
-  assert.deepEqual(nodeBinProblems("/usr/bin/node", null), ["node binary /usr/bin/node can't be read"]);
-  assert.deepEqual(nodeBinProblems("/usr/bin/node", { uid: 0, mode: 0o755 }), []);
+/**
+ * A fake filesystem for nodeBinProblems: `entries` maps a path to its owner
+ * and mode (a trailing "/" in the key = a directory), `links` maps a symlink
+ * to its target. Everything not listed is a root-owned 0755 directory.
+ */
+function nodeFs(entries: Record<string, { uid: number; mode: number }> = {}, links: Record<string, string> = {}): NodeBinFs {
+  const resolve = (p: string): string => {
+    const parts = p.split("/").filter(Boolean);
+    let cur = "";
+    for (let i = 0; i < parts.length; i++) {
+      cur = `${cur}/${parts[i]}`;
+      if (links[cur]) return resolve(links[cur] + (i + 1 < parts.length ? `/${parts.slice(i + 1).join("/")}` : ""));
+    }
+    return cur || "/";
+  };
+  return {
+    // A binary (".../node") that isn't listed doesn't exist.
+    realpath: (p) => { const r = resolve(p); if (r.endsWith("/node") && !(r in entries)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); return r; },
+    stat: (p) => {
+      const r = resolve(p);
+      const f = entries[r];
+      if (f) return { ...f, isFile: () => true, isDirectory: () => false };
+      const d = entries[`${r}/`] ?? { uid: 0, mode: 0o40755 };
+      return { ...d, isFile: () => false, isDirectory: () => true };
+    },
+  };
+}
+
+test("nodeBinProblems: the real binary and every directory up to / root-owned and not group/world-writable (negative cases)", () => {
+  const ok = { uid: 0, mode: 0o100755 };
+  // Fine: root-owned all the way; the REAL path is returned (it goes in ExecStart).
+  assert.deepEqual(nodeBinProblems("/usr/bin/node", nodeFs({ "/usr/bin/node": ok })), { real: "/usr/bin/node", problems: [] });
+  const viaLink = nodeBinProblems("/usr/local/bin/node", nodeFs({ "/opt/node-v22/bin/node": ok }, { "/usr/local/bin/node": "/opt/node-v22/bin/node" }));
+  assert.deepEqual(viaLink, { real: "/opt/node-v22/bin/node", problems: [] });
+  const bad = (path: string, f: NodeBinFs, why: RegExp) => {
+    const r = nodeBinProblems(path, f);
+    assert.equal(r.real, null, path);
+    assert.ok(r.problems.some((p) => why.test(p)), `${path}: ${JSON.stringify(r.problems)}`);
+  };
+  // A user-owned parent directory (chown -R $USER /usr/local).
+  bad("/usr/local/bin/node", nodeFs({ "/usr/local/bin/node": ok, "/usr/local/bin/": { uid: 1000, mode: 0o40755 } }), /directory \/usr\/local\/bin .*isn't owned by root/);
+  bad("/usr/local/bin/node", nodeFs({ "/usr/local/bin/node": ok, "/usr/local/": { uid: 1000, mode: 0o40755 } }), /directory \/usr\/local .*isn't owned by root/);
+  // A group-writable (or world-writable) directory.
+  bad("/opt/node/bin/node", nodeFs({ "/opt/node/bin/node": ok, "/opt/node/": { uid: 0, mode: 0o40775 } }), /directory \/opt\/node .*writable by group or others/);
+  bad("/opt/node/bin/node", nodeFs({ "/opt/node/bin/node": ok, "/opt/": { uid: 0, mode: 0o40777 } }), /directory \/opt .*writable by group or others/);
+  // A symlink in a user-writable dir: /usr/local/bin/node -> a node under /usr/local/lib, both user-owned.
+  bad("/usr/local/bin/node", nodeFs({ "/usr/local/lib/nodejs/bin/node": ok, "/usr/local/lib/": { uid: 1000, mode: 0o40755 }, "/usr/local/bin/": { uid: 1000, mode: 0o40755 } },
+    { "/usr/local/bin/node": "/usr/local/lib/nodejs/bin/node" }), /directory \/usr\/local\/(bin|lib) .*isn't owned by root/);
+  // A symlink whose target is safe, but it sits in a user-writable dir: refused too (fail closed).
+  bad("/srv/tools/node", nodeFs({ "/usr/bin/node": ok, "/srv/tools/": { uid: 1000, mode: 0o40755 } }, { "/srv/tools/node": "/usr/bin/node" }), /directory \/srv\/tools .*isn't owned by root/);
+  // A symlink into /home: refused by where it really is.
+  bad("/usr/bin/node", nodeFs({ "/home/nico/.nvm/versions/node/v22/bin/node": { uid: 1000, mode: 0o100755 } }, { "/usr/bin/node": "/home/nico/.nvm/versions/node/v22/bin/node" }), /really \/home\/nico.*is under \/home/);
+  // A binary under /home, /root or /tmp (and the other user trees).
+  for (const p of ["/home/nico/.nvm/versions/node/v22/bin/node", "/root/node", "/tmp/node", "/var/tmp/node", "/run/user/1000/node", "/dev/shm/node"]) {
+    bad(p, nodeFs({ [p]: ok }), /is under \/(home|root|tmp|var|run|dev).*Install Node 22\.18\+ system-wide/);
+  }
+  // The binary itself: not root's, writable, not a file, missing.
+  bad("/usr/bin/node", nodeFs({ "/usr/bin/node": { uid: 1000, mode: 0o100755 } }), /node binary \/usr\/bin\/node isn't owned by root/);
+  bad("/usr/bin/node", nodeFs({ "/usr/bin/node": { uid: 0, mode: 0o100775 } }), /writable by group or others/);
+  bad("/usr/bin/node", { ...nodeFs({ "/usr/bin/node": ok }), stat: (p) => (p === "/usr/bin/node" ? { uid: 0, mode: 0o40755, isFile: () => false, isDirectory: () => true } : { uid: 0, mode: 0o40755, isFile: () => false, isDirectory: () => true }) }, /isn't a regular file/);
+  bad("/usr/bin/node", nodeFs(), /can't be resolved/);
+  bad("/usr/bin/node", { ...nodeFs({ "/usr/bin/node": ok }), stat: (p) => (p === "/usr/bin" ? null : nodeFs({ "/usr/bin/node": ok }).stat(p)) }, /directory \/usr\/bin .*can't be read/);
+  // Not a plain absolute path.
+  bad("node", nodeFs(), /absolute plain path/);
+  bad("/usr/../home/x/node", nodeFs(), /absolute plain path/);
+});
+
+test("agent unit: ExecStart has the node binary's REAL path", () => withTmp(async (root) => {
   seedHost(root);
-  await assert.rejects(applyPlan(ctxFor(root, state()), INSTALL_STEPS, { ...INPUT(), nodeBin: "/home/nico/.nvm/bin/node" }, MANIFEST), /under home/);
+  const ok = { uid: 0, mode: 0o100755 };
+  await applyPlan(ctxFor(root, state()), INSTALL_STEPS, { ...INPUT(), nodeBin: "/usr/local/bin/node",
+    nodeBinFs: nodeFs({ "/opt/node-v22/bin/node": ok }, { "/usr/local/bin/node": "/opt/node-v22/bin/node" }) }, MANIFEST);
+  assert.match(readFileSync(join(root, "etc/systemd/system/sdrr-agent.service"), "utf8"), /^ExecStart=\/opt\/node-v22\/bin\/node \/opt\/sdrr\/agent\/[^ ]+\/packages\/agent\/src\/main\.ts$/m);
+  // And a refusal stops the step before the unit is written.
+  const r2 = join(root, "r3");
+  mkdirSync(r2);
+  seedHost(r2);
+  await assert.rejects(applyPlan(ctxFor(r2, state()), INSTALL_STEPS, { ...INPUT(), nodeBinFs: nodeFs({ "/usr/bin/node": ok, "/usr/bin/": { uid: 1000, mode: 0o40755 } }) }, MANIFEST), /directory \/usr\/bin .*isn't owned by root/);
+  assert.ok(!existsSync(join(r2, "etc/systemd/system/sdrr-agent.service")));
+}));
+
+test("agent install refuses (negative cases): a node under /home or not root-owned, a source that isn't a checkout, a symlink in it, no recorded copy", () => withTmp(async (root) => {
+  // node binary rules: nodeBinProblems.test below; here, that a refusal stops the step.
+  seedHost(root);
+  await assert.rejects(applyPlan(ctxFor(root, state()), INSTALL_STEPS, { ...INPUT(), nodeBin: "/home/nico/.nvm/bin/node" }, MANIFEST), /under \/home/);
   assert.ok(!existsSync(join(root, "etc/systemd/system/sdrr-agent.service")), "no unit written");
   // A source that isn't a checkout.
   const ctx2 = ctxFor(join(root, "r2"), state());

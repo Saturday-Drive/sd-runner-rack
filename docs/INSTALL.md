@@ -10,7 +10,7 @@
 
 You need only:
 - `sudo` on the machine;
-- **git and Node.js 22.18 or newer**, to run the engine (a bootstrap script without Node may come later). **Node must be installed system-wide** (e.g. `/usr/bin/node` or `/usr/local/bin/node`, owned by root), not through nvm in your home folder: the agent service runs as root with `ProtectHome=yes`, so it can't use a node under `/home`, and enroll refuses one;
+- **git and Node.js 22.18 or newer**, to run the engine (a bootstrap script without Node may come later). **Node must be installed system-wide** (e.g. `/usr/bin/node` or `/usr/local/bin/node`, owned by root), not through nvm in your home folder: the agent service runs as root with `ProtectHome=yes`, so it can't use a node under `/home`, and enroll refuses one. Enroll resolves symlinks and requires the real binary **and every directory above it** to be owned by root and not group- or world-writable (so not `/usr/local/bin` after a `chown -R $USER /usr/local`), and writes that real path into the service;
 - a GitHub account in the `Saturday-Drive` org.
 
 An admin approves every new machine (step 4).

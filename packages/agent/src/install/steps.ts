@@ -8,7 +8,8 @@
 
 import { RACK_RUNTIMES, daemonConfigProblems, engineInfoProblems, generateRuleset, networkCreateArgs, networkProblems, rackDaemonConfig, rackEngineUnit, rackNetworks, ENGINE_CONFIG_FILE, ENGINE_UNIT, NEEDS_KVM, type RackRuntime, type RulesetSpec } from "@sdrr/isolation";
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
+import { posix } from "node:path";
 import { PATHS } from "@sdrr/shared";
 import { Docker } from "../docker.ts";
 import { STATUS_DIR } from "../state.ts";
@@ -34,8 +35,15 @@ export interface InstallInput {
    * a non-root user, who would then control what root runs).
    */
   agentSource: string;
-  /** The node binary for the unit's ExecStart: absolute, root-owned, outside /home (nodeBinProblems). */
+  /** The node binary for the unit's ExecStart: absolute, root-owned, outside /home (nodeBinProblems). Its REAL path goes in the unit. */
   nodeBin: string;
+  /**
+   * Tests only: the filesystem view nodeBinProblems checks the binary with.
+   * Unset: the real filesystem, except under a test root (ctx.root), where
+   * the path rules still apply but ownership is taken as root's (a test root
+   * has no root-owned node).
+   */
+  nodeBinFs?: NodeBinFs;
 }
 
 export interface Step {
@@ -364,24 +372,70 @@ const AGENT_PARTS = ["package.json", "src", "probe"] as const;
 export const AGENT_CODE_ROOT = "/opt/sdrr/agent";
 const AGENT_CODE_STEP = "agent-code";
 
-/**
- * Why `path` can't be the node that runs the root service ([] = fine). `st`
- * is its lstat-free stat (null when it can't be read). Fail closed: a node
- * under /home is both hidden by ProtectHome=yes and replaceable by a
- * non-root user; one that isn't root-owned, or is group/world-writable,
- * the same.
- */
-export function nodeBinProblems(path: string, st: { uid: number; mode: number } | null): string[] {
-  if (!/^\/[A-Za-z0-9._/+-]+$/.test(path) || path.includes("..")) return [`node binary ${JSON.stringify(path)} must be an absolute plain path`];
-  if (/^\/(home|root|tmp|var\/tmp|run\/user)(\/|$)/.test(path)) {
-    return [`node binary ${path} is under ${path.split("/")[1]}: the root service can't run a user's node (ProtectHome=yes, and the user could replace it). Install Node 22.18+ system-wide (e.g. /usr/bin/node or /usr/local/bin/node) and run enroll with it`];
-  }
-  if (!st) return [`node binary ${path} can't be read`];
-  const p: string[] = [];
-  if (st.uid !== 0) p.push(`node binary ${path} isn't owned by root`);
-  if (st.mode & 0o022) p.push(`node binary ${path} is writable by group or others`);
-  return p;
+/** What nodeBinProblems needs from the filesystem (injected in tests: no root needed). */
+export interface NodeBinFs {
+  /** The canonical path (every symlink resolved); throws when it can't be resolved. */
+  realpath(p: string): string;
+  /** stat (following symlinks); null when it can't be read. */
+  stat(p: string): { uid: number; mode: number; isFile(): boolean; isDirectory(): boolean } | null;
 }
+
+export const realNodeBinFs: NodeBinFs = {
+  realpath: (p) => realpathSync(p),
+  stat: (p) => { try { return statSync(p); } catch { return null; } },
+};
+
+/** Paths a user (or anyone) controls: never what root runs. */
+const USER_TREES = /^\/(home|root|tmp|var\/tmp|run\/user|dev\/shm)(\/|$)/;
+
+/**
+ * Whether `path` can be the node that runs the root service, and its REAL
+ * path (every symlink resolved), which is what goes in the unit's ExecStart.
+ * Fail closed. Refused:
+ *   - not an absolute plain path, or it can't be resolved;
+ *   - it (or what it resolves to) is under /home, /root, /tmp, /var/tmp,
+ *     /run/user or /dev/shm: hidden by ProtectHome=yes, and replaceable by
+ *     a user;
+ *   - the real binary isn't a regular file owned by uid 0, or is group- or
+ *     world-writable;
+ *   - ANY directory from the real binary's parent up to `/` isn't owned by
+ *     uid 0 or is group- or world-writable (e.g. /usr/local/bin after
+ *     `chown -R $USER /usr/local`): its owner could swap the file root runs.
+ *     The directories leading to the path as given are checked the same way.
+ */
+export function nodeBinProblems(path: string, fs: NodeBinFs = realNodeBinFs): { real: string | null; problems: string[] } {
+  const no = (p: string) => ({ real: null, problems: [p] });
+  if (!/^\/[A-Za-z0-9._/+-]+$/.test(path) || path.split("/").includes("..")) return no(`node binary ${JSON.stringify(path)} must be an absolute plain path`);
+  const userTree = (p: string) => `node binary ${path}${p === path ? "" : ` (really ${p})`} is under /${p.split("/")[1]}: the root service can't run a user's node (ProtectHome=yes, and the user could replace it). Install Node 22.18+ system-wide (e.g. /usr/bin/node or /usr/local/bin/node) and run enroll with it`;
+  if (USER_TREES.test(path)) return no(userTree(path));
+  let real: string;
+  try { real = fs.realpath(path); } catch (e) { return no(`node binary ${path} can't be resolved (${String((e as NodeJS.ErrnoException).code ?? e)})`); }
+  if (!posix.isAbsolute(real) || real.split("/").includes("..")) return no(`node binary ${path} resolves to an odd path ${JSON.stringify(real)}`);
+  if (USER_TREES.test(real)) return no(userTree(real));
+  const problems: string[] = [];
+  const st = fs.stat(real);
+  if (!st) return no(`node binary ${real} can't be read`);
+  if (!st.isFile()) problems.push(`node binary ${real} isn't a regular file`);
+  if (st.uid !== 0) problems.push(`node binary ${real} isn't owned by root`);
+  if (st.mode & 0o022) problems.push(`node binary ${real} is writable by group or others`);
+  // Every directory on the way, for the real path and the path as given.
+  const dirs = new Set<string>();
+  for (const p of [real, path]) for (let d = posix.dirname(p); ; d = posix.dirname(d)) { dirs.add(d); if (d === "/") break; }
+  for (const d of [...dirs].sort()) {
+    const ds = fs.stat(d);
+    if (!ds) { problems.push(`directory ${d} (on the way to node) can't be read`); continue; }
+    if (!ds.isDirectory()) problems.push(`${d} (on the way to node) isn't a directory`);
+    if (ds.uid !== 0) problems.push(`directory ${d} (on the way to node) isn't owned by root: its owner could replace the node root runs`);
+    if (ds.mode & 0o022) problems.push(`directory ${d} (on the way to node) is writable by group or others: they could replace the node root runs`);
+  }
+  return problems.length ? { real: null, problems } : { real, problems: [] };
+}
+
+/** Under a test root: path rules only, everything root-owned 0755, no symlinks. */
+const TEST_ROOT_NODE_FS: NodeBinFs = {
+  realpath: (p) => p,
+  stat: (p) => ({ uid: 0, mode: p.endsWith("/node") ? 0o100755 : 0o40755, isFile: () => p.endsWith("/node"), isDirectory: () => !p.endsWith("/node") }),
+};
 
 /**
  * Copy the agent and its workspace packages to a root-owned
@@ -463,12 +517,14 @@ export const agentStep: Step = {
     // Only the root-owned copy runs, never the checkout (agentCodeStep).
     const dir = installedAgentDir(done);
     if (!dir || !fsx.exists(ctx, `${dir}/packages/agent/src/main.ts`)) throw new Error("the agent's code isn't installed under /opt/sdrr/agent (agent-code step): refusing to install the service");
-    // Ownership is checked on the real system only (ctx.root is "" in production;
-    // a test root has no root-owned node). The path rules always apply.
-    const nodeProblems = nodeBinProblems(input.nodeBin, ctx.root ? { uid: 0, mode: 0o755 } : (() => { try { return statSync(input.nodeBin); } catch { return null; } })());
-    if (nodeProblems.length) throw new Error(nodeProblems.join("; "));
+    // Ownership is checked on the real system (ctx.root is "" in production);
+    // a test root has no root-owned node, so there only the path rules apply
+    // unless the test injects a filesystem view. The REAL path goes in the
+    // unit: a symlink anyone could repoint later is never what root runs.
+    const node = nodeBinProblems(input.nodeBin, input.nodeBinFs ?? (ctx.root ? TEST_ROOT_NODE_FS : realNodeBinFs));
+    if (!node.real) throw new Error(node.problems.join("; "));
     fsx.write(ctx, cfg, input.agentConfigJson, 0o600);
-    fsx.write(ctx, unit, agentUnit(`${input.nodeBin} ${dir}/packages/agent/src/main.ts`), 0o644);
+    fsx.write(ctx, unit, agentUnit(`${node.real} ${dir}/packages/agent/src/main.ts`), 0o644);
     await run(ctx, "systemctl", ["daemon-reload"]);
     await run(ctx, "systemctl", ["enable", "--now", AGENT_UNIT]);
     return [
