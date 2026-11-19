@@ -44,7 +44,8 @@ test("broker: invalid, oversized and error responses are refused (the agent neve
   await assert.rejects(mk(200, { ...JIT_OK, runner_name: "my-laptop" }).jit(0), (e: unknown) => e instanceof BrokerError && e.code === "bad_response");
   await assert.rejects(mk(200, { ...JIT_OK, extra: "field" }).jit(0), /bad_response/);
   await assert.rejects(mk(200, "not json").jit(0), /bad_json/);
-  await assert.rejects(mk(403, { error: "not_approved", message: "pending approval" }).jit(0), (e: unknown) => e instanceof BrokerError && e.code === "not_approved" && e.status === 403);
+  // "forbidden" is the broker's code for a machine that isn't approved (shared ERROR_HTTP_STATUS).
+  await assert.rejects(mk(403, { error: "forbidden", message: "pending approval" }).jit(0), (e: unknown) => e instanceof BrokerError && e.code === "forbidden" && e.status === 403);
   await assert.rejects(mk(500, "<html>").jit(0), /bad_json/);
   await assert.rejects(mk(200, "x".repeat(2 * 1024 * 1024)).jit(0), /response_too_large/);
 });
