@@ -24,7 +24,42 @@ import {
  * as an error, never a hop to wherever the Location points (another host
  * would get the signed request or the GitHub user token).
  */
-export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal; redirect: "manual" }) => Promise<{ status: number; text(): Promise<string> }>;
+export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal; redirect: "manual" }) =>
+  Promise<{ status: number; text(): Promise<string>; body?: ReadableStream<Uint8Array> | null }>;
+
+/** The largest response body the agent reads (broker and GitHub device flow). */
+export const MAX_RESPONSE = 1024 * 1024;
+
+export class ResponseTooLarge extends Error {}
+
+/**
+ * A response body as text, read through a cap: past `max` bytes the stream
+ * is cancelled (the connection is dropped) and ResponseTooLarge is thrown,
+ * so a huge or endless body never sits in memory. A real fetch Response
+ * always has `body`; only a minimal stand-in without one (tests) is read
+ * with text(), and its length checked after.
+ */
+export async function readCapped(res: { text(): Promise<string>; body?: ReadableStream<Uint8Array> | null }, max = MAX_RESPONSE): Promise<string> {
+  if (!res.body) {
+    const t = await res.text();
+    if (Buffer.byteLength(t) > max) throw new ResponseTooLarge(`response over ${max} bytes`);
+    return t;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => undefined);
+      throw new ResponseTooLarge(`response over ${max} bytes: stopped reading`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 /** True for a redirect status: never followed, always an error. */
 export const isRedirect = (status: number) => status >= 300 && status <= 399;
@@ -41,7 +76,6 @@ export class BrokerError extends Error {
 
 export interface MachineIdentity { machineId: string; privateKey: string }
 
-const MAX_RESPONSE = 1024 * 1024;
 
 export class BrokerClient {
   readonly baseUrl: string;
@@ -73,8 +107,11 @@ export class BrokerClient {
       method, headers, body: body === undefined ? undefined : text, signal: AbortSignal.timeout(this.timeoutMs), redirect: "manual",
     });
     if (isRedirect(res.status)) throw new BrokerError(res.status, "http_error", `the broker answered with a redirect (HTTP ${res.status}): not followed`);
-    const raw = await res.text();
-    if (raw.length > MAX_RESPONSE) throw new BrokerError(res.status, "response_too_large", `${raw.length} bytes`);
+    let raw: string;
+    try { raw = await readCapped(res); } catch (e) {
+      if (e instanceof ResponseTooLarge) throw new BrokerError(res.status, "response_too_large", e.message);
+      throw e;
+    }
     let json: unknown;
     try { json = raw ? JSON.parse(raw) : null; } catch { throw new BrokerError(res.status, "bad_json", "the broker didn't return JSON"); }
     if (res.status < 200 || res.status > 299) {

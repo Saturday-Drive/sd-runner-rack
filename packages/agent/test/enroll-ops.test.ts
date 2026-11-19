@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FetchLike } from "../src/broker.ts";
-import { BrokerClient, BrokerError } from "../src/broker.ts";
+import { BrokerClient, BrokerError, MAX_RESPONSE, ResponseTooLarge, readCapped } from "../src/broker.ts";
 import { Docker } from "../src/docker.ts";
 import { EnrollRefused, enroll, enrollHostProblems, githubDeviceFlow, type EnrollDeps, type EnrollProbes } from "../src/enroll.ts";
 import type { InstallCtx } from "../src/install/ctx.ts";
@@ -221,3 +221,37 @@ test("S7: with no probes passed, enroll reads the real process (this test runner
   delete d.probes;
   await assert.rejects(enroll(d, INPUT), EnrollRefused);
 }));
+
+/** An endless streamed body (64 KiB chunks of "a"), recording how much was pulled and whether it was cancelled. */
+function endlessBody() {
+  const seen = { pulled: 0, cancelled: false };
+  const chunk = new Uint8Array(64 * 1024).fill(0x61);
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) { seen.pulled += chunk.byteLength; c.enqueue(chunk); },
+    cancel() { seen.cancelled = true; },
+  });
+  return { body, seen };
+}
+
+test("a huge streamed response is cut off at MAX_RESPONSE, never read whole (broker and device flow)", async () => {
+  const key = await import("@sdrr/shared").then((s) => s.generateMachineKey());
+  // The broker: a real Response over an endless stream.
+  const b1 = endlessBody();
+  const broker = new BrokerClient({ baseUrl: "https://broker.example.org", fetch: async () => new Response(b1.body, { status: 200 }) as never, identity: { machineId: "abcdefghij", privateKey: key.privateKey } });
+  await assert.rejects(broker.heartbeat({ healthy: true, isolation: "ok", detail: "", runner_version: "2.338.2", flavors: [] }),
+    (e: unknown) => e instanceof BrokerError && e.code === "response_too_large");
+  assert.ok(b1.seen.cancelled, "the stream is cancelled");
+  assert.ok(b1.seen.pulled <= MAX_RESPONSE + 3 * 64 * 1024, `read ${b1.seen.pulled} bytes`);
+  // GitHub's device flow, the same.
+  const b2 = endlessBody();
+  await assert.rejects(githubDeviceFlow("Iv1.x", async () => ({ status: 200, text: async () => assert.fail("never text()"), body: b2.body }), () => undefined, async () => undefined), ResponseTooLarge);
+  assert.ok(b2.seen.cancelled && b2.seen.pulled <= MAX_RESPONSE + 3 * 64 * 1024);
+  // Exactly at the cap is fine; one byte over isn't.
+  const at = new Response("x".repeat(MAX_RESPONSE));
+  assert.equal((await readCapped(at)).length, MAX_RESPONSE);
+  await assert.rejects(readCapped(new Response("x".repeat(MAX_RESPONSE + 1))), ResponseTooLarge);
+  // A stand-in without a stream (tests): text(), length checked.
+  await assert.rejects(readCapped({ text: async () => "x".repeat(MAX_RESPONSE + 1) }), ResponseTooLarge);
+  // Multi-byte text is counted in bytes, and decoded whole across chunk boundaries.
+  assert.equal(await readCapped(new Response("é".repeat(1000))), "é".repeat(1000));
+});
