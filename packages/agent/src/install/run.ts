@@ -51,8 +51,11 @@ async function undoOne(ctx: InstallCtx, a: UndoAction): Promise<void> {
   switch (a.op) {
     case "rm": fsx.rm(ctx, a.path); return;
     case "rm-tree": {
-      // Only trees enroll creates: never "/", a top-level dir, or a home.
-      if (!/^\/(etc\/sd-runner-rack|var\/lib\/sdrr|opt\/sdrr|run\/sdrr|run\/sdrr-status)(\/|$)/.test(a.path)) throw new Error(`refusing to remove ${a.path}: not an sdrr path`);
+      // Only trees enroll creates: never "/", a top-level dir, or a home. And
+      // only a plain path: a "..", "." or empty segment could climb out of
+      // the prefix (/opt/sdrr/../../home) and pass the check.
+      const plain = a.path.split("/").slice(1).every((s) => s !== "" && s !== "." && s !== "..");
+      if (!plain || !/^\/(etc\/sd-runner-rack|var\/lib\/sdrr|opt\/sdrr|run\/sdrr|run\/sdrr-status)(\/|$)/.test(a.path)) throw new Error(`refusing to remove ${a.path}: not an sdrr path`);
       fsx.rmTree(ctx, a.path);
       return;
     }

@@ -542,6 +542,23 @@ test("remove refuses to delete anything outside sdrr's own paths, even from a ta
   assert.ok(readdirSync(join(root, "home")).includes("nico"));
 }));
 
+test("remove refuses an rm-tree path that climbs out of an sdrr prefix with '..' (or has '.' / empty segments)", () => withTmp(async (root) => {
+  seedHost(root);
+  mkdirSync(join(root, "etc/sd-runner-rack"), { recursive: true });
+  mkdirSync(join(root, "opt/sdrr/agent/x"), { recursive: true });
+  const evil = ["/opt/sdrr/../../home", "/opt/sdrr/..", "/var/lib/sdrr/../../../home/nico", "/etc/sd-runner-rack/./../../home", "/opt/sdrr//../home", "/run/sdrr/x/.."];
+  writeFileSync(join(root, MANIFEST), JSON.stringify({ schema: 1, tool: "sdrr", created_at: "x", entries: evil.map((path, i) => ({ step: `evil${i}`, title: "evil", at: "x", undo: [{ op: "rm-tree", path }] })) }));
+  const r = await removeAll(ctxFor(root, state()), MANIFEST);
+  assert.equal(r.errors.length, evil.length);
+  for (const p of evil) assert.ok(r.errors.some((e) => e.includes(`refusing to remove ${p}: not an sdrr path`)), p);
+  assert.ok(readdirSync(join(root, "home")).includes("nico"), "the home is still there");
+  assert.ok(existsSync(join(root, "opt/sdrr/agent/x")), "so is /opt/sdrr");
+  // A plain sdrr path still goes.
+  writeFileSync(join(root, MANIFEST), JSON.stringify({ schema: 1, tool: "sdrr", created_at: "x", entries: [{ step: "ok", title: "ok", at: "x", undo: [{ op: "rm-tree", path: "/opt/sdrr/agent/x" }] }] }));
+  assert.deepEqual((await removeAll(ctxFor(root, state()), MANIFEST)).errors, []);
+  assert.ok(!existsSync(join(root, "opt/sdrr/agent/x")));
+}));
+
 test("S6: an engine that comes up with runc as default (or without the rack runtime) stops enroll; remove still undoes all of it", () => withTmp(async (root) => {
   for (const info of ['{"runsc":{},"runc":{}}\t"runc"\n', '{"runc":{}}\t"runc"\n', '{"runc":{},"runsc":{}}\t"kata-qemu"\n']) {
     seedHost(root);
