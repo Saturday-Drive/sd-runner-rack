@@ -19,7 +19,19 @@ export interface RunnerGroupConfig {
   allows_public_repositories: false;
   /** `owner/name`, all in the Saturday-Drive org, all private (checked by the watchdog live). */
   repositories: string[];
+  /**
+   * Optional (THREAT-MODEL rule 3): when present, the group must be
+   * restricted to exactly these workflow refs
+   * (`Saturday-Drive/<repo>/.github/workflows/<file>.yml@<ref>`), and the
+   * watchdog pauses minting on any difference. Absent = not checked.
+   */
+  restricted_workflows?: string[];
 }
+
+const workflowRef = str({
+  min: 3, max: 300,
+  pattern: new RegExp(`^${ORG}/[A-Za-z0-9._-]{1,100}/\\.github/workflows/[A-Za-z0-9._-]{1,100}\\.ya?ml@[A-Za-z0-9._/-]{1,150}$`),
+});
 
 const repoName = str({ min: 3, max: 140, pattern: new RegExp(`^${ORG}/[A-Za-z0-9._-]{1,100}$`) });
 
@@ -31,8 +43,9 @@ const shape: Validator<RunnerGroupConfig> = objectWithOptional(
     visibility: literal("selected"),
     allows_public_repositories: literal(false),
     repositories: array(repoName, { max: 500, unique: true }),
+    restricted_workflows: array(workflowRef, { min: 1, max: 100, unique: true }),
   },
-  ["$comment"],
+  ["$comment", "restricted_workflows"],
 ) as Validator<RunnerGroupConfig>;
 
 export function validateRunnerGroupConfig(v: unknown): Result<RunnerGroupConfig> {
@@ -41,6 +54,11 @@ export function validateRunnerGroupConfig(v: unknown): Result<RunnerGroupConfig>
   // Case-insensitive uniqueness: GitHub repo names aren't case-sensitive.
   const lower = r.value.repositories.map((x) => x.toLowerCase());
   if (new Set(lower).size !== lower.length) return err("repositories: duplicate (case-insensitive)");
+  // A restricted workflow must live in one of the group's repositories.
+  for (const w of r.value.restricted_workflows ?? []) {
+    const repo = w.split("/.github/")[0]!.toLowerCase();
+    if (!lower.includes(repo)) return err(`restricted_workflows: ${w} is not in a listed repository`);
+  }
   return ok(r.value);
 }
 
