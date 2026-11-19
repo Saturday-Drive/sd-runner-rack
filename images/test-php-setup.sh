@@ -63,6 +63,7 @@ cat > "$T/path/dpkg-query" <<'EOF'
 #!/usr/bin/env bash
 # -W -f FORMAT [pkg]: answers from $FAKE_DPKG ("pkg version" lines).
 fmt="$3"; pkg="${4:-}"
+[ -z "$pkg" ] && [ -n "${FAKE_DPKG_LIST_FAILS:-}" ] && exit 2
 if [ -n "$pkg" ]; then
 	ver="$(awk -v p="$pkg" '$1 == p { print $2 }' "$FAKE_DPKG")"; [ -n "$ver" ] || exit 1
 	printf '%s' "$ver"; exit 0
@@ -186,6 +187,8 @@ expect_fail "verify: default not installed" "php8.3-cli is not installed" verify
 cp "$T/dpkg.good" "$T/sys/dpkg"
 expect_fail "verify: no allowlist" "apt preferences" env PATH="$T/path:$PATH" SDRR_PHP_BIN="$T/sys/bin" SDRR_PHP_ETC="$T/sys/etc" SDRR_PHP_OPT="$T/sys/opt" \
 	SDRR_PHP_PREF="$T/none.pref" FAKE_DPKG="$T/sys/dpkg" bash "$SCRIPT" verify "$DEFAULT" "${VERSIONS[@]}"
+# dpkg-query failing on the full listing must not pass the origin check vacuously.
+expect_fail "verify: dpkg-query listing fails" "dpkg-query failed" with FAKE_DPKG_LIST_FAILS=1 verify
 expect_ok "verify: clean again after the negative cases" verify
 
 # --- arguments

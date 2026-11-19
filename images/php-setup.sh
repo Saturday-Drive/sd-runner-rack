@@ -110,12 +110,17 @@ verify() {
 	# pref file's allowlist, and the default version's PHP must be Ubuntu's.
 	allowed="$(allowed_from_ppa)"
 	[ -n "$allowed" ] || problems+=("no allowlist in $PREF")
+	# Listed first, so a failing dpkg-query fails the check instead of leaving
+	# the loop below nothing to look at.
+	local listing
+	listing="$(dpkg-query -W -f '${Package} ${Version}\n')" || problems+=("dpkg-query failed: can't check package origins")
+	[ -n "$listing" ] || problems+=("dpkg-query listed no packages")
 	while read -r pkg ver; do
 		[ -n "$pkg" ] || continue
 		case "$ver" in *"$PPA_MARK"*)
 			grep -qxF "$pkg" <<<"$allowed" || problems+=("$pkg $ver came from the PPA but isn't in its allowlist")
 		esac
-	done < <(dpkg-query -W -f '${Package} ${Version}\n')
+	done <<<"$listing"
 	ver="$(dpkg-query -W -f '${Version}' "php$default-cli" 2>/dev/null || true)"
 	case "$ver" in
 		"") problems+=("php$default-cli is not installed") ;;
