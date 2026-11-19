@@ -92,9 +92,31 @@ fi
 img="${PREFIX}php:dev"
 if docker image inspect "$img" >/dev/null 2>&1; then
 	check_exact "php: php 8.3" "$img" 'php -r "echo PHP_MAJOR_VERSION, \".\", PHP_MINOR_VERSION;"' '8.3'
-	check "php: extensions" "$img" 'php -m | tr "\n" " "' 'mbstring'
-	check_exact "php: xdebug off by default" "$img" 'php -m | grep -ci xdebug || true' '0'
 	check "php: composer" "$img" 'composer --version 2>/dev/null' 'Composer version 2.11.2'
+	# Written out by hand so this checks the image independently of the
+	# Dockerfile (packages/mirrors/test/flavors-dockerfiles.test.ts keeps the two equal).
+	php_versions='8.0 8.1 8.2 8.3 8.4 8.5'
+	check_exact "php: version record" "$img" 'tr "\n" " " < /opt/php/versions' "$php_versions "
+	label="$(docker image inspect "$img" --format '{{index .Config.Labels "org.saturdaydrive.sdrr.php-versions"}}')"
+	[ "$label" = "$php_versions" ] && ok || bad "php: php-versions label '$label'"
+	for v in $php_versions; do
+		p="/opt/php/$v/bin/php"
+		check_exact "php $v: version" "$img" "$p -r 'echo PHP_MAJOR_VERSION, \".\", PHP_MINOR_VERSION;'" "$v"
+		# Every required extension, each on its own line of php -m.
+		check_exact "php $v: extensions" "$img" "$p -m | tr A-Z a-z > /tmp/m; for e in mbstring xml dom curl zip gd intl sodium mysqli pdo_mysql bcmath sqlite3; do grep -qxF \$e /tmp/m || echo missing \$e; done; echo done" 'done'
+		check_exact "php $v: xdebug and pcov off by default" "$img" "$p -m | grep -ciE '^(xdebug|pcov)\$' || true" '0'
+		check_exact "php $v: no coverage without the switch" "$img" "$p -d xdebug.mode=coverage -r 'echo extension_loaded(\"xdebug\") ? \"on\" : \"off\";'" 'off'
+		check_exact "php $v: Xdebug coverage switch" "$img" "$p -d zend_extension=xdebug.so -d xdebug.mode=coverage -r 'echo ini_get(\"xdebug.mode\"), \" \", function_exists(\"xdebug_start_code_coverage\") ? \"ok\" : \"no\";'" 'coverage ok'
+		check_exact "php $v: pcov switch" "$img" "$p -d extension=pcov.so -d pcov.enabled=1 -r 'echo ini_get(\"pcov.enabled\"), \" \", function_exists(\"pcov\\\\start\") ? \"ok\" : \"no\";'" '1 ok'
+		# Picking a version by PATH, as a workflow does; Composer runs on it.
+		check_exact "php $v: chosen by PATH, composer on it" "$img" "PATH=/opt/php/$v/bin:\$PATH; php -r 'echo PHP_MAJOR_VERSION, \".\", PHP_MINOR_VERSION;'; echo; composer --version 2>&1 | grep -o 'PHP version $v' | head -1" "$v"$'\n'"PHP version $v"
+	done
+	check_exact "php: package record has exact PPA versions" "$img" 'grep -c "^php8\.0-cli	.*deb\.sury\.org" /opt/php/packages.txt' '1'
+	check_exact "php: Ubuntu PHP 8.3" "$img" 'grep "^php8\.3-cli	" /opt/php/packages.txt | grep -c sury || true' '0'
+	check "php: wp-cli" "$img" 'wp --version 2>&1' 'WP-CLI 2.12.0'
+	check_exact "php: tools" "$img" 'for c in git jq zip unzip rsync svn; do command -v $c >/dev/null || echo missing $c; done; echo done' 'done'
+	# The JS unit tests: Node 22 from the node flavor's pinned fetch, yarn 1 offline.
+	check_exact "php: node 22 and yarn 1 offline" "$img" 'mkdir -p /tmp/y && cd /tmp/y && echo "{\"packageManager\":\"yarn@1.22.22\"}" > package.json && PATH=/opt/node22/bin:$PATH && node --version && yarn --version' $'v22.23.5\n1.22.22'
 fi
 
 echo "passed $pass, failed $fail, skipped images $skipped"

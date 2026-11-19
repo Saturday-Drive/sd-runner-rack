@@ -14,6 +14,6 @@ Review target: `$ARGUMENTS` (empty = working tree: `git status --porcelain`, `gi
 4. Also run the checks for what changed (the `sdrr-code` skill lists them per area) and report their real output:
    - always: `node --test .claude/tests/*.test.ts` and `node .claude/scripts/check-docs.ts`
    - any workspace code: `npm run typecheck` and `npm test` (or `npm test -w <workspace>` for a narrow change, plus `node --test test/e2e/*.test.ts` if the agent, CLI, broker or shared changed)
-   - `setup.sh`: `bash test-setup.sh` · `images/`: `bash images/test-fetch-toolchains.sh`, `bash images/test-check-lib.sh`, `bash images/test-update-runner.sh` · `bench/`: `node --test bench/tests/*.test.ts`
+   - `setup.sh`: `bash test-setup.sh` · `images/`: `bash images/test-fetch-toolchains.sh`, `bash images/test-check-lib.sh`, `bash images/test-update-runner.sh`, `bash images/test-php-setup.sh` · `bench/`: `node --test bench/tests/*.test.ts`
 5. Check the change shipped tests: new behaviour and every fix has a test (a fix's test fails without it), and every guard has a negative case.
 6. Output one report: **Blocking** · **Should fix** · **Notes** · **Checks run** (with pass/fail). Each finding: `file:line`, failure scenario, rule, remedy. Don't fix anything unless Nico asks.
