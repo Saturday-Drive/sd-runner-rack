@@ -57,7 +57,7 @@ const safe = (s: unknown, max = 300) => printable(String(s), max);
 
 /** Commands that change the machine need root. Refused (exit 3) before anything is read or changed. */
 function requireRoot(m: Machine, cmd: string): void {
-  if (m.uid() !== 0) throw new GuardRefused(`sdrr ${cmd} changes this machine's rack setup: run it as root (sudo npx sdrr ${cmd})`);
+  if (m.uid() !== 0) throw new GuardRefused(`sdrr ${cmd} changes this machine's rack setup: run it as root, through the installed copy (./setup.sh asks for sudo itself; sudo sdrr-setup ${cmd} is the same), never sudo with a CLI from a clone`);
 }
 
 /**
@@ -68,10 +68,10 @@ function requireRoot(m: Machine, cmd: string): void {
  */
 async function enrolledConfig(m: Machine): Promise<LoadedConfig> {
   const path = at(m, CONFIG_FILE);
-  if (!existsSync(path)) throw new Error(`this machine isn't enrolled (no ${CONFIG_FILE}): run sudo ./setup.sh first`);
+  if (!existsSync(path)) throw new Error(`this machine isn't enrolled (no ${CONFIG_FILE}): run ./setup.sh first`);
   const manifest = loadManifest(m.paths.manifestFile);
   const rack = manifest ? installedRackFile(manifest) : null;
-  if (!rack) throw new Error("this machine's agent code isn't recorded in the install manifest: run sudo ./setup.sh again");
+  if (!rack) throw new Error("this machine's agent code isn't recorded in the install manifest: run ./setup.sh again");
   return await loadAgentConfig({ localFile: path, rackFile: at(m, rack) });
 }
 
@@ -185,7 +185,7 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
       io.out(`This sets up the machine for the rack (runtime ${c.runtime}, ${c.slots} slot${c.slots > 1 ? "s" : ""}, rack config version ${built.value.rack.version}, broker ${c.broker_url}):\n`);
       plan.forEach((s, i) => io.out(`  ${i + 1}. ${s.title}\n`));
       io.out("Then it runs the full isolation self-test, creates this machine's key, and asks you to sign in to GitHub.\n");
-      io.out("Everything is recorded; sudo ./setup.sh remove undoes all of it.\n");
+      io.out("Everything is recorded; ./setup.sh remove undoes all of it.\n");
       // One confirmation, and only the word itself: there is no --yes (rule 6).
       const answer = await m.ask("Install all of this and enroll this machine? Type yes to continue: ");
       return answer !== null && /^\s*yes\s*$/i.test(answer);
@@ -204,7 +204,7 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
     // Something may already be installed: say how to undo it (unless the message already does).
     const msg = String((e as Error).message ?? e);
     if (existsSync(at(m, MANIFEST)) && !/(sdrr|setup\.sh) remove/.test(msg)) {
-      (e as Error).message = `${msg}\nSome of it was already installed. Undo all of it with: sudo ./setup.sh remove`;
+      (e as Error).message = `${msg}\nSome of it was already installed. Undo all of it with: ./setup.sh remove`;
     }
     throw e;
   }
@@ -221,7 +221,7 @@ export function enrollSummary(r: { machine_id: string; owner: string; group: str
     `  group:       ${r.group}`,
     `  status:      waiting for a ${ADMIN_TEAM} approval (it gets no job before that)`,
     "Check it:  ./setup.sh status",
-    "Undo it:   sudo ./setup.sh remove", "",
+    "Undo it:   ./setup.sh remove", "",
   ].join("\n");
 }
 
@@ -230,13 +230,13 @@ export function enrollSummary(r: { machine_id: string; owner: string; group: str
 const APPROVAL: Record<string, string> = { approved: "approved", pending: "pending approval", unhealthy: "approved, reported unhealthy", revoked: "REVOKED" };
 
 export function formatStatus(r: { enrolled: boolean; paused: boolean; agent: AgentStatus | null; problems: string[] }, fileState: "ok" | "missing" | "invalid"): string {
-  if (!r.enrolled) return "sdrr status: this machine isn't enrolled. To add it: sudo ./setup.sh";
+  if (!r.enrolled) return "sdrr status: this machine isn't enrolled. To add it: ./setup.sh";
   const out: string[] = [];
   const a = r.agent;
   if (!a) {
     out.push("sdrr status: enrolled, but the agent hasn't reported yet" + (fileState === "invalid" ? " (its status file is INVALID: not shown)" : "") +
       `. The network side writes it: systemctl status ${NET_UNIT} ${AGENT_UNIT}`);
-    if (r.paused) out.push("  paused: yes (sudo ./setup.sh resume)");
+    if (r.paused) out.push("  paused: yes (./setup.sh resume)");
     return out.join("\n");
   }
   out.push(`sdrr status: machine ${a.machine_id}`);
@@ -286,7 +286,7 @@ export async function pauseCmd(rest: string[], sys: Sys, io: Out, help: string):
   requireRoot(sys.machine, "pause");
   requireEnrolled(sys.machine, "pause");
   pauseMachine(sys.machine.paths);
-  io.out("Paused: the agent finishes the current job, then asks for no more. Resume with: sudo npx sdrr resume\n");
+  io.out("Paused: the agent finishes the current job, then asks for no more. Resume with: ./setup.sh resume\n");
   return EXIT_OK;
 }
 
@@ -350,12 +350,12 @@ export async function removeCmd(rest: string[], sys: Sys, io: Out, help: string)
   io.out(`Undid ${r.undone} recorded change${r.undone === 1 ? "" : "s"}.\n`);
   if (r.rulesKept) {
     // Fail closed: a job may still run, so the LAN stays blocked.
-    problems.push(`the isolation rules were KEPT, with everything installed before them, because a job might still be running:\n      ${r.rulesKept.map((p) => safe(p)).join("\n      ")}\n    Once that's fixed, run sudo npx sdrr remove again`);
+    problems.push(`the isolation rules were KEPT, with everything installed before them, because a job might still be running:\n      ${r.rulesKept.map((p) => safe(p)).join("\n      ")}\n    Once that's fixed, run ./setup.sh remove again`);
   }
   for (const e of r.errors) if (!r.rulesKept?.some((p) => e.endsWith(p))) problems.push(`couldn't undo: ${safe(e)}`);
   if (problems.length) {
     io.err(`sdrr remove: not everything was undone:\n  - ${problems.join("\n  - ")}\n` +
-      (r.errors.length ? "The manifest is kept: fix the cause and run sudo npx sdrr remove again.\n" : ""));
+      (r.errors.length ? "The manifest is kept: fix the cause and run ./setup.sh remove again.\n" : ""));
     return EXIT_PROBLEM;
   }
   io.out(`Everything sdrr enroll installed is removed, the ${NET_USER} user and both services included. npx sdrr doctor should show nothing left behind.\n`);
@@ -397,7 +397,7 @@ export async function cacheCmd(rest: string[], sys: Sys, io: Out, help: string):
   const rules = await checkRules(m.exec, spec);
   if (!rules.ok) {
     throw new GuardRefused(`the isolation rules aren't loaded as generated, so no mirror is (re)started:\n  - ${rules.problems.map((p) => safe(p)).join("\n  - ")}\n` +
-      "Nothing was purged. Check with sudo npx sdrr isolate --test (the agent re-applies the rules before its next job)");
+      "Nothing was purged. Check with ./setup.sh test (the agent re-applies the rules before its next job)");
   }
   // The same purge the agent's quota watchdog uses: each mirror's container
   // and its data volume (sdrr-mirror-<name>-data) go, and the mirrors that
@@ -461,7 +461,7 @@ export async function updateCmd(rest: string[], sys: Sys, io: Out, help: string)
   if (!built.ok) { io.err(`sdrr update: ${safe(built.error, 500)}\nNothing was changed.\n`); return EXIT_PROBLEM; }
   const c = built.value.config;
   const changed = (what: string, a: string, b: string) => {
-    throw new GuardRefused(`the rack's ${what} changed (${a} -> ${b}): the rack engine was built for the old one. Nothing was changed. Run sudo ./setup.sh remove, then sudo ./setup.sh`);
+    throw new GuardRefused(`the rack's ${what} changed (${a} -> ${b}): the rack engine was built for the old one. Nothing was changed. Run ./setup.sh remove, then ./setup.sh`);
   };
   if (c.runtime !== before.config.runtime) changed("runtime", before.config.runtime, c.runtime);
   for (const k of ["job_subnet", "svc_subnet"] as const) if (c.network[k] !== before.config.network[k]) changed(`network ${k}`, before.config.network[k], c.network[k]);

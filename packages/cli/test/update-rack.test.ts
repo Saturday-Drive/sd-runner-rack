@@ -87,7 +87,7 @@ test("update: refusals (negative cases): not root, not enrolled, unpublished rac
   const dir = installedDir(root);
   const cases: Array<[string, string, number, RegExp]> = [
     ["unpublished", JSON.stringify({ rack_config_version: 0 }), EXIT.problem, /isn't published yet[\s\S]*Nothing was changed/],
-    ["runtime changed", rackSettings({ rack_config_version: 4, runtime: "kata-qemu" }), EXIT.refused, /runtime changed \(gvisor -> kata-qemu\)[\s\S]*remove, then sudo \.\/setup\.sh/],
+    ["runtime changed", rackSettings({ rack_config_version: 4, runtime: "kata-qemu" }), EXIT.refused, /runtime changed \(gvisor -> kata-qemu\)[\s\S]*remove, then \.\/setup\.sh/],
     ["network changed", rackSettings({ rack_config_version: 4, network: { job_subnet: "10.215.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9", "1.1.1.2"], wan4: ["203.0.113.99"] } }), EXIT.refused, /network job_subnet changed/],
     ["foreign resolver", rackSettings({ rack_config_version: 4, network: { job_subnet: "10.213.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["8.8.8.8"], wan4: [] } }), EXIT.problem, /resolvers may only be/],
   ];

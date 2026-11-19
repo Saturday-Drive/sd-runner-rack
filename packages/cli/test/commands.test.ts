@@ -96,7 +96,7 @@ test("enroll: doctor, plan, confirm, install, full self-test, key, device flow, 
   assert.match(r.out, /Self-test: PASS\n {2}PASS {2}isolation rules loaded exactly as generated\n {2}PASS {2}tcp:/);
   assert.doesNotMatch(r.out, /^ {2}FAIL/m);
   // The summary: who, what, what happens next, how to check and undo.
-  assert.match(r.out, /machine id: +abcdefghij\n {2}owner: +nico\n {2}labels: +self-hosted, sd-rack, linux[^\n]*\n {2}slots: +1\n[\s\S]*waiting for a runner-rack-admins approval[\s\S]*Check it: +\.\/setup\.sh status\nUndo it: +sudo \.\/setup\.sh remove/);
+  assert.match(r.out, /machine id: +abcdefghij\n {2}owner: +nico\n {2}labels: +self-hosted, sd-rack, linux[^\n]*\n {2}slots: +1\n[\s\S]*waiting for a runner-rack-admins approval[\s\S]*Check it: +\.\/setup\.sh status\nUndo it: +\.\/setup\.sh remove/);
   const m = loadManifest(join(root, MANIFEST))!;
   assert.deepEqual(m.entries.map((e) => e.step), ["user", "dirs", "engine", "probe", "agent-code", "machine-key", "agent"]);
   assert.equal(statSync(join(root, KEY)).mode & 0o777, 0o600);
@@ -196,7 +196,7 @@ test("enroll: the broker refusing the person (not an org member) is exit 1 and s
   const web = scriptedWeb({ finish: { status: 403, body: { error: "forbidden", message: "not an active member of Saturday-Drive" } } });
   const r = await run(["enroll"], root, { fetch: web.fetch });
   assert.equal(r.code, EXIT.problem);
-  assert.match(r.err, /broker 403 forbidden: not an active member[\s\S]*Undo all of it with: sudo \.\/setup\.sh remove/);
+  assert.match(r.err, /broker 403 forbidden: not an active member[\s\S]*Undo all of it with: \.\/setup\.sh remove/);
   assert.ok(!loadManifest(join(root, MANIFEST))!.entries.some((e) => e.step === "agent"), "the agent is never installed");
 }));
 
@@ -240,7 +240,7 @@ test("pause / resume: root only, enrolled only (never creates the config dir), f
   for (const cmd of ["pause", "resume"]) {
     const r = await run([cmd], root, { uid: () => 1000 });
     assert.equal(r.code, EXIT.refused, cmd);
-    assert.match(r.err, new RegExp(`run it as root \\(sudo npx sdrr ${cmd}\\)`));
+    assert.match(r.err, new RegExp(`run it as root, through the installed copy \\(\\./setup\\.sh asks for sudo itself; sudo sdrr-setup ${cmd} is the same\\), never sudo with a CLI from a clone`));
     const n = await run([cmd], root);
     assert.equal(n.code, EXIT.problem);
     assert.match(n.err, /isn't enrolled/);
@@ -312,7 +312,7 @@ test("remove: a container still in the rack's containerd namespace -> the rules 
   assert.equal((await run(["enroll"], root, o)).code, EXIT.ok);
   const r = await run(["remove"], root, { ...o, extraExec: (c) => (c.cmd === "ctr" ? { stdout: "4f2a9c0d1e\n" } : undefined) });
   assert.equal(r.code, EXIT.problem);
-  assert.match(r.err, /the isolation rules were KEPT, with everything installed before them, because a job might still be running:\s+1 container\(s\) still exist in the rack's containerd namespace sdrr \(4f2a9c0d1e\)[\s\S]*run sudo npx sdrr remove again/);
+  assert.match(r.err, /the isolation rules were KEPT, with everything installed before them, because a job might still be running:\s+1 container\(s\) still exist in the rack's containerd namespace sdrr \(4f2a9c0d1e\)[\s\S]*run \.\/setup\.sh remove again/);
   assert.ok(!r.m.exec.calls.some((c) => c.cmd === "systemctl" && c.args.join(" ") === "disable --now sdrr-nft.service"), "the rules' unit is never stopped");
   assert.ok(!r.m.exec.calls.some((c) => c.cmd === "sysctl" && c.args[0] === "-w"), "forwarding is left as it is");
   assert.ok(existsSync(join(root, "etc/sd-runner-rack/sdrr.nft")) && existsSync(join(root, MANIFEST)));

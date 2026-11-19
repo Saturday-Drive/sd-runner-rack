@@ -307,7 +307,7 @@ test("e2e negative: an outsider's device-flow token -> enroll fails, never regis
   w.gh.deviceFlow.token = "tok-outsider";
   const e = await sdrr(["enroll"], root, ROOT_OPTS(fetch));
   assert.equal(e.code, 1);
-  assert.match(e.err, /broker 403 forbidden: not an active member of Saturday-Drive[\s\S]*sudo \.\/setup\.sh remove/);
+  assert.match(e.err, /broker 403 forbidden: not an active member of Saturday-Drive[\s\S]*\.\/setup\.sh remove/);
   assert.ok(!brokerCalls.includes("POST /jit"));
   const listed = await w.req("GET", "/machines", { headers: { authorization: "Bearer tok-admin" } });
   assert.deepEqual(((await listed.json()) as { machines: unknown[] }).machines, [], "no machine record at the broker");

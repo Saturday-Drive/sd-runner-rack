@@ -84,7 +84,7 @@ export interface BuildOptions {
 export function buildAgent(loaded: LoadedConfig, paths: AgentPaths, o: BuildOptions): Agent {
   const c = loaded.config;
   const machineId = loaded.local.machine_id;
-  if (!machineId) throw new Error("agent.json has no machine_id: this machine isn't registered with the broker (run sudo ./setup.sh)");
+  if (!machineId) throw new Error("agent.json has no machine_id: this machine isn't registered with the broker (run ./setup.sh)");
   const exec = o.exec ?? realExec;
   const log = o.log ?? ((m: string) => logSink.write(`${printable(m, 2000)}\n`));
   const docker = new Docker(exec);
@@ -134,7 +134,7 @@ export function buildAgent(loaded: LoadedConfig, paths: AgentPaths, o: BuildOpti
 export function netGroup(read: (p: string) => string | null = (p) => { try { return readFileSync(p, "utf8"); } catch { return null; } }): number {
   const passwd = read("/etc/passwd") ?? "", group = read("/etc/group") ?? "";
   const problems = accountProblems({ passwd, group, shadow: read("/etc/shadow") });
-  if (problems.length) throw new Error(`the ${NET_USER} account isn't the locked system user the net process must run as: ${problems.join("; ")}. Re-run sudo ./setup.sh`);
+  if (problems.length) throw new Error(`the ${NET_USER} account isn't the locked system user the net process must run as: ${problems.join("; ")}. Re-run ./setup.sh`);
   return groupEntry(group, NET_USER)!.gid;
 }
 
@@ -142,7 +142,7 @@ export async function main(paths = defaultPaths()): Promise<number> {
   if (process.getuid?.() !== 0) { process.stderr.write("sdrr-agent must run as root (it's started by sdrr-agent.service)\n"); return 1; }
   const loaded = await loadAgentConfig();
   const { machine_id: machineId, machine_public_key: publicKey } = loaded.local;
-  if (!machineId || !publicKey) throw new Error("agent.json has no machine id or public key: this machine isn't registered (run sudo ./setup.sh)");
+  if (!machineId || !publicKey) throw new Error("agent.json has no machine id or public key: this machine isn't registered (run ./setup.sh)");
   const gid = netGroup();
   const log = (m: string) => logSink.write(`${printable(m, 2000)}\n`);
   const link = new NetLink({ socketPath: IPC_SOCKET, machineId, publicKey, gid, log });
