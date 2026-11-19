@@ -282,6 +282,11 @@ C2="$(mk_clone gitfile)"; mv "$C2/.git" "$T/cl/gitfile/elsewhere.git"; echo "git
 expect ".git is a file (worktree)" 3 "isn't a directory \(a worktree or submodule checkout\)" "$RC" "REPO=$C2; check_clone"
 C3="$(mk_clone alt)"; mkdir -p "$C3/.git/objects/info"; echo /srv/other/objects >"$C3/.git/objects/info/alternates"
 expect "borrowed objects" 3 "borrows objects from another repository" "$RC" "REPO=$C3; check_clone"
+# .git/objects as a symlink into a directory others can write; a commondir pointing elsewhere.
+C8="$(mk_clone objlink)"; mv "$C8/.git/objects" "$T/cl/objlink/shared-objects"; ln -s "$T/cl/objlink/shared-objects" "$C8/.git/objects"
+expect "symlink in .git" 3 "\.git/objects \(in the clone's \.git\) is a symlink" "$RC" "REPO=$C8; check_clone"
+C9="$(mk_clone commondir)"; echo ../../elsewhere >"$C9/.git/commondir"
+expect "commondir in .git" 3 "takes its objects and refs from another directory \(commondir\)" "$RC" "REPO=$C9; check_clone"
 
 # ---------------------------------------------------------------- nothing hidden from git status (real git)
 
@@ -350,6 +355,23 @@ for k in link hard abs fifo; do
 	[ -z "$(ls -A "$RK/opt/sdrr/src")" ] && ok || bad "crafted archive ($k) left: $(ls -A "$RK/opt/sdrr/src")"
 done
 [ "$(readlink "$T/craft/link/evil")" = /etc/passwd ] && ok || bad "craft fixture"
+# A .git directory inside the archive (git trees can't hold one, so the tree check alone wouldn't see it).
+mkdir -p "$T/craft/dotgit/packages/x/.git"; echo '[core]' >"$T/craft/dotgit/packages/x/.git/config"; tar -cf "$T/craft/dotgit.tar" -C "$T/craft/dotgit" .
+expect "crafted archive (.git inside) refused" 3 "holds something other than plain files.*packages/x/\.git" "$(new_root craft-dotgit)" "$(fake_archive "$T/craft/dotgit.tar"); make_snapshot"
+# The real archive plus an empty directory: accepted (it hashes the same) and the empty directory is gone.
+mkdir -p "$T/craft/empty"; git -C "$FIX" archive --format=tar HEAD | tar -x -C "$T/craft/empty"; mkdir "$T/craft/empty/packages/agent/stray"; tar -cf "$T/craft/empty.tar" -C "$T/craft/empty" .
+RE="$(new_root craft-empty)"
+expect "archive with an empty directory: built without it" 0 "^built$" "$RE" "$(fake_archive "$T/craft/empty.tar"); make_snapshot >/dev/null && echo built"
+[ -d "$RE/opt/sdrr/src/$FIX_HEAD/packages/agent" ] && [ ! -e "$RE/opt/sdrr/src/$FIX_HEAD/packages/agent/stray" ] && ok || bad "an empty directory from the archive was kept"
+# Attributes in the commit (text eol=crlf) make git archive write other bytes than the commit holds;
+# root's git hashes the bytes as they are (its own attributes switch normalisation off), so it's refused.
+C7="$(mk_clone eol)"; printf 'a\nb\n' >"$C7/packages/agent/notes.txt"; echo '*.txt text eol=crlf' >"$C7/.gitattributes"
+"${G[@]}" -C "$C7" add -A; "${G[@]}" -C "$C7" commit -qm eol
+expect "attribute-normalised archive refused" 3 "isn't exactly commit" "$(new_root snap-eol)" "REPO=$C7; make_snapshot"
+# An /opt/sdrr/src others can write: refused before root writes anything into it.
+RW="$(new_root snap-writable-base)"; mkdir -p "$RW/opt/sdrr/src"; chmod 777 "$RW/opt/sdrr/src"
+expect "writable /opt/sdrr/src" 3 "/opt/sdrr/src isn't root's alone.*writable by group or others" "$RW" "make_snapshot"
+[ -z "$(ls -A "$RW/opt/sdrr/src")" ] && ok || bad "root wrote into a writable /opt/sdrr/src: $(ls -A "$RW/opt/sdrr/src")"
 
 # Root never takes code or pins from the clone: without a snapshot, code_dir refuses.
 expect "root without a snapshot: refused" 3 "root would use files from the clone" "$RSS" "export FAKE_UID=0; NODE=/bin/true; sdrr status"
@@ -456,6 +478,12 @@ reset_logs
 expect "installed copy: remove" 0 "removed /usr/local/sbin/sdrr-setup.*removed /opt/sdrr/src/$FIX_HEAD.*back as it was" "$R15" "export FAKE_UID=0; REPO=$S15; main remove"
 rm -rf "$R15/etc/sd-runner-rack"
 [ "$(snapshot "$R15" | sed "s#remove-installed-before#remove-installed#")" = "$before15" ] && ok || bad "installed remove: not as before: $(diff <(echo "$before15") <(snapshot "$R15"))"
+# The installed copy checks itself before it removes anything.
+R16="$(inst_root remove-tampered)"
+sx "$R16" "export FAKE_UID=0; cmd_install" >/dev/null 2>&1
+S16="$R16/opt/sdrr/src/$FIX_HEAD"; chmod g+w "$S16/setup.sh"; reset_logs
+expect "installed copy tampered with: remove refused" 3 "this installed copy isn't root's alone: .*setup\.sh \(in the snapshot\)" "$R16" "export FAKE_UID=0; REPO=$S16; main remove"
+[ ! -e "$T_LOG/sdrr" ] && ok || bad "a tampered copy ran sdrr: $(cat "$T_LOG/sdrr")"
 # Enrolled but Node gone: can't undo the enrollment; says how.
 R14="$(new_root half-nonode)"; mkdir -p "$R14/etc/sd-runner-rack"; echo '{}' >"$R14/etc/sd-runner-rack/install-manifest.json"
 expect "remove without Node" 1 "can't be undone without Node.*Run ./setup.sh to reinstall" "$R14" "export FAKE_UID=0; cmd_remove"

@@ -212,11 +212,17 @@ clone_problems() {
 		echo "$real/.git isn't a directory (a worktree or submodule checkout): use a plain clone"; return
 	fi
 	[ ! -e "$real/.git/objects/info/alternates" ] || echo "$real/.git borrows objects from another repository (objects/info/alternates): use a plain clone"
+	[ ! -e "$real/.git/commondir" ] && [ ! -L "$real/.git/commondir" ] || echo "$real/.git takes its objects and refs from another directory (commondir): use a plain clone"
+	# A symlink anywhere in .git (objects/, refs/, config) could lead outside the
+	# checks below, into a directory others can write: none is allowed.
+	bad="$(find "$real/.git" -type l -print -quit 2>/dev/null)" || { echo "can't read all of $real/.git"; return; }
+	[ -z "$bad" ] || { echo "$bad (in the clone's .git) is a symlink: use a plain clone"; return; }
 	# Group-writable files in .git are fine only with the owner's private group (umask 002 on Ubuntu).
 	pg=()
 	read -r _ g _ <<<"$(path_meta "$real")"
 	if private_group "$g" "$want"; then pg=(! -gid "$g"); fi
-	bad="$(find "$real/.git" -xdev \( \( ! -uid "$want" ! -uid "$ROOT_OWNER" \) -o \( ! -type l -perm -0002 \) -o \( ! -type l -perm -0020 "${pg[@]}" \) \) -print -quit 2>/dev/null || true)"
+	bad="$(find "$real/.git" \( \( ! -uid "$want" ! -uid "$ROOT_OWNER" \) -o \( ! -type l -perm -0002 \) -o \( ! -type l -perm -0020 "${pg[@]}" \) \) -print -quit 2>/dev/null)" \
+		|| { echo "can't read all of $real/.git (find failed), so it can't be checked"; return; }
 	[ -z "$bad" ] || echo "$bad (in the clone's .git) can be changed by someone other than you"
 }
 
@@ -224,7 +230,7 @@ check_clone() {
 	local p
 	p="$(clone_problems)"
 	[ -z "$p" ] || refuse "this clone isn't yours alone, so root won't take code from it:
-$(printf '%s\n' "$p" | head -n 10 | sed 's/^/      /')" \
+$(printf '%s\n' "$p" | awk 'NR <= 10 { print "      " $0 }')" \
 		"Clone the repo into a directory only you (and root) can write, e.g. under your home folder, and run ./setup.sh there."
 }
 
@@ -235,10 +241,10 @@ check_clean() {
 	local dirty hidden
 	dirty="$(git_owner status --porcelain --untracked-files=normal)" || die "git status failed in $REPO" "Is this a clone of the repo?"
 	[ -z "$dirty" ] || refuse "this clone has local changes:
-$(printf '%s\n' "$dirty" | head -n 10 | sed 's/^/      /')" \
+$(printf '%s\n' "$dirty" | awk 'NR <= 10 { print "      " $0 }')" \
 		"Setup installs exactly a commit (root runs a root-owned copy made from git's objects, never your files), so what you see must be that commit. Commit or stash them (git stash -u), then run ./setup.sh again."
 	# skip-worktree (S) and assume-unchanged (lower-case tag): git status can't see them.
-	hidden="$(git_owner ls-files -v | awk 'substr($0, 1, 1) ~ /^[a-zS]$/ && substr($0, 2, 1) == " " { print substr($0, 3) }' | head -n 10)"
+	hidden="$(git_owner ls-files -v | awk 'substr($0, 1, 1) ~ /^[a-zS]$/ && substr($0, 2, 1) == " " { if (++n <= 10) print substr($0, 3) }')"
 	[ -z "$hidden" ] || refuse "files in this clone are hidden from git status (skip-worktree or assume-unchanged):
 $(printf '%s\n' "$hidden" | sed 's/^/      /')" \
 		"They may differ from the commit. Clear the flags (git update-index --no-skip-worktree --no-assume-unchanged <file>), then run ./setup.sh again."
@@ -254,7 +260,9 @@ tree_id_of() {
 	local dir="$1" gd id
 	local g=(env -i PATH="$SAFE_PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.autocrlf=false -c core.hooksPath=/dev/null)
 	gd="$(mktemp -d)"
-	if "${g[@]}" --git-dir="$gd" init -q && "${g[@]}" --git-dir="$gd" --work-tree="$dir" add -A -f && id="$("${g[@]}" --git-dir="$gd" write-tree)"; then
+	# No attribute from the snapshot's own .gitattributes may normalise bytes (eol, ident,
+	# filters, encodings): the tree id must be of the bytes exactly as unpacked.
+	if "${g[@]}" --git-dir="$gd" init -q && printf '* -text -ident -filter -working-tree-encoding\n' >"$gd/info/attributes" && "${g[@]}" --git-dir="$gd" --work-tree="$dir" add -A -f && id="$("${g[@]}" --git-dir="$gd" write-tree)"; then
 		rm -rf -- "$gd"; printf '%s' "$id"; return 0
 	fi
 	rm -rf -- "$gd"; return 1
@@ -266,14 +274,10 @@ mkdir_recorded() {
 	mkdir -p -- "$R$1"; chmod 755 -- "$R$1"; record rmdir "$1"
 }
 
-# Why a snapshot isn't root's alone ("" = it is): the marker, the snapshot and
-# every directory above it root-owned and not group/world-writable, nothing
-# inside owned by anyone else or writable by others, and no symlink but the
-# workspace links.
-snapshot_problem() {
-	local s="$1" d o m bad
-	[ -f "$s/$SNAP_MARK" ] && [ ! -L "$s/$SNAP_MARK" ] || { echo "$s isn't a snapshot (no $SNAP_MARK)"; return; }
-	d="$s"
+# Why <dir> or a directory above it (up to / or the test root) isn't root's
+# alone ("" = it is): each a real directory, root-owned, not group/world-writable.
+root_dir_problem() {
+	local d="$1" o m
 	while :; do
 		[ -d "$d" ] && [ ! -L "$d" ] || { echo "$d isn't a directory"; return; }
 		read -r o _ m <<<"$(path_meta "$d")"
@@ -282,6 +286,18 @@ snapshot_problem() {
 		[ "$d" = / ] || [ "$d" = "${R:-/}" ] || [ "$d" = "$R" ] && break
 		d="$(dirname "$d")"
 	done
+	return 0
+}
+
+# Why a snapshot isn't root's alone ("" = it is): the marker, the snapshot and
+# every directory above it root-owned and not group/world-writable, nothing
+# inside owned by anyone else or writable by others, and no symlink but the
+# workspace links.
+snapshot_problem() {
+	local s="$1" d o m bad
+	[ -f "$s/$SNAP_MARK" ] && [ ! -L "$s/$SNAP_MARK" ] || { echo "$s isn't a snapshot (no $SNAP_MARK)"; return; }
+	d="$(root_dir_problem "$s")"
+	[ -z "$d" ] || { echo "$d"; return; }
 	bad="$(find "$s" \( ! -uid "$ROOT_OWNER" -o \( ! -type l -perm /022 \) \) -print -quit)"
 	[ -z "$bad" ] || { echo "$bad (in the snapshot) isn't root's alone"; return; }
 	bad="$(find "$s" -type l ! -path "$s/node_modules/@sdrr/*" -print -quit)"
@@ -305,15 +321,19 @@ make_snapshot() {
 	commit="$(git_owner rev-parse --verify --quiet 'HEAD^{commit}')" || die "git can't read HEAD in $REPO" "Is this a clone of the repo?"
 	tree="$(git_owner rev-parse --verify --quiet "$commit^{tree}")" || die "git can't read the tree of $commit" "Run git fsck in $REPO."
 	[[ "$commit" =~ ^[0-9a-f]{40}$ ]] && [[ "$tree" =~ ^[0-9a-f]{40}$ ]] || die "git gave an odd commit id '${commit:0:80}'" "Is this a clone of the repo?"
-	kinds="$(git_owner ls-tree -r --full-tree "$commit" | awk '$1 != "100644" && $1 != "100755" { print "      " $1 " " $4; if (++n == 5) exit }')"
+	kinds="$(git_owner ls-tree -r --full-tree "$commit" | awk '$1 != "100644" && $1 != "100755" { if (++n <= 5) print "      " $1 " " $4 }')"
 	[ -z "$kinds" ] || refuse "commit ${commit:0:12} holds something other than plain files (a symlink or submodule):
 $kinds" "Root installs only plain files. Check out a commit of the repo (main) and run ./setup.sh again."
 	mkdir_recorded /opt/sdrr
 	mkdir_recorded "$SNAP_BASE_REL"
 	base="$(snap_base)"; dest="$base/$commit"; part="$dest.partial"
+	# Before root writes anything there: /opt/sdrr/src and every directory above it root's alone.
+	local bp; bp="$(root_dir_problem "$base")"
+	[ -z "$bp" ] || refuse "$SNAP_BASE_REL isn't root's alone, so root won't build a snapshot there: $bp" "Fix the owner/mode (sudo chown root:root, chmod 755), or remove it if setup.sh didn't make it."
 	rm -rf -- "$part" "$part.tar"
 	mkdir -m 700 -- "$part"
-	if ! git_owner archive --format=tar "$commit" >"$part.tar"; then
+	# noclobber: never write through something planted at that name (it was just removed).
+	if ! ( set -o noclobber; git_owner archive --format=tar "$commit" >"$part.tar" ); then
 		rm -rf -- "$part" "$part.tar"; die "git archive of $commit failed" "Run git fsck in $REPO, then ./setup.sh again."
 	fi
 	# The archive's bytes come from a process the owner controls (they could
@@ -322,7 +342,7 @@ $kinds" "Root installs only plain files. Check out a commit of the repo (main) a
 	# tar write or link outside the snapshot), with no absolute or `..` path.
 	local odd
 	odd="$( { tar -tvf "$part.tar" | awk 'substr($1, 1, 1) != "-" && substr($1, 1, 1) != "d" { print "      " $0 }'
-		tar -tf "$part.tar" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { print "      " $0 }'; } | awk 'NR <= 5')"
+		tar -tf "$part.tar" | awk '/^\// || /(^|\/)\.\.(\/|$)/ || /(^|\/)\.git(\/|$)/ { print "      " $0 }'; } | awk 'NR <= 5')"
 	if [ -n "$odd" ]; then
 		rm -rf -- "$part" "$part.tar"
 		refuse "the archive of ${commit:0:12} holds something other than plain files and directories under it:
@@ -332,6 +352,8 @@ $odd" "Use a plain clone of the repo."
 		rm -rf -- "$part" "$part.tar"; die "couldn't unpack the snapshot of $commit" "Check the disk (df -h /opt), then ./setup.sh again."
 	fi
 	rm -f -- "$part.tar"
+	# git trees hold no empty directory: one in the archive isn't part of the commit.
+	find "$part" -mindepth 1 -type d -empty -delete
 	got="$(tree_id_of "$part")" || { rm -rf -- "$part"; die "couldn't hash the snapshot of $commit" "Is git installed (apt install git)?"; }
 	if [ "$got" != "$tree" ]; then
 		rm -rf -- "$part"
@@ -403,7 +425,7 @@ install_entry() {
 # The snapshot the entry point runs ("" if it isn't one of ours).
 entry_target() {
 	local t
-	t="$(sed -n 's|^exec /bin/bash \(.*\)/setup\.sh "\$@"$|\1|p' "$(entry)" 2>/dev/null | head -n 1)"
+	t="$(sed -n 's|^exec /bin/bash \(.*\)/setup\.sh "\$@"$|\1|p' "$(entry)" 2>/dev/null | awk 'NR == 1')"
 	[[ "$t" =~ ^"$R$SNAP_BASE_REL"/[0-9a-f]{40}$ ]] && printf '%s' "$t"
 	return 0
 }
@@ -772,6 +794,10 @@ anything_enrolled() { enrolled || half_done || [ -e "$R/etc/sdrr-agent" ] || [ -
 
 cmd_remove() {
 	ensure_root remove
+	if [ -n "$SNAP" ]; then
+		local sp; sp="$(snapshot_problem "$SNAP")"
+		[ -z "$sp" ] || refuse "this installed copy isn't root's alone: $sp" "Run ./setup.sh remove from your clone instead, or ask a rack admin."
+	fi
 	if anything_enrolled; then
 		# The installed copy runs itself; a clone (an enroll that stopped before the
 		# entry point existed) gets a root-owned snapshot of its HEAD first.
