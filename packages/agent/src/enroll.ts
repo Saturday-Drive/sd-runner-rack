@@ -3,8 +3,9 @@
  * as a library: the CLI (`sudo sdrr enroll`) supplies the terminal parts
  * (the confirmation, showing the device code) and the doctor checks.
  *
- *   1. preflight: doctor passes, running as root, in a terminal, not in CI
- *      (rule 6: only a person enrolls a machine);
+ *   1. preflight: running as root, in a terminal, not in CI (rule 6: only a
+ *      person enrolls a machine; checked by enroll itself, enrollHostProblems),
+ *      then the doctor checks;
  *   2. show the install plan; the owner confirms;
  *   3. install everything (manifest recorded step by step);
  *   4. the FULL discovery self-test in a real job container. It stops here
@@ -62,11 +63,51 @@ export async function githubDeviceFlow(clientId: string, fetch: FetchLike, show:
   throw new EnrollRefused("the device code expired before sign-in finished; run sdrr enroll again");
 }
 
+/**
+ * The raw facts rule 6 is decided on. ONLY these low-level probes can be
+ * replaced (tests); the decision itself is enrollHostProblems, which
+ * enroll() always calls. Defaults read the real process.
+ */
+export interface EnrollProbes {
+  stdinIsTTY: boolean;
+  stdoutIsTTY: boolean;
+  env: Readonly<Record<string, string | undefined>>;
+  uid: number | undefined;
+}
+
+export const realEnrollProbes = (): EnrollProbes => ({
+  stdinIsTTY: process.stdin.isTTY === true,
+  stdoutIsTTY: process.stdout.isTTY === true,
+  env: process.env,
+  uid: process.getuid?.(),
+});
+
+/** Env vars that mean "an automated environment, not a person at a terminal". */
+export const CI_ENV_VARS = ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL", "TF_BUILD", "TEAMCITY_VERSION", "CIRCLECI"] as const;
+
+/**
+ * Rule 6 (THREAT-MODEL: only a person running `sdrr enroll` in a terminal
+ * provisions a machine), hard-coded: stdin AND stdout are a terminal, no CI
+ * marker is set (any value counts, "false" included: fail closed), and we
+ * run as root. [] = fine.
+ */
+export function enrollHostProblems(p: EnrollProbes): string[] {
+  const problems: string[] = [];
+  if (!p.stdinIsTTY || !p.stdoutIsTTY) problems.push("not running in a terminal (stdin and stdout must be a TTY): only a person may enroll a machine");
+  for (const v of CI_ENV_VARS) {
+    if (p.env[v] !== undefined && p.env[v] !== "") problems.push(`running inside CI (${v} is set): only a person may enroll a machine`);
+  }
+  if (p.uid !== 0) problems.push("not running as root: use sudo sdrr enroll");
+  return problems;
+}
+
 export interface EnrollDeps {
   ctx: InstallCtx;
   manifestPath: string;
-  /** Doctor / environment checks: [] = fine. Must include "not in CI", "a TTY", "root". */
+  /** Extra doctor checks: [] = fine. The rule-6 checks are NOT here: enroll() always runs them itself. */
   preflight: () => Promise<string[]>;
+  /** Only for tests: the raw TTY/env/uid facts (the decision stays in enroll). */
+  probes?: EnrollProbes;
   /** Shows the plan and returns the owner's answer. */
   confirm: (plan: Array<{ id: string; title: string }>) => Promise<boolean>;
   /** The full discovery self-test after install (checks.runSelftest, mode "full"). */
@@ -82,7 +123,8 @@ export interface EnrollDeps {
 export interface EnrollResult { machine_id: string; owner: string; status: "pending"; group: string }
 
 export async function enroll(d: EnrollDeps, input: InstallInput): Promise<EnrollResult> {
-  const problems = await d.preflight();
+  // Rule 6 first, and not injectable: no callback can skip it.
+  const problems = [...enrollHostProblems(d.probes ?? realEnrollProbes()), ...await d.preflight()];
   if (problems.length) throw new EnrollRefused(`this machine can't enroll yet:\n  - ${problems.join("\n  - ")}`);
   const steps = d.steps ?? INSTALL_STEPS;
   // The agent goes last, after approval-independent checks and the broker registration.

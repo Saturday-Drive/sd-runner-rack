@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { FetchLike } from "../src/broker.ts";
 import { BrokerClient } from "../src/broker.ts";
 import { Docker } from "../src/docker.ts";
-import { EnrollRefused, enroll, githubDeviceFlow, type EnrollDeps } from "../src/enroll.ts";
+import { EnrollRefused, enroll, enrollHostProblems, githubDeviceFlow, type EnrollDeps, type EnrollProbes } from "../src/enroll.ts";
 import type { InstallCtx } from "../src/install/ctx.ts";
 import { loadManifest } from "../src/install/manifest.ts";
 import { removeAll } from "../src/install/run.ts";
@@ -46,6 +46,9 @@ test("device flow: waits, slows down on request, returns the token; denial and e
   await assert.rejects(githubDeviceFlow("x", webFake({ token: [{ error: "expired_token" }] }).f, () => undefined, async () => undefined), /expired/);
 });
 
+/** A person at a terminal, as root, outside CI. */
+const PERSON: EnrollProbes = { stdinIsTTY: true, stdoutIsTTY: true, env: { HOME: "/root" }, uid: 0 };
+
 /** Tiny install steps that write a marker file (the real ones are tested in install.test.ts). */
 const marker = (id: string): Step => ({
   id, title: `step ${id}`,
@@ -57,7 +60,7 @@ function enrollDeps(root: string, over: Partial<EnrollDeps> = {}) {
   const ctx: InstallCtx = { exec: fakeExec(), root, log: quietLog(), now: () => new Date("2026-11-19T10:00:00Z") };
   const d: EnrollDeps = {
     ctx, manifestPath: "/etc/sd-runner-rack/install-manifest.json",
-    preflight: async () => [], confirm: async () => true, selftest: async () => ({ ok: true, problems: [] }),
+    preflight: async () => [], probes: PERSON, confirm: async () => true, selftest: async () => ({ ok: true, problems: [] }),
     brokerUrl: "https://broker.example.org", fetch: web.f,
     facts: { arch: "x64", cpus: 4, ram_gib: 7.1, x64_level: "v3", ssd: true, flavors: ["base"] },
     showDeviceCode: () => undefined, sleep: async () => undefined,
@@ -153,4 +156,35 @@ test("remove: revokes with the broker, stops the agent, undoes the manifest; an 
   assert.equal(r2.revoked, false);
   assert.match(r2.brokerError!, /ENOTFOUND/);
   assert.deepEqual(r2.errors, [], "local cleanup still completed");
+}));
+
+test("S7: rule 6 is enforced inside enroll itself, whatever preflight callback is passed (negative cases)", () => withTmp(async (root) => {
+  const cases: Array<[Partial<EnrollProbes>, RegExp]> = [
+    [{ stdinIsTTY: false }, /not running in a terminal/],
+    [{ stdoutIsTTY: false }, /not running in a terminal/],
+    [{ env: { CI: "true" } }, /CI is set/],
+    [{ env: { CI: "false" } }, /CI is set/],
+    [{ env: { GITHUB_ACTIONS: "true" } }, /GITHUB_ACTIONS is set/],
+    [{ env: { GITLAB_CI: "1" } }, /GITLAB_CI is set/],
+    [{ uid: 1000 }, /not running as root/],
+    [{ uid: undefined }, /not running as root/],
+  ];
+  for (const [over, want] of cases) {
+    // An "always fine" preflight callback can't skip the checks.
+    const { d, web } = enrollDeps(root, { probes: { ...PERSON, ...over }, preflight: async () => [] });
+    let confirmed = false;
+    d.confirm = async () => { confirmed = true; return true; };
+    await assert.rejects(enroll(d, INPUT), (e: unknown) => e instanceof EnrollRefused && want.test((e as Error).message), JSON.stringify(over));
+    assert.equal(confirmed, false, "refused before the plan is even shown");
+    assert.deepEqual(web.seen, [], "nothing sent anywhere");
+    assert.ok(!existsSync(join(root, "etc/sd-runner-rack/install-manifest.json")), "nothing installed");
+  }
+  assert.deepEqual(enrollHostProblems(PERSON), []);
+  assert.deepEqual(enrollHostProblems({ ...PERSON, env: { CI: "" } }), [], "an empty variable isn't set");
+}));
+
+test("S7: with no probes passed, enroll reads the real process (this test runner: no TTY, not root) and refuses", () => withTmp(async (root) => {
+  const { d } = enrollDeps(root);
+  delete d.probes;
+  await assert.rejects(enroll(d, INPUT), EnrollRefused);
 }));
