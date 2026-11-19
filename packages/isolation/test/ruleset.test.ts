@@ -109,6 +109,14 @@ test("verifier refuses weakened tables, not only missing ones (negative cases)",
     ["drop turned into accept", (s) => s.replace(/(iifname "sdrr0" counter packets \d+ bytes \d+) drop/, "$1 accept"), /lacks: iifname "sdrr0" counter drop/],
     ["masquerade removed", (s) => s.replace(/\t\tiifname "sdrr-svc" oifname != \{ "sdrr0", "sdrr-svc" \} counter packets \d+ bytes \d+ masquerade\n/, ""), /chain postrouting lacks/],
     ["old marker", (s) => s.replace('comment "sdrr v1"', 'comment "sdrr v0"'), /isn't "sdrr v1"/],
+    // S5: the host must not route for anyone else.
+    ["non-rack forward drop removed", (s) => s.replace(/\t\tiifname != \{ "sdrr0", "sdrr-svc" \} oifname != \{ "sdrr0", "sdrr-svc" \} counter packets \d+ bytes \d+ drop\n/, ""), /chain forward lacks: iifname != \{ "sdrr0", "sdrr-svc" \} oifname != \{ "sdrr0", "sdrr-svc" \} counter drop/],
+    // G5: anything beyond the generated sets and chains is refused.
+    ["extra dnat chain", (s) => s.replace(/(\tchain postrouting \{)/, '\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n\t\tiifname "sdrr0" tcp dport 443 dnat ip to 192.168.77.1:443\n\t}\n\n$1'), /unexpected chain prerouting/],
+    ["extra set", (s) => s.replace(/(\tset wan4 \{)/, "\tset extra {\n\t\ttype ipv4_addr\n\t}\n\n$1"), /unexpected set extra/],
+    ["extra map", (s) => s.replace(/(\tset wan4 \{)/, "\tmap m {\n\t\ttype ipv4_addr : verdict\n\t}\n\n$1"), /unexpected map m/],
+    ["dormant table", (s) => s.replace('comment "sdrr v1"', 'comment "sdrr v1"\n\tflags dormant'), /unexpected table-level statement: flags dormant/],
+    ["second table", (s) => `${s}table inet sdrr {\n\tcomment "sdrr v1"\n}\n`, /holds 2 tables/],
   ];
   for (const [what, edit, want] of cases) {
     const edited = edit(good.inet);
@@ -131,6 +139,9 @@ test("bridge verifier refuses an accept or a removed layer-2 drop", () => {
   assert.deepEqual(verifyBridge(good), []);
   assert.ok(verifyBridge(good.replace(/\t\tmeta ibrname "sdrr0" counter packets \d+ bytes \d+ drop\n/, "")).some((p) => /lacks: meta ibrname "sdrr0"/.test(p)));
   assert.ok(verifyBridge(good.replace(/(policy accept;\n)/, '$1\t\tmeta ibrname "sdrr0" accept\n')).some((p) => /'accept'/.test(p)));
+  // G5: an extra chain in the bridge table is refused too.
+  const extra = good.replace(/(\tchain forward \{)/, "\tchain prerouting {\n\t\ttype filter hook prerouting priority dstnat; policy accept;\n\t}\n$1");
+  assert.ok(verifyBridge(extra).some((p) => /unexpected chain prerouting/.test(p)), JSON.stringify(verifyBridge(extra)));
 });
 
 test("nftBlocks / nftSetElements parse multi-line listings", () => {

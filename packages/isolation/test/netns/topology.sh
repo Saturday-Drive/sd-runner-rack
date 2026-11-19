@@ -104,3 +104,4 @@ probe mirror_to_resolver    "$M" 9.9.9.9 53
 probe mirror_to_other_dns   "$M" 8.8.8.8 53
 probe mirror_to_internet    "$M" 203.0.113.20 443
 probe mirror_to_host        "$M" 10.214.0.1 2222
+probe lan_to_internet       "$L" 203.0.113.20 80     # the host must not route for anyone else (S5)

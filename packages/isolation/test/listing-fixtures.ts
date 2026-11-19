@@ -42,6 +42,7 @@ export const FIXTURE_INET = `table inet sdrr {
 
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
+		iifname != { "sdrr0", "sdrr-svc" } oifname != { "sdrr0", "sdrr-svc" } counter packets 0 bytes 0 drop
 		iifname "sdrr0" oifname "sdrr0" counter packets 0 bytes 0 drop
 		iifname "sdrr0" meta nfproto ipv6 counter packets 0 bytes 0 drop
 		oifname "sdrr0" meta nfproto ipv6 counter packets 0 bytes 0 drop

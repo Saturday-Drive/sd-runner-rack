@@ -16,11 +16,16 @@
  *   anything -> jobs from a private source    dropped, except replies from
  *                                             svc_allow (mirror answers)
  *   mirrors -> jobs, new connections          dropped (mirrors never initiate)
- *   mirrors -> another mirror                 only the DNS cache
+ *   mirrors -> another mirror                 dropped, the DNS cache included (mirrors
+ *                                             resolve through the pinned resolvers directly)
  *   mirrors -> private/LAN ranges             dropped
  *   mirrors -> DNS outside                    only the pinned resolvers
  *   jobs/mirrors -> the host itself           dropped (input chain)
  *   all IPv6 on both bridges                  dropped
+ *   forwarding that touches neither bridge    dropped: enroll turns on
+ *                                             net.ipv4.ip_forward for the rack's NAT,
+ *                                             which must not make the host a router
+ *                                             for anything else (LAN to LAN, a VPN, ...)
  * and masquerades both bridges' egress (the rack engine runs with Docker's
  * own iptables management off, as Docker documents for a second daemon, so
  * NAT is ours too).
@@ -195,6 +200,9 @@ const BOTH = `{ ${J}, ${S} }`;
 export const CHAIN_LINES = {
   forward: [
     "type filter hook forward priority filter - 10; policy accept;",
+    // Not rack traffic at all: the host is no router for anyone else (S5).
+    // Replies to job/mirror traffic still pass: they leave through a bridge.
+    `iifname != ${BOTH} oifname != ${BOTH} counter drop`,
     // jobs
     `iifname ${J} oifname ${J} counter drop`,
     `iifname ${J} meta nfproto ipv6 counter drop`,
@@ -226,6 +234,12 @@ export const CHAIN_LINES = {
 } as const;
 
 export type ChainName = keyof typeof CHAIN_LINES;
+
+/** Every block `inet sdrr` holds: its sets and chains, nothing else. */
+export const INET_MEMBERS: readonly string[] = [
+  "set blocked4", "set resolvers4", "set svc_allow", "set svc_dns", "set wan4",
+  "chain forward", "chain input", "chain postrouting",
+];
 
 /**
  * The `bridge sdrr` table: frames switched BETWEEN two ports of the same
@@ -363,10 +377,39 @@ export function verifyLoaded(listing: { inet: string; bridge: string }, spec: Ru
   return [...verifyInet(listing.inet, spec), ...verifyBridge(listing.bridge)];
 }
 
+/**
+ * What's in a listed table besides `want` (its expected "set X" / "chain X"
+ * blocks) and the marker comment: extra chains (a `nat prerouting ... dnat`
+ * chain would redirect job traffic without touching any expected chain),
+ * extra sets, maps, flowtables, stateful objects, a `flags dormant` that
+ * switches the whole table off, or a second table. The table must be exactly
+ * the one we generated.
+ */
+export function tableStructureProblems(listing: string, table: string, want: readonly string[]): string[] {
+  const problems: string[] = [];
+  let depth = 0, tables = 0;
+  for (const raw of listing.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (depth === 0) {
+      if (/^table\s+\S+\s+\S+\s*\{$/.test(line)) tables++;
+      else problems.push(`${table}: unexpected text outside the table: ${line}`);
+    } else if (depth === 1) {
+      const m = /^(\S+)\s+(\S+)\s*\{$/.exec(line);
+      if (m) { if (!want.includes(`${m[1]} ${m[2]}`)) problems.push(`${table} has an unexpected ${m[1]} ${m[2]}: the table must be exactly the generated one`); }
+      else if (line !== `comment "${NFT_MARKER}"` && line !== "}") problems.push(`${table} has an unexpected table-level statement: ${line}`);
+    }
+    depth += (line.match(/\{/g) ?? []).length - (line.match(/\}/g) ?? []).length;
+  }
+  if (tables > 1) problems.push(`${table}: the listing holds ${tables} tables`);
+  return problems;
+}
+
 /** Checks `nft list table bridge sdrr`: the marker and exactly the layer-2 drops. */
 export function verifyBridge(listing: string): string[] {
   const problems: string[] = [];
   if (!listing.includes(`comment "${NFT_MARKER}"`)) problems.push(`table bridge ${BRIDGE_TABLE} is missing or isn't "${NFT_MARKER}"`);
+  else problems.push(...tableStructureProblems(listing, `table bridge ${BRIDGE_TABLE}`, ["chain forward"]));
   const block = nftBlocks(listing)["chain forward"];
   if (block === undefined) return [...problems, "bridge chain forward is missing"];
   const have = chainStatements(block);
@@ -385,6 +428,7 @@ export function verifyBridge(listing: string): string[] {
 export function verifyInet(listing: string, spec: RulesetSpec): string[] {
   const problems: string[] = [];
   if (!listing.includes(`comment "${NFT_MARKER}"`)) problems.push(`table ${NFT_FAMILY} ${NFT_TABLE} is missing or isn't "${NFT_MARKER}"`);
+  else problems.push(...tableStructureProblems(listing, `table ${NFT_FAMILY} ${NFT_TABLE}`, INET_MEMBERS));
   const b = nftBlocks(listing);
   const sets: Array<[string, readonly string[]]> = [
     ["blocked4", BLOCKED_IPV4], ["resolvers4", spec.resolvers], ["svc_allow", serviceElements(spec)],

@@ -63,6 +63,7 @@ const EXPECT: Record<string, string> = {
   mirror_to_other_dns: "blocked",
   mirror_to_internet: "connected 203.0.113.1",
   mirror_to_host: "blocked",
+  lan_to_internet: "blocked",                  // S5: ip_forward=1 must not make the host a router for the LAN
 };
 
 test("packets: without rules every path is open (the control)", { skip, timeout: 180_000 }, () => {
