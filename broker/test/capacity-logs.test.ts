@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { capacityResponse, logsResponse, generateMachineKey } from "@sdrr/shared";
 import { OIDC_ISSUER } from "../src/oidc.ts";
 import { LogRejected, MAX_DECOMPRESSED_BYTES, processLog, redact } from "../src/logs.ts";
-import { isAcceptableMachineKey } from "../src/keys.ts";
+import { isAcceptableMachineKey } from "@sdrr/shared";
 import { WebhookAlerter } from "../src/alerts.ts";
 import { World, mintJwt } from "./helpers/world.ts";
 

@@ -70,11 +70,6 @@ export interface Env {
   CAPACITY_AUDIENCE?: string;
   /** Saturday-Drive's numeric org id (checked against OIDC repository_owner_id). Unset: /capacity refuses. */
   GITHUB_ORG_ID?: string;
-  /**
-   * Optional JSON array of workflow refs the runner group must be restricted
-   * to (watchdog). Unset: workflow restriction isn't compared.
-   */
-  RUNNER_GROUP_RESTRICTED_WORKFLOWS?: string;
   /** Global ceiling of open rack runners (default 50). */
   MAX_RACK_RUNNERS?: string;
 

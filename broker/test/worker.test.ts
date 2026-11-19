@@ -35,7 +35,7 @@ test("makeDeps: settings from env with safe defaults; caches per env object", as
   assert.equal(d.settings.maxRackRunners, 50, "garbage falls back to the default");
   assert.equal(d.settings.audience, "sdrr-broker", "a dedicated audience by default");
   assert.equal(d.settings.orgId, null, "no GITHUB_ORG_ID: /capacity refuses");
-  assert.equal(d.settings.restrictedWorkflows, null);
+  assert.equal(d.config.restricted_workflows, undefined, "the bundled config sets no workflow restriction");
   assert.equal(d.settings.clientId, "Iv1.abc");
   assert.equal(makeDeps(e, gh.fetch), d);
   const { env: e2, gh: gh2 } = await env({ MAX_RACK_RUNNERS: "5", CAPACITY_AUDIENCE: "custom" });

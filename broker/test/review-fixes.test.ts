@@ -15,7 +15,7 @@ import { CARRY, LogTooLarge, MAX_DECOMPRESSED_BYTES, Redactor, processLog } from
 import { GitHubError } from "../src/github.ts";
 import { clientKey } from "../src/http.ts";
 import { compareGroup } from "../src/watchdog.ts";
-import { parseOrgId, parseRestrictedWorkflows } from "../src/index.ts";
+import { parseOrgId } from "../src/index.ts";
 import { World, mintJwt, oidcSigningKey, FACTS, CONFIG } from "./helpers/world.ts";
 
 const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
@@ -326,7 +326,7 @@ test("notes: a machine whose owner left the org gets no JIT, is flagged, and a h
   assert.equal((await w.signed(m, "POST", "/jit", { slot: 0 })).status, 403, "flag is permanent: re-enroll");
 });
 
-test("notes: the watchdog compares workflow restrictions when the broker setting lists them", async () => {
+test("notes: the watchdog compares workflow restrictions when config/runner-group.json lists them", async () => {
   const wf = ["Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main"];
   const g = { id: 7, name: "sd-runner-rack", visibility: "selected", allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: wf };
   const repos = [{ full_name: "Saturday-Drive/nf-four", private: true }, { full_name: "Saturday-Drive/ninja-forms", private: true }];
@@ -337,17 +337,14 @@ test("notes: the watchdog compares workflow restrictions when the broker setting
   assert.deepEqual(compareGroup(CONFIG, { ...g, restricted_to_workflows: false, selected_workflows: [] }, repos, null), [], "not compared when unset");
 
   const w = await World.create();
-  w.deps.settings.restrictedWorkflows = wf;
+  w.deps.config = { ...w.deps.config, restricted_workflows: wf };
   assert.equal((await w.tick()).watchdog.ok, false, "the fake group isn't restricted: drift");
   w.gh.group.restricted_to_workflows = true;
   w.gh.group.selected_workflows = wf;
   assert.equal((await w.tick()).watchdog.ok, true);
 });
 
-test("notes: env parsing for the org id and restricted workflows fails safe", () => {
+test("notes: env parsing for the org id fails safe", () => {
   assert.equal(parseOrgId("4242"), 4242);
   for (const bad of [undefined, "", "abc", "-1", "0", "1e9"]) assert.equal(parseOrgId(bad), null, String(bad));
-  assert.equal(parseRestrictedWorkflows(undefined), null);
-  assert.deepEqual(parseRestrictedWorkflows('["a/b/.github/workflows/c.yml@refs/heads/main"]'), ["a/b/.github/workflows/c.yml@refs/heads/main"]);
-  for (const bad of ["{", "[]", '["has space"]', "[1]", '"x"']) assert.throws(() => parseRestrictedWorkflows(bad), bad);
 });

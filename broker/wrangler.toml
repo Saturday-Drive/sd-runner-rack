@@ -29,7 +29,7 @@ GITHUB_CLIENT_ID = "REPLACE_WITH_APP_CLIENT_ID"
 GITHUB_ORG_ID = "REPLACE_WITH_ORG_ID"          # `gh api /orgs/Saturday-Drive --jq .id`
 CAPACITY_AUDIENCE = "sdrr-broker"               # pick-runner requests its OIDC token with this audience
 MAX_RACK_RUNNERS = "50"
-# RUNNER_GROUP_RESTRICTED_WORKFLOWS = '["Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main"]'
+# Workflow restriction (optional) lives in config/runner-group.json (restricted_workflows), changed by reviewed PR.
 
 # Off for v1 (fail safe): Workers Logs would record request metadata for
 # every call, and requests carry user tokens and machine signatures. Turn it

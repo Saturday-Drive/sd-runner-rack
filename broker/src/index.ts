@@ -25,17 +25,6 @@ export function loadRunnerGroupConfig(raw: unknown = runnerGroupJson): RunnerGro
   return v.value;
 }
 
-/** RUNNER_GROUP_RESTRICTED_WORKFLOWS → a list, or null when unset. Malformed: throw (the Worker refuses to run). */
-export function parseRestrictedWorkflows(raw: string | undefined): string[] | null {
-  if (raw === undefined || raw.trim() === "") return null;
-  let v: unknown;
-  try { v = JSON.parse(raw); } catch { throw new Error("RUNNER_GROUP_RESTRICTED_WORKFLOWS is not JSON"); }
-  if (!Array.isArray(v) || v.length === 0 || v.length > 100 || !v.every((x) => typeof x === "string" && /^[A-Za-z0-9._/@-]{3,300}$/.test(x))) {
-    throw new Error("RUNNER_GROUP_RESTRICTED_WORKFLOWS must be a non-empty JSON array of workflow refs");
-  }
-  return v as string[];
-}
-
 /** GITHUB_ORG_ID → a positive integer, or null when unset or malformed (/capacity then refuses). */
 export function parseOrgId(raw: string | undefined): number | null {
   return raw && /^\d{1,15}$/.test(raw) && Number(raw) > 0 ? Number(raw) : null;
@@ -67,7 +56,6 @@ export function makeDeps(env: Env, fetchFn: Fetch = globalFetch, now: () => Date
       audience: env.CAPACITY_AUDIENCE || DEFAULT_AUDIENCE,
       orgId: parseOrgId(env.GITHUB_ORG_ID),
       maxRackRunners: Number.isInteger(maxRunners) && maxRunners > 0 && maxRunners <= 1000 ? maxRunners : 50,
-      restrictedWorkflows: parseRestrictedWorkflows(env.RUNNER_GROUP_RESTRICTED_WORKFLOWS),
     },
     now,
   };

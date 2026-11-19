@@ -28,7 +28,7 @@ import {
   parseJson, parseRunnerName, randomBase64Url, revokeRequest, runnerName, runnerGroupConfigured, utf8, verifyRequest,
   HEADERS, type ApproveResponse, type Bytes, type CapacityResponse, type EnrollFinishResponse, type EnrollStartResponse,
   type HardwareFacts, type HeartbeatResponse, type JitResponse, type LogsResponse, type MachinesResponse,
-  type RevokeResponse, type RunnerGroupConfig, type Validator,
+  type RevokeResponse, type RunnerGroupConfig, type Validator, isAcceptableMachineKey, slotsFor,
 } from "@sdrr/shared";
 import { BodyTooLarge, bearer, clientKey, decoder, fail, json, readBody } from "./http.ts";
 import type { R2Bucket } from "./env.ts";
@@ -38,7 +38,6 @@ import type { Alerter } from "./alerts.ts";
 import { verifyActionsToken, type JwksCache } from "./oidc.ts";
 import { checkGroup, mintingAllowed, type Verdict } from "./watchdog.ts";
 import { LOG_RETENTION_DAYS, LogRejected, LogTooLarge, processLog } from "./logs.ts";
-import { isAcceptableMachineKey } from "./keys.ts";
 
 // ---------------------------------------------------------------- limits
 
@@ -78,8 +77,6 @@ export interface Settings {
   /** Saturday-Drive's numeric org id, matched against repository_owner_id. Null: /capacity refuses (fail closed). */
   orgId: number | null;
   maxRackRunners: number;
-  /** When set, the watchdog also requires the group restricted to exactly these workflow refs. */
-  restrictedWorkflows: string[] | null;
 }
 
 export interface Deps {
@@ -92,11 +89,6 @@ export interface Deps {
   jwks: JwksCache;
   settings: Settings;
   now: () => Date;
-}
-
-/** Job slots a machine may use: 2 from 16 GB RAM (HARDWARE "Recommended"), else 1. v1 caps at 2. */
-export function slotsFor(f: HardwareFacts): number {
-  return f.ram_gib >= 15 ? 2 : 1;
 }
 
 // ---------------------------------------------------------------- small helpers
@@ -577,7 +569,7 @@ export class Broker {
 
     // 1. Watchdog.
     const previous = await this.watchdogVerdict();
-    const verdict = await checkGroup(this.d.config, this.d.github, at, this.d.settings.restrictedWorkflows);
+    const verdict = await checkGroup(this.d.config, this.d.github, at, this.d.config.restricted_workflows ?? null);
     await s.setState("watchdog", JSON.stringify(verdict));
     await s.audit(at, verdict.ok ? "watchdog.ok" : "watchdog.drift", "watchdog", null, { problems: verdict.problems });
     if (!verdict.ok && (previous === null || previous.ok || previous.problems.join("|") !== verdict.problems.join("|"))) {

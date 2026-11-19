@@ -28,7 +28,7 @@ export interface Verdict {
 /**
  * Compare the live group with the expected config. Pure; exhaustive on purpose.
  *
- * `workflows`: when set (broker setting RUNNER_GROUP_RESTRICTED_WORKFLOWS,
+ * `workflows`: when set (config/runner-group.json restricted_workflows,
  * until the shared runner-group schema grows the field), the group must be
  * restricted to exactly those workflow refs (ADMIN-SETUP / THREAT-MODEL
  * rule 3: `restricted_to_workflows`). When null, workflow restriction isn't

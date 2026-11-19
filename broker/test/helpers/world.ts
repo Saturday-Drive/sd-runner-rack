@@ -100,7 +100,7 @@ export class World {
     w.deps = {
       store: w.store, github: client, users: client, logs: w.r2, alerts: w.alerts, config: w.config,
       jwks: new JwksCache(w.gh.fetch),
-      settings: { clientId: "Iv1.testclient", audience: "sdrr-broker", orgId: ORG_ID, maxRackRunners: 50, restrictedWorkflows: null },
+      settings: { clientId: "Iv1.testclient", audience: "sdrr-broker", orgId: ORG_ID, maxRackRunners: 50 },
       now: () => new Date(w.nowMs), ...overrides,
     };
     w.broker = new Broker(w.deps);
