@@ -13,6 +13,8 @@ import { printable } from "@sdrr/isolation";
 import { mirrorCatalog } from "@sdrr/mirrors";
 import { PATHS, slotsFor } from "@sdrr/shared";
 import { Agent, type AgentDeps } from "./agent.ts";
+import { checkRules } from "./checks.ts";
+import type { JobConfig } from "./job.ts";
 import { BrokerClient, type FetchLike } from "./broker.ts";
 import { loadAgentConfig, loadMachineKey, rulesetSpec, type AgentConfig, type MachineKey } from "./config.ts";
 import { Docker } from "./docker.ts";
@@ -65,7 +67,15 @@ export function buildAgent(c: AgentConfig, key: MachineKey, paths: AgentPaths,
   const memTotalGib = o.memTotalGib ?? totalmem() / 2 ** 30;
   const slots = slotCount(memTotalGib, c.slots, log);
   const limits = { ...jobLimits(c.limits, slots, memTotalGib, o.cpuCount ?? cpus().length), pids: c.limits.pids };
-  const mirrors = new MirrorManager({ exec, docker, log, options: mirrorOptions(c.runtime), dockerDataDir: PATHS.dockerDataDir }, mirrorCatalog());
+  const config: JobConfig = {
+    runtime: c.runtime, runnerDeadline: c.runner_deadline, probeNode: c.probe_node, dnsIp: c.network.dns_cache_ip,
+    mirrors: spec.mirrors, resolvers: spec.resolvers, limits, diskFloorBytes: c.disk_floor_gib * 2 ** 30,
+    jobMaxMs: c.job_max_hours * 3_600_000, spec,
+  };
+  // The quota watchdog restarts a mirror only with the rules loaded as the
+  // last preflight applied them (config.spec, which every preflight updates).
+  const rulesOk = () => checkRules(exec, config.spec);
+  const mirrors = new MirrorManager({ exec, docker, log, options: mirrorOptions(c.runtime), dockerDataDir: PATHS.dockerDataDir, rulesOk }, mirrorCatalog());
   const deps: AgentDeps = {
     mirrors, jobEnv: () => mirrors.jobEnv(),
     exec, docker, registry: newRegistry(), images,
@@ -82,12 +92,7 @@ export function buildAgent(c: AgentConfig, key: MachineKey, paths: AgentPaths,
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   };
   return new Agent(deps, {
-    machineId: key.machine_id, slots, runnerVersion: c.runner_version,
-    config: {
-      runtime: c.runtime, runnerDeadline: c.runner_deadline, probeNode: c.probe_node, dnsIp: c.network.dns_cache_ip,
-      mirrors: spec.mirrors, resolvers: spec.resolvers, limits, diskFloorBytes: c.disk_floor_gib * 2 ** 30,
-      jobMaxMs: c.job_max_hours * 3_600_000, spec,
-    },
+    machineId: key.machine_id, slots, runnerVersion: c.runner_version, config,
   });
 }
 

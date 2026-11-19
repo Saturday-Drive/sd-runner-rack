@@ -7,6 +7,7 @@ import { parseAgentConfig } from "../src/config.ts";
 import { pathsUnder } from "../src/state.ts";
 import { BASE_IMAGE, DOCKER_FORWARD_DROP, fakeHost, nftChains } from "./fakehost.ts";
 import { fakeExec, quietLog, withTmp } from "./helpers.ts";
+import { MIRRORS } from "../../isolation/test/fixtures.ts";
 
 test("@sdrr/agent exports the library functions the CLI wires up", () => {
   for (const name of ["enroll", "status", "pauseMachine", "resumeMachine", "isolateTest", "cachePurge", "removeMachine", "runOneJob", "buildAgent"]) {
@@ -118,4 +119,25 @@ test("buildAgent starts with the drop and wires the decision (manifest + the hos
   const bad = await build(() => { throw new Error("not an sdrr install manifest"); }).d.forwardDrop!();
   assert.equal(bad.drop, true);
   assert.match(bad.reason, /can't read the install manifest.*forwards only rack traffic/);
+}));
+
+test("buildAgent: the mirror quota watchdog checks the rules with the spec the last preflight applied (task 4)", () => withTmp(async (dir) => {
+  const cfg = parseAgentConfig(JSON.stringify({
+    broker_url: "https://broker.example.org", slots: 1, runtime: "gvisor", images: { base: BASE_IMAGE },
+    runner_version: "2.338.2", runner_deadline: null, probe_node: "/usr/local/bin/node",
+    network: { job_subnet: "10.213.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9", "1.1.1.2"], wan4: ["203.0.113.99"] },
+    mirrors: MIRRORS, lan: { hosts: [], names: [] }, limits: { memory: "auto", cpus: "auto", pids: 4096, reserve_gib: 1.5 },
+    disk_floor_gib: 10, job_max_hours: 6,
+  }));
+  assert.ok(cfg.ok, cfg.ok ? "" : cfg.error);
+  if (!cfg.ok) return;
+  const k = await generateMachineKey();
+  // The fake host lists the captured rules, which carry the foreign-forward drop.
+  const a = buildAgent(cfg.value, { machine_id: "abcdefghij", public_key: k.publicKey, private_key: k.privateKey }, pathsUnder(dir),
+    { exec: fakeHost().exec, log: quietLog(), memTotalGib: 8, cpuCount: 2 });
+  const rulesOk = (a.d.mirrors as unknown as { d: { rulesOk: () => Promise<{ ok: boolean; problems: string[] }> } }).d.rulesOk;
+  assert.equal((await rulesOk()).ok, true, "the loaded rules match the spec (drop in both)");
+  // A preflight that decided "no drop" writes it back into config.spec: the watchdog must follow it.
+  a.o.config.spec = { ...a.o.config.spec, dropForeignForward: false };
+  assert.equal((await rulesOk()).ok, false, "checked against the agent's current spec, not a copy taken at start");
 }));
