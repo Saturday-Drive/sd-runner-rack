@@ -34,7 +34,8 @@ import {
   BROKER_ERROR_CODES, isRetryableBrokerError, mayRequestJit, type BrokerErrorCode, type HeartbeatRequest, type HeartbeatResponse,
 } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
-import { runOneJob, type JobConfig, type JobDeps, type JobOutcome } from "./job.ts";
+import type { CheckResult } from "./checks.ts";
+import { preflight, runOneJob, type JobConfig, type JobDeps, type JobOutcome } from "./job.ts";
 import { QUOTA_POLL_MS, type QuotaOutcome } from "./mirrors.ts";
 import { cleanupAll, sweepLeftovers } from "./registry.ts";
 import { uploadSpool } from "./spool.ts";
@@ -173,6 +174,8 @@ export class Agent {
 
   /** One heartbeat; updates the broker hold. Returns the answer, or null when the broker is unreachable. */
   async heartbeatOnce(): Promise<HeartbeatResponse | null> {
+    // Nothing checked yet and nothing wrong: there's no true answer to send (see startup()).
+    if (this.isolation === "unknown" && this.lastProblems.length === 0) return null;
     try {
       const r = await this.d.heartbeat({
         healthy: this.lastProblems.length === 0 && this.isolation === "ok",
@@ -282,6 +285,37 @@ export class Agent {
   }
 
   /** Run until stop(). */
+  /**
+   * The first preflight (rules, engine, self-test), without asking for a
+   * job: it gives the first heartbeat a real isolation result instead of
+   * "not checked yet", which the contract can only say as "failed".
+   */
+  async preflightOnce(): Promise<void> {
+    let r: CheckResult;
+    try { r = await this.d.preflightLock(() => preflight(this.d, this.o.config)); } catch (e) {
+      r = { ok: false, problems: [`internal error: ${printable(String((e as Error).message ?? e), 300)}`] };
+    }
+    if (r.ok) { this.isolation = "ok"; this.lastProblems = []; return; }
+    this.lastProblems = r.problems;
+    this.isolation = r.problems.some((p) => p.startsWith("rules:") || p.startsWith("self-test:")) ? "failed" : this.isolation;
+    this.d.log(`start-up check: not taking jobs yet: ${printable(r.problems.join("; "), 500)}`);
+  }
+
+  /**
+   * Start-up, in order: sweep leftovers, the first preflight, THEN the first
+   * heartbeat. Until then heartbeatOnce sends nothing (unless there is a
+   * problem to report), so a fresh machine never tells the broker
+   * "isolation failed" just because nothing was checked yet; the broker
+   * would mark it unhealthy, refuse the first /jit, and flip it back on the
+   * next heartbeat. Returns false if stopped first.
+   */
+  async startup(): Promise<boolean> {
+    if (!(await this.sweepUntilClean())) return false;
+    await this.preflightOnce();
+    await this.heartbeatOnce();
+    return true;
+  }
+
   async run(): Promise<void> {
     const background = [
       this.loop(60_000, () => this.heartbeatOnce()),
@@ -289,8 +323,8 @@ export class Agent {
       this.loop(600_000, () => this.d.images.refresh()),
       this.loop(QUOTA_POLL_MS, () => this.quotaOnce()),
     ];
-    // Heartbeats already run (they report the sweep's problems); slots wait for a clean sweep.
-    if (!(await this.sweepUntilClean())) { await Promise.all(background); return; }
+    // Heartbeats report the sweep's problems; otherwise they wait for the first preflight.
+    if (!(await this.startup())) { await Promise.all(background); return; }
     const slots = this.slots.map(async ({ slot }) => {
       let backoff = 0;
       while (!this.stopped) {

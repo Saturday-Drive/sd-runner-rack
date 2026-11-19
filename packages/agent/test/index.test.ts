@@ -47,6 +47,9 @@ test("buildAgent wires a real agent from config + key: held until the broker app
   });
   assert.equal(a.o.config.limits.memory, "7g");
   assert.equal(a.o.config.limits.cpus, "4");
+  assert.equal(await a.heartbeatOnce(), null, "nothing checked yet: no heartbeat");
+  assert.deepEqual(urls, []);
+  a.isolation = "ok"; // as after the first preflight
   await a.heartbeatOnce();
   assert.match(a.brokerHold!, /pending/);
   assert.deepEqual((await a.slotOnce(0, 0)).outcome, { kind: "paused" });

@@ -405,9 +405,62 @@ async function agentOver(dir: string, jit: () => Promise<JitResponse>, heartbeat
     mirrors: { checkQuotas: async () => [] },
   };
   const agent = new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", config: CONFIG });
-  await agent.heartbeatOnce(); // approved: no hold
+  assert.equal(await agent.startup(), true); // sweep, first preflight, first heartbeat (approved: no hold)
+  assert.equal(agent.brokerHold, null);
   return { ...s, agent, statuses, beats };
 }
+
+/** The broker's health transitions on /heartbeat (broker/src/app.ts), recorded. */
+function brokerHealth() {
+  let status: "approved" | "unhealthy" = "approved";
+  const flips: string[] = [];
+  const heartbeat = async (r: HeartbeatRequest): Promise<HeartbeatResponse> => {
+    const healthy = r.healthy && r.isolation === "ok";
+    if (healthy && status === "unhealthy") { status = "approved"; flips.push("unhealthy->approved"); }
+    else if (!healthy && status === "approved") { status = "unhealthy"; flips.push("approved->unhealthy"); }
+    return { status, paused_by_watchdog: false };
+  };
+  return { heartbeat, flips, status: () => status };
+}
+
+test("start-up: the first heartbeat waits for the first preflight and carries its real result; the broker never flaps", () => withTmp(async (dir) => {
+  const b = brokerHealth();
+  const s = await setup(dir);
+  const beats: HeartbeatRequest[] = [];
+  const d: AgentDeps = {
+    ...s.d, heartbeat: async (r) => { beats.push(r); return b.heartbeat(r); }, logs: async () => ({}), writeStatus: () => undefined,
+    sleep: async () => undefined, random: () => 0.5, mirrors: { checkQuotas: async () => [] },
+  };
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", config: CONFIG });
+  // Before anything is checked, the heartbeat loop sends nothing.
+  assert.equal(await agent.heartbeatOnce(), null);
+  assert.equal(beats.length, 0);
+  assert.equal(await agent.startup(), true);
+  assert.equal(beats.length, 1);
+  assert.deepEqual([beats[0]!.healthy, beats[0]!.isolation], [true, "ok"], "the first heartbeat is the real preflight result");
+  assert.ok(s.host.containers.size >= 1, "the self-test ran before that heartbeat");
+  // The first job goes straight through: no 403 from a self-inflicted "unhealthy".
+  assert.equal((await agent.slotOnce(0, 0)).outcome.kind, "done");
+  await agent.heartbeatOnce();
+  assert.deepEqual(b.flips, [], "never approved -> unhealthy -> approved");
+}));
+
+test("start-up: a machine whose first preflight fails says so in its first heartbeat (negative case)", () => withTmp(async (dir) => {
+  const b = brokerHealth();
+  const knobs: HostKnobs = { listing: { inet: FIXTURE_INET.replace("1.1.1.2, 9.9.9.9", "1.1.1.2, 8.8.8.8, 9.9.9.9"), bridge: FIXTURE_BRIDGE } };
+  const s = await setup(dir, knobs);
+  const beats: HeartbeatRequest[] = [];
+  const d: AgentDeps = {
+    ...s.d, heartbeat: async (r) => { beats.push(r); return b.heartbeat(r); }, logs: async () => ({}), writeStatus: () => undefined,
+    sleep: async () => undefined, mirrors: { checkQuotas: async () => [] },
+  };
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", config: CONFIG });
+  await agent.startup();
+  assert.deepEqual([beats[0]!.healthy, beats[0]!.isolation], [false, "failed"]);
+  assert.match(beats[0]!.detail, /rules: set resolvers4 differs/);
+  assert.deepEqual(s.jitCalls, []);
+  assert.deepEqual(b.flips, ["approved->unhealthy"], "a real problem is reported, once");
+}));
 
 test("brokerErrorAction follows isRetryableBrokerError for every code in the shared contract", () => {
   for (const code of BROKER_ERROR_CODES) {

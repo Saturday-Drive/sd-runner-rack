@@ -40,7 +40,9 @@ function agentWith(heartbeat: AgentDeps["heartbeat"], statuses: unknown[] = []) 
     preflightLock: <T>(fn: () => Promise<T>) => fn(),
     heartbeat, logs: async () => ({}), writeStatus: (s: unknown) => { statuses.push(s); }, sleep: async () => undefined,
   } as unknown as AgentDeps;
-  return { agent: new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", config: {} as never }), jit, log };
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", config: {} as never });
+  agent.isolation = "ok"; // as after the first preflight: heartbeats go out from here on
+  return { agent, jit, log };
 }
 
 test("heartbeat: pending / revoked / watchdog pause HOLD the machine; approved releases it; unreachable keeps the last answer", async () => {
