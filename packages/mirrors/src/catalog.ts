@@ -1,0 +1,274 @@
+/**
+ * The cache mirrors (docs/CACHING.md layer 3 and 4, plus the rack DNS cache).
+ *
+ * One record per mirror: its pinned image, the ports jobs may use (C6), the
+ * only upstreams it may fetch from (C3, enforced by the sdrr-svc egress rules
+ * in M4 as well as by its config), its data volume and quota, and whether it
+ * runs by default. The agent and the isolation rules both read this table, so
+ * a mirror can't be reachable on a port, or fetch from a host, that isn't here.
+ *
+ * Image choice:
+ *   npm     Verdaccio: the official image (verdaccio/verdaccio) pinned by
+ *           digest, rebuilt as ours (images/mirrors/verdaccio.Dockerfile) only
+ *           to run as uid 61024 instead of upstream's 10001. Stores only what
+ *           it fetched from registry.npmjs.org; nobody can publish to it.
+ *           OFF for now: Verdaccio has no size limit and Docker local volumes
+ *           have none either, so its quota needs the agent's enforcement
+ *           (eviction "agent"), which doesn't exist until M4. Fail closed.
+ *   PyPI    proxpi (epicwink/proxpi, its author's image) over devpi: proxpi is
+ *           a plain caching proxy of the simple index with a size-capped file
+ *           cache and no database, user accounts or upload API, so it has far
+ *           less that a job could misuse. devpi is a full index server.
+ *   DNS     Unbound from Ubuntu's signed archive, in our own image
+ *           (images/mirrors/unbound.Dockerfile), so no third-party image sits
+ *           in the one path every job depends on.
+ *   apt     apt-cacher-ng from Ubuntu, our own image. OFF: jobs run as uid
+ *           61000 with no sudo and no-new-privileges, so they can't run
+ *           apt-get install and an apt mirror has nothing to serve. Kept so
+ *           the design in CACHING.md has a home if that changes.
+ *   cache   The GitHub cache mirror (cache-mirror.ts). OFF until the CACHING.md
+ *           spike settles how the runner's cache calls reach it. Its store
+ *           is injected and has no eviction yet, so its quota is "agent" too.
+ *
+ * Our own images (dns, npm, apt, cache) have no digest until images.yml builds and
+ * publishes them; a digest is filled in by the reviewed PR that follows.
+ * `runnable()` refuses any mirror without a pinned digest (fail closed).
+ */
+
+import { DEFAULT_NETWORK, mirrorHost, type MirrorName, type NetworkPlan } from "./network.ts";
+
+export interface PortSpec { port: number; proto: "tcp" | "udp" }
+export interface Upstream { host: string; port: number }
+
+export interface MirrorSpec {
+  name: MirrorName;
+  purpose: string;
+  /** Fixed address on sdrr-svc (network.ts). */
+  ip: string;
+  image: {
+    /** Repository:tag, for people. */
+    ref: string;
+    /** sha256:<64 hex>, or null while unbuilt/unpublished. */
+    digest: string | null;
+    /** Our own Dockerfile, when we build the image. */
+    dockerfile?: string;
+  };
+  /** Ports jobs may reach (and nothing else on sdrr-svc). */
+  ports: PortSpec[];
+  /** The only hosts this mirror may connect to (and lan-deny always applies). */
+  upstreams: Upstream[];
+  /** Non-root identity inside the mirror container. */
+  user: string;
+  /** Path of the data volume inside the container (the only writable path besides /tmp). */
+  dataPath: string;
+  /** Where the generated config file is mounted read-only. */
+  configPath: string;
+  /** Disk quota in bytes, enforced by the software (lru) and checked by the agent. */
+  quotaBytes: number;
+  /**
+   * "lru": the mirror software itself evicts to stay under the quota.
+   * "agent": nothing in the software enforces it; only an agent-side size
+   * check could, and none exists yet (M4). Docker local volumes have no size
+   * limit, so such a mirror could fill the disk: it may never be enabled by
+   * default (notRunnable refuses that combination, fail closed).
+   */
+  eviction: "lru" | "agent";
+  memory: string;
+  enabledByDefault: boolean;
+  disabledReason?: string;
+  /** Extra environment (never secrets). */
+  env: Record<string, string>;
+  /** Optional sysctls (namespaced, per container). */
+  sysctls: Record<string, string>;
+}
+
+const GiB = 1024 ** 3;
+
+export const VERDACCIO_IMAGE = {
+  ref: "verdaccio/verdaccio:7.0.2",
+  // 7.0.2 released 2026-10-26 (github.com/verdaccio/verdaccio/releases); index
+  // digest from `docker buildx imagetools inspect verdaccio/verdaccio:7.0.2`.
+  digest: "sha256:5623458a61100ff2c89526752e8ea2db58ae2d494fa202c18bf4a508ec46892c",
+};
+export const PROXPI_IMAGE = {
+  ref: "epicwink/proxpi:1.3.1",
+  // 1.3.1 pushed 2026-10-21; index digest from `docker buildx imagetools inspect`.
+  digest: "sha256:c1c21a5dba50385918116bea30a96fd7227193deef85fdde2d015897dcf4eb5c",
+};
+
+export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] {
+  return [
+    {
+      name: "dns",
+      purpose: "rack DNS cache: the only resolver jobs can reach; forwards to Quad9 and Cloudflare's malware-blocking resolver over TLS, validates DNSSEC, refuses private answers",
+      image: { ref: "ghcr.io/saturday-drive/sdrr-unbound", digest: null, dockerfile: "images/mirrors/unbound.Dockerfile" },
+      ports: [{ port: 53, proto: "udp" }, { port: 53, proto: "tcp" }],
+      // DNS-over-TLS to the two pinned filtering resolvers (NETWORK-ISOLATION "Allowed").
+      upstreams: [{ host: "9.9.9.9", port: 853 }, { host: "1.1.1.2", port: 853 }],
+      user: "61020:61020",
+      dataPath: "/var/lib/unbound",
+      configPath: "/etc/unbound/unbound.conf",
+      quotaBytes: 64 * 1024 ** 2,
+      eviction: "lru",
+      memory: "128m",
+      enabledByDefault: true,
+      env: {},
+      // Lets the non-root, capability-less process bind port 53 inside its own
+      // network namespace only (a per-container, namespaced sysctl).
+      sysctls: { "net.ipv4.ip_unprivileged_port_start": "53" },
+    },
+    {
+      name: "npm",
+      purpose: "npm / pnpm / yarn pull-through mirror of registry.npmjs.org (read-only for jobs)",
+      image: { ref: "ghcr.io/saturday-drive/sdrr-verdaccio", digest: null, dockerfile: "images/mirrors/verdaccio.Dockerfile" },
+      ports: [{ port: 4873, proto: "tcp" }],
+      upstreams: [{ host: "registry.npmjs.org", port: 443 }],
+      user: "61024:61024",
+      dataPath: "/verdaccio/storage",
+      configPath: "/verdaccio/conf/config.yaml",
+      quotaBytes: 15 * GiB,
+      eviction: "agent",
+      memory: "512m",
+      enabledByDefault: false,
+      disabledReason: "⚠️ nothing enforces its 15 GiB quota yet (Verdaccio has no size limit, Docker volumes have none; the agent-side check comes with M4), so it could fill the disk",
+      env: { VERDACCIO_PORT: "4873" },
+      sysctls: {},
+    },
+    {
+      name: "pypi",
+      purpose: "PyPI pull-through mirror of the simple index and files (read-only for jobs)",
+      image: { ...PROXPI_IMAGE },
+      ports: [{ port: 5000, proto: "tcp" }],
+      upstreams: [{ host: "pypi.org", port: 443 }, { host: "files.pythonhosted.org", port: 443 }],
+      user: "61021:61021",
+      dataPath: "/data",
+      configPath: "/etc/sdrr/proxpi.env",
+      quotaBytes: 5 * GiB,
+      eviction: "lru",
+      memory: "384m",
+      enabledByDefault: true,
+      env: {
+        PROXPI_INDEX_URL: "https://pypi.org/simple/",
+        PROXPI_EXTRA_INDEX_URLS: "",
+        PROXPI_CACHE_DIR: "/data",
+        PROXPI_CACHE_SIZE: String(5 * GiB),
+        PROXPI_INDEX_TTL: "1800",
+        PROXPI_DOWNLOAD_TIMEOUT: "30",
+        // Writable home for gunicorn's worker temp files.
+        HOME: "/tmp",
+      },
+      sysctls: {},
+    },
+    {
+      name: "apt",
+      purpose: "apt pull-through mirror of archive/security.ubuntu.com",
+      image: { ref: "ghcr.io/saturday-drive/sdrr-apt-cacher-ng", digest: null, dockerfile: "images/mirrors/apt-cacher-ng.Dockerfile" },
+      ports: [{ port: 3142, proto: "tcp" }],
+      upstreams: [{ host: "archive.ubuntu.com", port: 80 }, { host: "security.ubuntu.com", port: 80 }],
+      user: "61022:61022",
+      dataPath: "/var/cache/apt-cacher-ng",
+      configPath: "/etc/apt-cacher-ng/acng.conf",
+      quotaBytes: 5 * GiB,
+      eviction: "agent",
+      memory: "256m",
+      enabledByDefault: false,
+      disabledReason: "jobs run as uid 61000 with no sudo and no-new-privileges, so they can't apt-get install; nothing would use it",
+      env: {},
+      sysctls: {},
+    },
+    {
+      name: "cache",
+      purpose: "GitHub cache mirror: serves locally only bytes GitHub authorized for that request (CACHING.md layer 4)",
+      image: { ref: "ghcr.io/saturday-drive/sdrr-cache-mirror", digest: null },
+      ports: [{ port: 8088, proto: "tcp" }],
+      // Lookups always go to GitHub; bytes come from Azure blob storage via the signed URL GitHub returns.
+      upstreams: [{ host: "results-receiver.actions.githubusercontent.com", port: 443 }, { host: "*.blob.core.windows.net", port: 443 }],
+      user: "61023:61023",
+      dataPath: "/data",
+      configPath: "/etc/sdrr/cache-mirror.json",
+      quotaBytes: 20 * GiB,
+      eviction: "agent",
+      memory: "256m",
+      enabledByDefault: false,
+      disabledReason: "🔶 the CACHING.md spike: how the runner's cache calls reach the mirror is not settled",
+      env: {},
+      sysctls: {},
+    },
+  ].map((m) => ({ ...m, ip: net.ips[m.name as MirrorName] })) as MirrorSpec[];
+}
+
+export const DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+/**
+ * Why a mirror can't be started as configured, or null if it can.
+ * A mirror whose quota nothing enforces (eviction "agent") that is marked
+ * enabled by default is refused outright, whatever `enabled` says: that's a
+ * catalog error, not a choice. Turning such a mirror on explicitly
+ * (`enabled` true) stays possible for tests and deliberate operator use.
+ */
+export function notRunnable(m: MirrorSpec, enabled = m.enabledByDefault): string | null {
+  if (m.eviction === "agent" && m.enabledByDefault) {
+    return `${m.name}: its quota isn't enforced by the software (eviction "agent") and the agent-side check doesn't exist yet, so it must not be enabled by default`;
+  }
+  if (!enabled) return m.disabledReason ?? "disabled";
+  if (!m.image.digest || !DIGEST.test(m.image.digest)) return `${m.name}: image ${m.image.ref} has no pinned digest yet (build and publish it, then pin by reviewed PR)`;
+  return null;
+}
+
+/** Fail closed: throws unless the mirror has a pinned digest and is enabled. */
+export function runnable(m: MirrorSpec, enabled = m.enabledByDefault): MirrorSpec {
+  const why = notRunnable(m, enabled);
+  if (why) throw new Error(`mirror ${m.name} can't run: ${why}`);
+  return m;
+}
+
+/** The shape the agent and the isolation rules use (M4): what jobs may reach, and where each mirror may go. */
+export interface MirrorEndpoint {
+  name: MirrorName;
+  ip: string;
+  host: string | null;
+  ports: PortSpec[];
+  upstreams: Upstream[];
+  enabled: boolean;
+}
+
+export function mirrorEndpoints(net: NetworkPlan = DEFAULT_NETWORK): MirrorEndpoint[] {
+  return mirrorCatalog(net).map((m) => ({
+    name: m.name,
+    ip: net.ips[m.name],
+    host: m.name === "dns" ? null : mirrorHost(m.name),
+    ports: m.ports.map((p) => ({ ...p })),
+    upstreams: m.upstreams.map((u) => ({ ...u })),
+    enabled: m.enabledByDefault,
+  }));
+}
+
+/**
+ * Environment for a job container when a mirror is NOT running: points the
+ * package managers straight at the mirror's public upstream, overriding the
+ * mirror URLs baked into the image (JOB_ENV). The agent (M4) passes these as
+ * `-e` flags; without them, a job's npm/pip would try a mirror that isn't
+ * there. Jobs may reach these public hosts (lan-deny only blocks private ones).
+ */
+export function jobEnvOverrides(mirrors: MirrorSpec[], isRunning: (m: MirrorSpec) => boolean = (m) => notRunnable(m) === null): Record<string, string> {
+  const env: Record<string, string> = {};
+  const running = new Set(mirrors.filter(isRunning).map((m) => m.name));
+  if (!running.has("npm")) {
+    for (const k of ["NPM_CONFIG_REGISTRY", "YARN_REGISTRY", "YARN_NPM_REGISTRY_SERVER", "COREPACK_NPM_REGISTRY"]) env[k] = "https://registry.npmjs.org/";
+  }
+  if (!running.has("pypi")) {
+    env.PIP_INDEX_URL = "https://pypi.org/simple/";
+    env.PIP_TRUSTED_HOST = ""; // TLS again: no host is exempt from verification
+  }
+  return env;
+}
+
+/** The URLs baked into the image flavors (images/flavors.Dockerfile ENV) must equal these. */
+export const JOB_ENV: Readonly<Record<string, string>> = Object.freeze({
+  NPM_CONFIG_REGISTRY: `http://${mirrorHost("npm")}:4873/`,
+  YARN_REGISTRY: `http://${mirrorHost("npm")}:4873/`,
+  YARN_NPM_REGISTRY_SERVER: `http://${mirrorHost("npm")}:4873/`,
+  COREPACK_NPM_REGISTRY: `http://${mirrorHost("npm")}:4873/`,
+  PIP_INDEX_URL: `http://${mirrorHost("pypi")}:5000/index/`,
+  PIP_TRUSTED_HOST: mirrorHost("pypi"),
+});

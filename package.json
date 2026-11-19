@@ -8,6 +8,7 @@
     "packages/shared",
     "packages/scanner",
     "packages/isolation",
+    "packages/mirrors",
     "packages/agent",
     "packages/cli",
     "broker"

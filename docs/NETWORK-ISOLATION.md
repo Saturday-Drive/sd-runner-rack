@@ -75,6 +75,7 @@ The cache mirrors ([CACHING.md](CACHING.md)) sit on their own bridge, `sdrr-svc`
 - **Mirrors → jobs:** dropped.
 - **Mirrors → internet:** any public address, with the full blocked-ranges list above still applied. "Only their fixed upstream hosts" is enforced by **each mirror's own config** (its upstreams are pinned there), not by nftables: upstream CDNs don't have stable IP addresses. Filtering by name needs the egress proxy (`github-only`).
 - **Mirrors → other mirrors:** dropped, the DNS cache included. Mirrors resolve names through the pinned public resolvers directly.
+- **Mirrors' own DNS:** every mirror except the DNS cache resolves through the pinned public resolvers (`--dns 9.9.9.9 --dns 1.1.1.2`), never Docker's default, which forwards to the host's resolvers (usually the LAN router). Plain DNS to them crosses the home router, but every mirror upstream is HTTPS with certificate checks, so a forged answer can only make a fetch fail, and a private answer is dropped by the blocked ranges. The DNS cache forwards to the same resolvers over TLS.
 
 So a mirror can't be used as a proxy into the LAN, even if a job finds a bug in it.
 
