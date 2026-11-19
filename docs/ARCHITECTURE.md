@@ -127,6 +127,10 @@ These guards are a courtesy to people using the CLI. The firewall is what actual
 | GET | `/capacity?labels=…` | GitHub Actions OIDC token from a **hosted** job in an org repo | Number of idle rack runners matching the labels, for the hosted fallback pattern ([USING-THE-RACK.md](USING-THE-RACK.md#hosted-fallback)) |
 | POST | `/logs` | Machine signature | Upload one finished runner's `_diag` logs. Kept **14 days**, readable by rack admins only |
 | POST | `/heartbeat` | Machine signature | Report health (isolation result, runner version, flavors present). The source of `unhealthy` and last-seen times. Added to the draft during implementation |
+| GET | `/logs/{runner}` | Rack admin | Read one runner's stored `_diag` logs (token-like strings already stripped, by the agent and again by the broker). Added during implementation |
+| GET | `/health` | Org member | The watchdog's last verdict, whether minting is allowed and why not, failed alert deliveries, pending machines, open runners. Added during implementation |
+
+The exact request and response shapes, the error codes and the signature scheme are in `packages/shared` (`api.ts`, `signing.ts`). Every error is `{ "error": <code>, "message": <text> }`. The agent backs off and retries on `slot_busy` (409: the slot's previous runner is still registered), `rack_paused` (503: the watchdog stopped minting), `rack_full` (503: the rack-wide runner ceiling) and `rate_limited` (429). On `unauthorized` or `forbidden` it stops asking for jobs. A JIT config must be used within 10 minutes of minting (`expires_at` in the `/jit` response).
 
 ## Broker implementation: two options
 

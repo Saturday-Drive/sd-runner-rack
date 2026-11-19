@@ -76,8 +76,8 @@ const CASES: Array<[string, Validator<unknown>, unknown, unknown[]]> = [
     { runner_name: "../../etc/passwd", content_base64: "H4sIAAAA", sha256: "a".repeat(64) },
   ]],
   ["logsResponse", logsResponse as Validator<unknown>, { stored: true, expires_at: iso }, [{ stored: false, expires_at: iso }]],
-  ["errorResponse", errorResponse as Validator<unknown>, { error: "not_approved", message: "Machine is pending." }, [
-    { error: "Not Approved", message: "x" },
+  ["errorResponse", errorResponse as Validator<unknown>, { error: "forbidden", message: "Machine is pending." }, [
+    { error: "Not Approved", message: "x" }, { error: "not_approved", message: "x" },
   ]],
 ];
 

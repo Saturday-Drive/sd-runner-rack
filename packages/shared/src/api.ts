@@ -16,6 +16,8 @@
  * | GET    | /machines                | GitHub user token (org member)        |
  * | GET    | /capacity?labels=…       | GitHub Actions OIDC token (hosted job)|
  * | POST   | /logs                    | machine signature                     |
+ * | GET    | /logs/{runner}           | GitHub user token (runner-rack-admins)|
+ * | GET    | /health                  | GitHub user token (org member)        |
  *
  * /heartbeat is an addition to the draft: it's where "unhealthy" and
  * "last seen" come from (THREAT-MODEL "Things to check regularly").
@@ -52,12 +54,51 @@ export const hardwareFacts: Validator<HardwareFacts> = object({
 
 export const machineStatus: Validator<MachineStatus> = literal(...MACHINE_STATUSES);
 
+/**
+ * Every error code the broker sends, with its HTTP status. Callers branch on
+ * the code, never on the message. The agent's handling (ARCHITECTURE "Job
+ * lifecycle"):
+ *   slot_busy (409)      the slot's previous runner is still registered or a
+ *                        JIT for it is being created: wait and retry the slot
+ *   rack_paused (503)    the watchdog stopped minting (or the group isn't
+ *                        configured): back off, keep heartbeating
+ *   rack_full (503)      the rack-wide runner ceiling is reached: back off
+ *   rate_limited (429)   back off
+ *   unauthorized/forbidden (401/403)  this machine isn't approved (or was
+ *                        revoked): stop asking for jobs, report
+ */
+export const ERROR_HTTP_STATUS = {
+  bad_request: 400,
+  unauthorized: 401,
+  forbidden: 403,
+  not_found: 404,
+  method_not_allowed: 405,
+  conflict: 409,
+  slot_busy: 409,
+  too_large: 413,
+  rate_limited: 429,
+  github_error: 502,
+  storage_error: 502,
+  not_configured: 503,
+  rack_paused: 503,
+  rack_full: 503,
+  internal: 500,
+} as const;
+export type BrokerErrorCode = keyof typeof ERROR_HTTP_STATUS;
+export const BROKER_ERROR_CODES = Object.keys(ERROR_HTTP_STATUS) as BrokerErrorCode[];
+
 /** Every error response: a stable code plus a human message. */
-export interface ErrorResponse { error: string; message: string }
+export interface ErrorResponse { error: BrokerErrorCode; message: string }
 export const errorResponse: Validator<ErrorResponse> = object({
-  error: str({ min: 1, max: 64, pattern: /^[a-z][a-z0-9_]*$/ }),
+  error: literal(...BROKER_ERROR_CODES),
   message: str({ max: 500 }),
 });
+
+/** Codes after which the agent retries later (the machine itself is fine). */
+export function isRetryableBrokerError(code: BrokerErrorCode): boolean {
+  return code === "slot_busy" || code === "rack_paused" || code === "rack_full" || code === "rate_limited"
+    || code === "github_error" || code === "storage_error" || code === "internal";
+}
 
 // ---------------------------------------------------------------- POST /enroll/start
 
@@ -118,14 +159,26 @@ export const approveResponse: Validator<ApproveResponse> = object({
 
 // ---------------------------------------------------------------- POST /jit
 
+/** How long after minting a JIT config must be used (the /jit expires_at). */
+export const JIT_USE_WITHIN_S = 600;
+
 export interface JitRequest { slot: number }
 export const jitRequest: Validator<JitRequest> = object({ slot: int({ min: 0, max: 15 }) });
 
 export interface JitResponse {
   runner_name: string;
   labels: string[];
-  /** GitHub's encoded_jit_config: single use, passed to the container as an env var only. */
+  /**
+   * GitHub's encoded_jit_config: single use. It must never appear in any
+   * process's argv on the host (readable by every local user via /proc):
+   * the agent passes it to the job container through the environment only.
+   */
   encoded_jit_config: string;
+  /**
+   * When the broker stops considering this runner "being created": the agent
+   * must start the runner before then (JIT_USE_WITHIN_S after minting). A
+   * runner that never comes online is deleted by the broker afterwards.
+   */
   expires_at: string;
 }
 export const jitResponse: Validator<JitResponse> = object({
@@ -133,6 +186,33 @@ export const jitResponse: Validator<JitResponse> = object({
   labels: array(label, { min: 1, max: 32, unique: true }),
   encoded_jit_config: str({ min: 1, max: 16384, pattern: /^[A-Za-z0-9+/=_-]+$/ }),
   expires_at: isoTime,
+});
+
+// ---------------------------------------------------------------- GET /health
+
+/** The watchdog's last comparison of the real runner group with config/runner-group.json. */
+export interface WatchdogVerdict { ok: boolean; problems: string[]; checked_at: string }
+export const watchdogVerdict: Validator<WatchdogVerdict> = object({
+  ok: bool,
+  problems: array(str({ max: 500 }), { max: 200 }),
+  checked_at: isoTime,
+});
+
+export interface HealthResponse {
+  /** null until the watchdog has run once. */
+  watchdog: WatchdogVerdict | null;
+  minting: { allowed: boolean; reason: string };
+  /** Alert deliveries that failed (they are audited, never silent). */
+  alerts: { last_failure_at: string | null; failures: number };
+  pending_machines: number;
+  open_runners: number;
+}
+export const healthResponse: Validator<HealthResponse> = object({
+  watchdog: nullable(watchdogVerdict),
+  minting: object({ allowed: bool, reason: str({ max: 500 }) }),
+  alerts: object({ last_failure_at: nullable(isoTime), failures: int({ min: 0 }) }),
+  pending_machines: int({ min: 0 }),
+  open_runners: int({ min: 0 }),
 });
 
 // ---------------------------------------------------------------- POST /heartbeat
