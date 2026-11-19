@@ -79,7 +79,7 @@ test("installation token: requested with a valid App JWT, scoped to self-hosted 
   await client.listRunners();
   await client.listRunners();
   assert.equal(gh.calls.filter((c) => c.includes("access_tokens")).length, 1);
-  assert.deepEqual(gh.lastTokenPermissions, { organization_self_hosted_runners: "write" });
+  assert.deepEqual(gh.lastTokenPermissions, { organization_self_hosted_runners: "write", metadata: "read" });
   assert.deepEqual(gh.violations, []);
 });
 

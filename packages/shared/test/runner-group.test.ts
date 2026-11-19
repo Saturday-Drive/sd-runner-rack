@@ -1,0 +1,79 @@
+/**
+ * runner-group.ts: a restricted workflow in another org repo
+ * (workflow_repositories, docs/WP-TESTING.md 2.2). The repo that only hosts
+ * the reusable workflow is listed on its own, never in `repositories`, and
+ * its workflows must be pinned to main or a full commit SHA. The live checks
+ * (exists, private, in the org) are the watchdog's: broker/test/workflow-repos.test.ts.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { validateRunnerGroupConfig, workflowRepo } from "../src/index.ts";
+
+const base = {
+  name: "sd-runner-rack", group_id: 7, visibility: "selected", allows_public_repositories: false,
+  repositories: ["Saturday-Drive/nf-four", "Saturday-Drive/ninja-forms"],
+};
+const RACK_UNIT = "Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@refs/heads/main";
+const NF4 = "Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main";
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const good = { ...base, restricted_workflows: [RACK_UNIT, NF4], workflow_repositories: ["Saturday-Drive/nf-workflows"] };
+
+const okay = (v: unknown) => validateRunnerGroupConfig(v).ok;
+const why = (v: unknown) => { const r = validateRunnerGroupConfig(v); return r.ok ? "" : r.error; };
+
+test("a reusable workflow in a listed workflow repository is accepted, at main or a full SHA", () => {
+  assert.ok(okay(good), why(good));
+  assert.ok(okay({ ...good, restricted_workflows: [RACK_UNIT.replace("refs/heads/main", SHA), NF4] }));
+  assert.ok(okay({ ...good, restricted_workflows: [RACK_UNIT.replace(".yml@", ".yaml@")] }), "only the cross-repo one is fine too");
+  // The ref's repo part may differ in case (GitHub names are case-insensitive), like repositories.
+  assert.ok(okay({ ...good, restricted_workflows: [RACK_UNIT.replace("nf-workflows", "NF-Workflows")] }));
+  // Unchanged: no workflow_repositories, workflows in listed repos only.
+  assert.ok(okay({ ...base, restricted_workflows: [NF4] }));
+  assert.ok(okay(base));
+  assert.equal(workflowRepo(RACK_UNIT), "saturday-drive/nf-workflows");
+});
+
+test("negative: a workflow repo that isn't listed is refused (no implicit cross-repo workflow)", () => {
+  const { workflow_repositories: _w, ...noList } = good;
+  assert.match(why(noList), /not in a listed repository or workflow repository/);
+  assert.match(why({ ...good, workflow_repositories: ["Saturday-Drive/other-workflows"] }), /not in a listed repository/);
+});
+
+test("negative: wildcard, branch, tag, short-SHA and odd refs are refused for a workflow repository", () => {
+  for (const ref of [
+    "*", "refs/heads/*", "refs/heads/main*", "main", "refs/heads/develop", "refs/heads/main/x", "refs/tags/v1", "v1",
+    SHA.slice(0, 39), SHA.slice(0, 7), SHA.toUpperCase(), `${SHA}0`, "refs/heads/MAIN", "refs/heads/../main",
+  ]) {
+    const cfg = { ...good, restricted_workflows: [RACK_UNIT.replace("refs/heads/main", ref)] };
+    assert.equal(okay(cfg), false, ref);
+  }
+  // A wildcard in the repo or file part is refused everywhere (the ref pattern has no `*`).
+  for (const w of [
+    "Saturday-Drive/*/.github/workflows/rack-unit.yml@refs/heads/main",
+    "Saturday-Drive/nf-workflows/.github/workflows/*.yml@refs/heads/main",
+    "Saturday-Drive/nf-four/.github/workflows/ci.yml@*",
+  ]) assert.equal(okay({ ...good, restricted_workflows: [w, RACK_UNIT] }), false, w);
+});
+
+test("negative: case and name tricks", () => {
+  // The same repo in both lists, any case: refused (its own jobs would get the group).
+  assert.match(why({ ...good, workflow_repositories: ["Saturday-Drive/NF-FOUR"], restricted_workflows: [NF4] }), /also in repositories/);
+  assert.match(why({ ...good, repositories: [...base.repositories, "Saturday-Drive/NF-Workflows"] }), /also in repositories/);
+  // Case-insensitive duplicates inside the list.
+  assert.match(why({ ...good, workflow_repositories: ["Saturday-Drive/nf-workflows", "Saturday-Drive/NF-workflows"] }), /duplicate/);
+  // Another org, or the org name in another case, in the list or in the ref.
+  for (const r of ["saturday-drive/nf-workflows", "SATURDAY-DRIVE/nf-workflows", "Saturday-Drive-Evil/nf-workflows", "Other/nf-workflows",
+    "Saturday-Drive/nf-workflows/extra", "Saturday-Drive/", "Saturday-Drive/nf workflows"]) {
+    assert.equal(okay({ ...good, workflow_repositories: [r] }), false, r);
+  }
+  assert.equal(okay({ ...good, restricted_workflows: [RACK_UNIT.replace("Saturday-Drive", "saturday-drive")] }), false);
+  assert.equal(okay({ ...good, restricted_workflows: [RACK_UNIT.replace("Saturday-Drive", "Saturday-Drive-Evil")] }), false);
+});
+
+test("negative: a listed workflow repo must be used, needs restricted_workflows, and the list can't be empty", () => {
+  assert.match(why({ ...good, workflow_repositories: ["Saturday-Drive/nf-workflows", "Saturday-Drive/spare"] }), /hosts none/);
+  assert.match(why({ ...base, workflow_repositories: ["Saturday-Drive/nf-workflows"] }), /needs restricted_workflows/);
+  assert.equal(okay({ ...good, workflow_repositories: [] }), false);
+  assert.equal(okay({ ...good, workflow_repositories: "Saturday-Drive/nf-workflows" }), false);
+});
