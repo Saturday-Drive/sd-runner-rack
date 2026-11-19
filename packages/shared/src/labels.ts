@@ -50,6 +50,19 @@ export function deriveLabels(f: HardwareFacts): string[] {
   return labels;
 }
 
+/** Job slots per machine in v1: at most 2 (HARDWARE "Recommended"). */
+export const MAX_SLOTS_V1 = 2;
+
+/**
+ * Job slots a machine may use: 2 from 16 GB RAM (HARDWARE "Recommended"),
+ * else 1. "16 GB" machines report about 15.x GiB, hence the 15. The broker
+ * refuses /jit for a slot >= slotsFor(facts); the agent runs exactly that
+ * many slot loops, so both must use this one function.
+ */
+export function slotsFor(f: Pick<HardwareFacts, "ram_gib">): number {
+  return f.ram_gib >= 15 ? MAX_SLOTS_V1 : 1;
+}
+
 /** Machine ids are broker-assigned: 10 chars of lowercase base32 (a-z, 2-7). */
 export const MACHINE_ID_RE = /^[a-z2-7]{10}$/;
 export const MAX_SLOTS = 16;

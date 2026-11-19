@@ -15,3 +15,4 @@ export * from "./status.ts";
 export * from "./signing.ts";
 export * from "./api.ts";
 export * from "./runner-group.ts";
+export * from "./keys.ts";
