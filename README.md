@@ -81,7 +81,7 @@ git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-r
 ```bash
 ./setup.sh status     # health, approval, versions (no sudo)
 ./setup.sh update     # when it says OUTDATED: fast-forward to main, refresh, self-test, restart
-sudo ./setup.sh remove
+./setup.sh remove     # asks for sudo itself; runs the installed root-owned copy, not this clone
 ```
 
 For development (tests, `sdrr scan` from your own computer): `npm ci --ignore-scripts`, then `npm test` and `npx sdrr <command>`. See [docs/INSTALL.md](docs/INSTALL.md).

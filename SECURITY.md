@@ -6,7 +6,7 @@ Security comes first in this project. Read [docs/THREAT-MODEL.md](docs/THREAT-MO
 
 **Don't open an issue for a security problem**, even though the repo is private. Message the maintainers directly instead. If you think a rack machine or the broker is compromised right now:
 
-1. Pause the affected machine: `./setup.sh pause` (or `sudo npx sdrr pause`), or unplug it from the network.
+1. Pause the affected machine: `./setup.sh pause` (or `sudo sdrr-setup pause`), or unplug it from the network.
 2. Tell a maintainer, who can revoke the machine with the broker. If needed, an org admin can remove every repo from the `sd-runner-rack` runner group, which stops the whole rack.
 
 ## Rules for contributors
