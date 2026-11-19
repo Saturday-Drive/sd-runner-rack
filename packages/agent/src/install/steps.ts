@@ -341,6 +341,8 @@ RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f ${rulesFile}
 ExecStop=-/usr/sbin/nft delete table inet sdrr
 ExecStop=-/usr/sbin/nft delete table bridge sdrr
+# Reload re-applies the file atomically (it deletes and re-adds the tables in one transaction): no gap without rules.
+ExecReload=/usr/sbin/nft -f ${rulesFile}
 
 [Install]
 WantedBy=multi-user.target
@@ -365,8 +367,9 @@ export const nftStep: Step = {
     ];
     await run(ctx, "systemctl", ["daemon-reload"]);
     await run(ctx, "systemctl", ["enable", "--now", NFT_UNIT]);
-    // A re-run (`sdrr update` with new rack networks): enable --now doesn't reload a loaded oneshot.
-    if (done.entries.some((e) => e.step === nftStep.id)) await run(ctx, "systemctl", ["restart", NFT_UNIT]);
+    // A re-run (`sdrr update` with new rack settings): enable --now doesn't reload a loaded oneshot.
+    // Reload, never restart: a restart runs ExecStop (tables deleted, a gap with no rules) and stops the agent (Requires=).
+    if (done.entries.some((e) => e.step === nftStep.id)) await run(ctx, "systemctl", ["reload", NFT_UNIT]);
     return undo;
   },
   /** Stale when the rules file isn't what the rack settings generate now (`sdrr update` after a rack.json network change). */

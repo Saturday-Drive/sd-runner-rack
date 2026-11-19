@@ -93,7 +93,7 @@ Every machine belongs to one org and one rack, and runs **one configuration**. R
 ## Job lifecycle (per runner slot)
 
 1. The agent checks the firewall rules and runs the quick self-test. If either fails, the machine is marked `unhealthy` and the agent stops.
-2. The agent sends `POST /jit` to the broker, signed with the machine key.
+2. The agent asks its network side, which sends `POST /jit` to the broker, signed with the machine key; the answer comes back over the local socket.
 3. The broker calls `POST /orgs/Saturday-Drive/actions/runners/generate-jitconfig` with `runner_group_id = <sd-runner-rack>`, the name `sdrr-<machine>-<slot>-<n>`, and labels derived from the hardware facts recorded at enrollment.
 4. The agent starts a fresh job container on the rack Docker Engine (directly on Ubuntu; through the rack VM's control channel on v1.1 hosts). It passes the JIT config as an environment variable and runs `run.sh --jitconfig`. The runner registers and waits idle: this is the **warm runner**. When GitHub assigns a job, the runner runs it and exits. The machine key never leaves the host.
 5. **Logs are copied out before the container goes.** The agent copies the runner's `_diag` directory (`Runner_*` and `Worker_*` logs), redacted, to a spool folder on the host (`/var/lib/sdrr-spool`: root writes, the net side may only read). GitHub states that ephemeral runners' logs "must be forwarded and preserved externally", since they're lost when the runner is removed.

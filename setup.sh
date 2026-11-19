@@ -156,9 +156,21 @@ node_problem() {
 	[ -x "$bin" ] || { echo "$bin isn't there"; return; }
 	real="$(readlink -f "$bin")"
 	case "$real" in "$R"/home/*|"$R"/root/*|"$R"/tmp/*|"$R"/var/tmp/*|"$R"/run/user/*|"$R"/dev/shm/*) echo "$bin is under a user's tree ($real)"; return ;; esac
-	for d in "$real" "$(dirname "$real")" "$(dirname "$(dirname "$real")")"; do
-		[ "$(stat -c %u "$d")" = "$ROOT_OWNER" ] || { echo "$d isn't owned by root"; return; }
-		[ $(( 8#$(stat -c %a "$d") & 8#022 )) = 0 ] || { echo "$d is writable by group or others"; return; }
+	[ -f "$real" ] || { echo "$real isn't a regular file"; return; }
+	# The binary and EVERY directory above it, for the real path and the path as
+	# given (a writable /usr/local after chown -R would let its owner swap the
+	# node root runs). Under a test root, only the part below R is checked.
+	local p
+	for p in "$real" "$bin"; do
+		d="$p"
+		while :; do
+			if [ -e "$d" ]; then
+				[ "$(stat -L -c %u "$d")" = "$ROOT_OWNER" ] || { echo "$d isn't owned by root"; return; }
+				[ $(( 8#$(stat -L -c %a "$d") & 8#022 )) = 0 ] || { echo "$d is writable by group or others"; return; }
+			fi
+			[ "$d" = / ] || [ "$d" = "${R:-/}" ] || [ "$d" = "$R" ] && break
+			d="$(dirname "$d")"
+		done
 	done
 	ver="$("$bin" --version 2>/dev/null || true)"
 	[[ "$ver" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "$bin --version said '${ver:0:40}'"; return; }
@@ -243,8 +255,20 @@ ensure_links() {
 	done
 }
 
+# Root runs the CLI from this clone: node_modules/@sdrr/* must be exactly the
+# relative workspace links (node_modules is git-ignored, so the clean-tree
+# checks never see it). Anything else, and nothing runs.
+check_links() {
+	local p t
+	for p in shared scanner isolation mirrors agent cli; do
+		t="$(readlink "$REPO/node_modules/@sdrr/$p" 2>/dev/null || true)"
+		[ "$t" = "../../packages/$p" ] || refuse "node_modules/@sdrr/$p isn't the workspace link (../../packages/$p)" \
+			"Remove $REPO/node_modules (rm -rf node_modules) and run ./setup.sh again: it recreates the links."
+	done
+}
+
 # The sdrr CLI with the verified system-wide Node.
-sdrr() { "$NODE" "$REPO/packages/cli/src/index.ts" "$@"; }
+sdrr() { check_links; "$NODE" "$REPO/packages/cli/src/index.ts" "$@"; }
 
 need_node_for() {
 	node_pins
@@ -328,11 +352,15 @@ $(printf '%s\n' "$dirty" | head -n 10 | sed 's/^/      /')" \
 }
 
 cmd_update() {
+	# Rule 6: an update provisions new root code, so only a person at the terminal runs it.
+	check_person
 	ensure_root update
+	check_person
 	step 1 3 "Fast-forward this clone to origin/main (no local changes, main only)"
 	update_checkout
-	step 2 3 "Node.js for the agent"
-	need_node_for update
+	step 2 3 "Node.js for the agent (the pinned version may have changed)"
+	ensure_node
+	ensure_links
 	say "  Using $NODE ($("$NODE" --version))."
 	step 3 3 "Refresh the agent and rack config, verify the rules, full self-test, restart (sdrr update)"
 	sdrr update
@@ -356,7 +384,8 @@ remove_setup() {
 				rmdir -- "$R$arg" 2>/dev/null && say "  removed $arg" || say "  kept $arg (not empty)" ;;
 			apt:*)
 				[[ "$arg" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || die "refusing to purge '$arg'" "Look at $m."
-				DEBIAN_FRONTEND=noninteractive apt-get purge -y "$arg" >/dev/null || die "apt-get purge $arg failed" "Run sudo ./setup.sh remove again."
+				DEBIAN_FRONTEND=noninteractive apt-get purge -y --no-remove "$arg" >/dev/null \
+					|| die "apt-get purge $arg failed (or other packages now depend on it: then it stays)" "Remove the 'apt $arg' line from $m if you want to keep it, then run sudo ./setup.sh remove again."
 				say "  purged $arg" ;;
 			*) die "the setup manifest has an entry it won't act on: ${lines[i]}" "Look at $m." ;;
 		esac

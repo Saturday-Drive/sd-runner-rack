@@ -16,7 +16,7 @@ import { installedAgentDir, loadManifest, writeStatus, type Status } from "@sdrr
 import { EXIT, main } from "../src/index.ts";
 import { isolatedIO } from "../../agent/test/fakehost.ts";
 import { seedAccounts, withTmp } from "../../agent/test/helpers.ts";
-import { TEST_STEPS_WITH_NFT, fakeMachine, rackSettings, scriptedWeb, type FakeMachineOptions } from "./machine.ts";
+import { PERSON, TEST_STEPS_WITH_NFT, fakeMachine, rackSettings, scriptedWeb, type FakeMachineOptions } from "./machine.ts";
 import { s5Like } from "./helpers.ts";
 
 async function run(argv: string[], root: string, o: FakeMachineOptions = {}) {
@@ -64,6 +64,17 @@ test("update: a new rack.json -> new root-owned copy, rules verified, full self-
   // Removal still undoes everything, both copies included.
   assert.equal((await run(["remove"], root, O)).code, EXIT.ok);
   assert.ok(!existsSync(join(root, "opt/sdrr")));
+}));
+
+test("update: only a person at a terminal, outside CI (rule 6; negative cases)", () => withTmp(async (root) => {
+  seed(root);
+  assert.equal((await run(["enroll"], root, O)).code, EXIT.ok);
+  for (const [probes, why] of [[{ stdinIsTTY: false }, /not running in a terminal/], [{ env: { CI: "true" } }, /CI is set/]] as const) {
+    const r = await run(["update"], root, { ...O, enrollProbes: { ...PERSON, ...probes }, rackSettings: () => rackSettings({ rack_config_version: 4 }) });
+    assert.equal(r.code, EXIT.refused, r.err);
+    assert.match(r.err, why);
+    assert.ok(!r.m.exec.calls.some((c) => c.cmd === "systemctl"), "nothing touched");
+  }
 }));
 
 test("update: refusals (negative cases): not root, not enrolled, unpublished rack, runtime or network changed, a failed self-test", () => withTmp(async (root) => {

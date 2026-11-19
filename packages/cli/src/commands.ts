@@ -448,6 +448,9 @@ export async function updateCmd(rest: string[], sys: Sys, io: Out, help: string)
   if (helpOnly(f, io, help)) return EXIT_OK;
   const m = sys.machine;
   requireRoot(m, "update");
+  // Rule 6: an update installs new root code and restarts the services, so only a person at a terminal runs it (never a timer or CI).
+  const person = enrollHostProblems(m.enrollProbes ?? realEnrollProbes());
+  if (person.length) throw new GuardRefused(`refused:\n  - ${person.join("\n  - ")}`);
   requireEnrolled(m, "update");
   const before = await enrolledConfig(m);
   const manifest0 = loadManifest(m.paths.manifestFile)!;

@@ -67,9 +67,10 @@ ROGUE_SUM="$(mk_node_release rogue)"
 
 # A repo fixture: the real fetch-toolchains.sh, and the workspace links already there.
 FIX="$T/repo"
-mkdir -p "$FIX/images" "$FIX/node_modules/@sdrr/cli" "$FIX/packages/cli/src"
+mkdir -p "$FIX/images" "$FIX/node_modules/@sdrr" "$FIX/packages/cli/src"
 cp "$HERE/images/fetch-toolchains.sh" "$FIX/images/"
-echo '{}' >"$FIX/node_modules/@sdrr/cli/package.json"
+for p in shared scanner isolation mirrors agent cli; do mkdir -p "$FIX/packages/$p"; ln -s "../../packages/$p" "$FIX/node_modules/@sdrr/$p"; done
+echo '{}' >"$FIX/packages/cli/package.json"
 
 # A fresh root per case: Ubuntu 26.04's os-release, /opt and /var/lib present.
 new_root() {
@@ -193,7 +194,7 @@ R10="$(new_root tools)"
 expect "missing tools -> apt" 0 "Installing what the verified download needs: xz-utils" "$R10" "NEEDED_TOOLS='curl gpg gpgv xz sdrr-no-such-tool'; tool_package() { case \$1 in sdrr-no-such-tool) echo xz-utils ;; *) echo \$1 ;; esac; }; ensure_tools"
 grep -q "install -y --no-install-recommends xz-utils" "$T_LOG/apt" && grep -qx "apt xz-utils" "$R10/var/lib/sdrr-setup/manifest" && ok || bad "apt install not recorded"
 expect "remove purges it" 0 "purged xz-utils" "$R10" "remove_setup"
-grep -q "purge -y xz-utils" "$T_LOG/apt" && ok || bad "apt purge not run"
+grep -q "purge -y --no-remove xz-utils" "$T_LOG/apt" && ok || bad "apt purge (never removing dependents) not run"
 
 # node_problem: what root must never run.
 R11="$(new_root nodeprob)"
@@ -210,6 +211,10 @@ mk_fake_node "$R11/opt/mine/bin/node" v22.20.0
 expect "not root-owned" 0 "isn't owned by root" "$R11" "ROOT_OWNER=0; node_problem $R11/opt/mine/bin/node"
 expect "none acceptable: find_node fails" 0 "^none$" "$R11" "NODE_VERSION=v9.9.9; find_node || echo none"
 mk_fake_node "$R11/opt/ok/bin/node" v22.18.0
+# A writable directory ABOVE the node's parents (chown -R $USER /usr/local).
+mk_fake_node "$R11/srv/a/lib/node/v22/bin/node" v22.20.0; chmod 777 "$R11/srv/a"
+ln -s "$R11/srv/a/lib/node/v22/bin/node" "$R11/usr/bin/viasrv"
+expect "writable grandparent" 0 "srv/a is writable by group or others" "$R11" "node_problem $R11/usr/bin/viasrv"
 expect "22.18.0 exactly is fine" 0 "^fine$" "$R11" "[ -z \"\$(node_problem $R11/opt/ok/bin/node)\" ] && echo fine"
 
 # remove_setup refuses entries it didn't write.
@@ -270,7 +275,20 @@ rm -rf "$R13/etc/sd-runner-rack"
 R14="$(new_root half-nonode)"; mkdir -p "$R14/etc/sd-runner-rack"; echo '{}' >"$R14/etc/sd-runner-rack/install-manifest.json"
 expect "remove without Node" 1 "can't be undone without Node.*Run ./setup.sh to reinstall" "$R14" "export FAKE_UID=0; cmd_remove"
 
-# ---------------------------------------------------------------- update: fast-forward to origin/main only
+# ---------------------------------------------------------------- update: a person, then fast-forward to origin/main only
+
+reset_logs
+out="$( ( source "$SCRIPT"; R="$R12"; REPO="$FIX"; export FAKE_UID=0; cmd_update ) 2>&1 </dev/null )"; rc=$?
+[ "$rc" = 3 ] && grep -q "not running in a terminal" <<<"$out" && ok || bad "update without a TTY: $rc $out"
+expect "update inside CI" 3 "running inside CI" "$R12" "export CI=1 FAKE_UID=0; cmd_update"
+[ ! -e "$T_LOG/sdrr" ] && ok || bad "update ran sdrr without a person"
+# The workspace links root resolves @sdrr through must be exactly ours.
+mkdir -p "$T/links/node_modules/@sdrr" "$T/links/packages/cli/src"
+for p in shared scanner isolation mirrors agent cli; do ln -s "../../packages/$p" "$T/links/node_modules/@sdrr/$p"; done
+expect "links ok" 0 "^ok$" "$R12" "REPO=$T/links; check_links; echo ok"
+rm "$T/links/node_modules/@sdrr/shared"; ln -s /tmp/evil "$T/links/node_modules/@sdrr/shared"
+expect "a repointed link" 3 "node_modules/@sdrr/shared isn't the workspace link" "$R12" "REPO=$T/links; NODE=/bin/true; sdrr status"
+
 
 G=(git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c init.defaultBranch=main)
 mk_origin() {

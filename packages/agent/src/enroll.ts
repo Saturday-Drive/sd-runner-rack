@@ -146,10 +146,15 @@ export interface EnrollResult { machine_id: string; owner: string; status: "pend
  * never readable by anyone else in between.
  */
 async function writeNetKey(ctx: InstallCtx, content: string): Promise<void> {
+  // A fresh directory every time: on a re-run the old one belongs to
+  // sdrr-agent, and root must never write (or chown) through a symlink it
+  // could have planted there.
+  fsx.rmTree(ctx, NET_KEY_DIR);
   fsx.mkdir(ctx, NET_KEY_DIR, 0o700);
   fsx.write(ctx, KEY_PATH, content, 0o600);
   for (const path of [KEY_PATH, NET_KEY_DIR]) {
-    const r = await ctx.exec.run("chown", [`${NET_USER}:${NET_USER}`, at(ctx, path)], { timeoutMs: 30_000 });
+    // -h: never follow a symlink.
+    const r = await ctx.exec.run("chown", ["-h", `${NET_USER}:${NET_USER}`, at(ctx, path)], { timeoutMs: 30_000 });
     if (r.code !== 0) throw new Error(`chown ${NET_USER} ${path} failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().split("\n")[0] ?? ""}`);
   }
 }

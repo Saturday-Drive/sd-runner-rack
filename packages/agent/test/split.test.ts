@@ -23,7 +23,7 @@ import { accountProblems } from "../src/account.ts";
 import { BrokerError } from "../src/broker.ts";
 import { buildAgentConfig, loadAgentConfig, loadMachineKey, parseLocalConfig, LOCAL_FIELDS } from "../src/config.ts";
 import { NetLink, runNetSide, serveRoot, type NetSideDeps } from "../src/ipc.ts";
-import { agentUnit, netUnit, userStep } from "../src/install/steps.ts";
+import { agentUnit, netUnit, nftUnit, userStep } from "../src/install/steps.ts";
 import { removeAll, SDRR_TREES } from "../src/install/run.ts";
 import { saveManifest, StepFailed } from "../src/install/manifest.ts";
 import type { InstallCtx } from "../src/install/ctx.ts";
@@ -331,6 +331,8 @@ test("units: the net side runs as the locked user with no capabilities and a rea
     assert.match(root, new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"), line);
   }
   assert.doesNotMatch(root, /^User=/m, "root's unit is root's");
+  // sdrr update re-applies the rules with reload (one nft transaction), never restart (ExecStop deletes the tables).
+  assert.match(nftUnit("/etc/sd-runner-rack/sdrr.nft"), /^ExecReload=\/usr\/sbin\/nft -f \/etc\/sd-runner-rack\/sdrr\.nft$/m);
 });
 
 
