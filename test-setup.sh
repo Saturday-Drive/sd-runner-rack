@@ -10,6 +10,8 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# These tests run inside CI themselves: clear the CI markers so each case sets only the one it tests.
+unset CI GITHUB_ACTIONS GITLAB_CI BUILDKITE JENKINS_URL TF_BUILD TEAMCITY_VERSION CIRCLECI
 SCRIPT="$HERE/setup.sh"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
