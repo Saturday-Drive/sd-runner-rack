@@ -21,7 +21,7 @@ test("backoff doubles from 30 s and caps at 10 min; done goes straight on", () =
   assert.equal(nextBackoff(BACKOFF_MAX_MS), BACKOFF_MAX_MS);
   assert.deepEqual(afterOutcome({ kind: "done", runner: "x", exit: 0, disk: false, spooled: true }, 120_000), { waitMs: 0, backoff: 0, state: "cleaning" });
   assert.equal(afterOutcome({ kind: "unhealthy", problems: [] }, 0).waitMs, BACKOFF_MIN_MS);
-  assert.equal(afterOutcome({ kind: "broker_error", error: "x" }, 240_000).waitMs, 480_000);
+  assert.equal(afterOutcome({ kind: "broker_error", error: "x", code: null, status: null }, 240_000, () => 1).waitMs, 480_000);
   assert.equal(afterOutcome({ kind: "paused" }, 240_000).backoff, 0);
 });
 

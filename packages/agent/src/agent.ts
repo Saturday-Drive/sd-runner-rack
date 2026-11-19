@@ -3,7 +3,11 @@
  *
  *   slots       runOneJob forever: done -> straight to the next warm runner;
  *               paused -> poll; unhealthy / broker errors -> exponential
- *               backoff (30 s .. 10 min), status file updated each time
+ *               backoff (30 s .. 10 min, jittered for broker errors),
+ *               status file updated each time. A /jit refused with
+ *               unauthorized/forbidden stops every slot (brokerErrorAction).
+ *               How many slots run is slotsFor() from the shared contract,
+ *               the same function the broker checks /jit against (main.ts)
  *   heartbeat   every minute: health and isolation to the broker. Its answer
  *               can HOLD the machine (not approved, revoked, or the group
  *               watchdog paused JIT minting): then no slot asks for a job
@@ -23,7 +27,9 @@
  * agent can always reach the same safe state itself (no container, no job).
  */
 
-import { mayRequestJit, type HeartbeatRequest, type HeartbeatResponse } from "@sdrr/shared";
+import {
+  BROKER_ERROR_CODES, isRetryableBrokerError, mayRequestJit, type BrokerErrorCode, type HeartbeatRequest, type HeartbeatResponse,
+} from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
 import { runOneJob, type JobConfig, type JobDeps, type JobOutcome } from "./job.ts";
 import { cleanupAll, sweepLeftovers } from "./registry.ts";
@@ -35,6 +41,8 @@ export interface AgentDeps extends JobDeps {
   logs(req: { runner_name: string; content_base64: string; sha256: string }): Promise<unknown>;
   writeStatus(s: Status): void;
   sleep(ms: number): Promise<void>;
+  /** [0, 1): back-off jitter. Default Math.random. */
+  random?: () => number;
 }
 
 export interface AgentOptions {
@@ -53,13 +61,50 @@ export function nextBackoff(prev: number): number {
   return prev <= 0 ? BACKOFF_MIN_MS : Math.min(BACKOFF_MAX_MS, prev * 2);
 }
 
+/**
+ * A wait with "equal jitter": between half and all of `ms`. Slots (and
+ * machines) that failed together don't all come back at the same instant.
+ */
+export function jittered(ms: number, random: () => number): number {
+  const r = Math.min(1, Math.max(0, random()));
+  return Math.round(ms / 2 + (ms / 2) * r);
+}
+
+/**
+ * What a failed /jit means for this machine, decided by the shared contract
+ * (isRetryableBrokerError), never by local lists:
+ *   retry    the broker or GitHub is busy or down (slot_busy, rack_paused,
+ *            rack_full, rate_limited, github_error, storage_error, internal),
+ *            or no HTTP answer at all, or a non-JSON 5xx/429 from the edge:
+ *            back off with jitter; the machine stays healthy
+ *   refused  unauthorized / forbidden: the broker won't give this machine
+ *            jobs (not approved, revoked, owner left the org). Stop asking
+ *            and report it, until the broker's status for us changes
+ *   fault    anything else (bad_request, not_configured, a malformed answer):
+ *            a real problem: back off and report the machine unhealthy
+ */
+export type BrokerErrorAction = "retry" | "refused" | "fault";
+
+export function brokerErrorAction(code: string | null, status: number | null): BrokerErrorAction {
+  if (code === null) return "retry";
+  if (code === "unauthorized" || code === "forbidden") return "refused";
+  if ((BROKER_ERROR_CODES as readonly string[]).includes(code)) return isRetryableBrokerError(code as BrokerErrorCode) ? "retry" : "fault";
+  // Client-side codes (bad_json, http_error, ...): an edge 5xx/429 page is an upstream error.
+  return status !== null && (status >= 500 || status === 429) ? "retry" : "fault";
+}
+
 /** How long a slot waits after an outcome before trying again (and its backoff state). */
-export function afterOutcome(o: JobOutcome, backoff: number): { waitMs: number; backoff: number; state: SlotState } {
+export function afterOutcome(o: JobOutcome, backoff: number, random: () => number = Math.random): { waitMs: number; backoff: number; state: SlotState } {
   switch (o.kind) {
     case "done": return { waitMs: 0, backoff: 0, state: "cleaning" };
     case "paused": return { waitMs: PAUSED_POLL_MS, backoff: 0, state: "paused" };
     case "unhealthy": case "refused": { const b = nextBackoff(backoff); return { waitMs: b, backoff: b, state: "unhealthy" }; }
-    case "broker_error": { const b = nextBackoff(backoff); return { waitMs: b, backoff: b, state: "backoff" }; }
+    case "broker_error": {
+      const action = brokerErrorAction(o.code, o.status);
+      if (action === "refused") return { waitMs: PAUSED_POLL_MS, backoff: 0, state: "paused" };
+      const b = nextBackoff(backoff);
+      return { waitMs: jittered(b, random), backoff: b, state: action === "retry" ? "backoff" : "unhealthy" };
+    }
   }
 }
 
@@ -80,12 +125,26 @@ export class Agent {
     this.slots = Array.from({ length: o.slots }, (_, slot) => ({ slot, state: "starting" as SlotState, runner_name: null, since: new Date(d.now()).toISOString() }));
   }
 
+  /**
+   * Set when /jit answered unauthorized/forbidden: no slot asks for a job
+   * until a heartbeat shows the broker's status for this machine changed
+   * from `status` (approved again, re-enrolled ...) or the agent restarts.
+   * Kept apart from lastProblems, which another slot's outcome may reset.
+   */
+  brokerRefusal: { reason: string; status: string | null } | null = null;
+
+  /** Everything to report: the last slot problems plus a standing broker refusal. */
+  problems(): string[] {
+    return this.brokerRefusal ? [...this.lastProblems, this.brokerRefusal.reason] : this.lastProblems;
+  }
+
   status(): Status {
+    const problems = this.problems();
     return {
       schema: 1, updated_at: new Date(this.d.now()).toISOString(), machine_id: this.o.machineId,
-      health: this.lastProblems.length ? "unhealthy" : this.isolation === "ok" ? "healthy" : "starting",
-      isolation: this.isolation, problems: this.lastProblems.map((p) => printable(p, 300)),
-      paused: this.d.isPaused() || this.brokerHold !== null, broker_status: this.brokerStatus,
+      health: problems.length ? "unhealthy" : this.isolation === "ok" ? "healthy" : "starting",
+      isolation: this.isolation, problems: problems.map((p) => printable(p, 300)),
+      paused: this.d.isPaused() || this.brokerHold !== null || this.brokerRefusal !== null, broker_status: this.brokerStatus,
       runtime: this.o.config.runtime, flavors: this.d.images.readyFlavors(), slots: this.slots,
     };
   }
@@ -101,14 +160,20 @@ export class Agent {
   /** One heartbeat; updates the broker hold. Returns the answer, or null when the broker is unreachable. */
   async heartbeatOnce(): Promise<HeartbeatResponse | null> {
     try {
+      const problems = this.problems();
       const r = await this.d.heartbeat({
-        healthy: this.lastProblems.length === 0 && this.isolation === "ok",
+        healthy: problems.length === 0 && this.isolation === "ok",
         isolation: this.isolation === "ok" ? "ok" : "failed",
-        detail: printable(this.lastProblems.join("; "), 500),
+        detail: printable(problems.join("; "), 500),
         runner_version: this.o.runnerVersion,
         flavors: this.d.images.readyFlavors(),
       });
       this.brokerStatus = r.status;
+      // A refusal stands until the broker's view of this machine changes.
+      if (this.brokerRefusal && r.status !== this.brokerRefusal.status) {
+        this.d.log(`broker status is now ${r.status}: asking for jobs again`);
+        this.brokerRefusal = null;
+      }
       this.brokerHold = !mayRequestJit(r.status) && r.status !== "unhealthy" ? `broker status: ${r.status}`
         : r.paused_by_watchdog ? "the broker's runner-group watchdog paused JIT minting" : null;
       // "unhealthy" at the broker is our own report: keep trying to get healthy.
@@ -121,7 +186,7 @@ export class Agent {
 
   /** One slot iteration: respects the broker hold, runs one job, records the outcome. */
   async slotOnce(slot: number, backoff: number): Promise<{ waitMs: number; backoff: number; outcome: JobOutcome }> {
-    if (this.brokerHold) {
+    if (this.brokerHold || this.brokerRefusal) {
       this.setSlot(slot, "paused");
       return { waitMs: PAUSED_POLL_MS, backoff: 0, outcome: { kind: "paused" } };
     }
@@ -142,10 +207,21 @@ export class Agent {
       this.d.log(`slot ${slot}: ${outcome.runner} finished (exit ${outcome.exit}${outcome.disk ? ", stopped for disk" : ""})`);
     } else if (outcome.kind === "broker_error") {
       this.isolation = "ok"; // preflight passed before the broker call
-      this.lastProblems = [];
-      this.d.log(`slot ${slot}: broker: ${outcome.error}`);
+      const action = brokerErrorAction(outcome.code, outcome.status);
+      if (action === "refused") {
+        // Stop asking: every slot sees this before its next /jit.
+        this.brokerRefusal = { reason: `the broker refused this machine (${outcome.code}): ${outcome.error}; no jobs until its status changes or the agent restarts`, status: this.brokerStatus };
+        this.lastProblems = [];
+        this.d.log(`slot ${slot}: ${this.brokerRefusal.reason}`);
+      } else if (action === "fault") {
+        this.lastProblems = [`broker: ${outcome.error}`];
+        this.d.log(`slot ${slot}: broker error (not retryable, reported): ${outcome.error}`);
+      } else {
+        this.lastProblems = []; // busy or down upstream: the machine itself is fine
+        this.d.log(`slot ${slot}: broker busy or unreachable, backing off: ${outcome.error}`);
+      }
     }
-    const next = afterOutcome(outcome, backoff);
+    const next = afterOutcome(outcome, backoff, this.d.random ?? Math.random);
     this.setSlot(slot, next.state, outcome.kind === "done" ? outcome.runner : null);
     return { ...next, outcome };
   }

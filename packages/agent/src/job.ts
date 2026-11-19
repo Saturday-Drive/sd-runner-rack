@@ -26,6 +26,7 @@ import {
 } from "@sdrr/isolation";
 import { RUNNER_USER } from "@sdrr/shared";
 import { checkEngine, checkRules, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
+import { BrokerError } from "./broker.ts";
 import type { Docker } from "./docker.ts";
 import { runnerExpired, type ImageManager } from "./images.ts";
 import { removeJob, retryStuck, type Registry } from "./registry.ts";
@@ -74,7 +75,13 @@ export interface JobDeps {
 export type JobOutcome =
   | { kind: "paused" }
   | { kind: "unhealthy"; problems: string[] }
-  | { kind: "broker_error"; error: string }
+  /**
+   * /jit failed. `code` is the broker's error code (shared contract) or a
+   * client-side one (bad_json, http_error, ...); null when there was no HTTP
+   * answer at all (network down, timeout). `status` is the HTTP status, if any.
+   * The agent decides retry vs stop from these (agent.ts brokerErrorAction).
+   */
+  | { kind: "broker_error"; error: string; code: string | null; status: number | null }
   | { kind: "refused"; problems: string[] }
   | { kind: "done"; runner: string; exit: number | "timeout"; disk: boolean; spooled: boolean };
 
@@ -160,7 +167,10 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
   if (!pf.ok) return { kind: "unhealthy", problems: pf.problems };
 
   let jit: JitResponse;
-  try { jit = await d.broker.jit(slot); } catch (e) { return { kind: "broker_error", error: printable(String((e as Error).message ?? e), 300) }; }
+  try { jit = await d.broker.jit(slot); } catch (e) {
+    const be = e instanceof BrokerError ? e : null;
+    return { kind: "broker_error", error: printable(String((e as Error).message ?? e), 300), code: be ? be.code : null, status: be ? be.status : null };
+  }
 
   const flavor = flavorFor(jit.labels);
   if (typeof flavor !== "string") return { kind: "refused", problems: [flavor.error] };

@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { generateMachineKey } from "@sdrr/shared";
+import { generateMachineKey, slotsFor } from "@sdrr/shared";
 import * as agent from "../src/index.ts";
-import { buildAgent, mutex } from "../src/main.ts";
+import { buildAgent, mutex, slotCount } from "../src/main.ts";
 import { parseAgentConfig } from "../src/config.ts";
 import { pathsUnder } from "../src/state.ts";
 import { BASE_IMAGE } from "./fakehost.ts";
@@ -53,6 +53,41 @@ test("buildAgent wires a real agent from config + key: held until the broker app
   assert.deepEqual(urls, ["https://broker.example.org/heartbeat"], "only the heartbeat: never /jit while pending");
   // No install manifest under dir: the fail-closed side, the foreign-forward drop is in.
   assert.equal(a.o.config.spec.dropForeignForward, true);
+}));
+
+test("slot loops come from the shared slotsFor, measured like sdrr doctor; agent.json's slots doesn't decide", () => {
+  const log = quietLog();
+  for (const [gib, want] of [[15.5, 2], [31.2, 2], [7.1, 1], [14.9, 1], [14.96, 2], [3.8, 1]] as const) {
+    assert.equal(slotCount(gib, want, log), want, `${gib} GiB`);
+    // The broker's own rule on the same rounded number (doctor reports one decimal).
+    assert.equal(slotCount(gib, 1, quietLog()), slotsFor({ ram_gib: Math.round(gib * 10) / 10 }));
+  }
+  assert.deepEqual(log.lines, [], "no warning when the config agrees");
+  const warn = quietLog();
+  assert.equal(slotCount(7.1, 2, warn), 1, "a config asking for 2 slots on 7 GiB gets 1: the broker would refuse slot 1");
+  assert.equal(slotCount(15.5, 1, warn), 2);
+  assert.equal(warn.lines.length, 2);
+  assert.match(warn.lines[0]!, /agent\.json says 2 slot\(s\).*running 1/);
+});
+
+test("buildAgent runs slotsFor's number of slots", () => withTmp(async (dir) => {
+  const cfg = parseAgentConfig(JSON.stringify({
+    broker_url: "https://broker.example.org", slots: 2, runtime: "gvisor", images: { base: BASE_IMAGE },
+    runner_version: "2.338.2", runner_deadline: null, probe_node: "/usr/local/bin/node",
+    network: { job_subnet: "10.213.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9", "1.1.1.2"], wan4: [] },
+    mirrors: [], lan: { hosts: [], names: [] }, limits: { memory: "auto", cpus: "auto", pids: 4096, reserve_gib: 1.5 },
+    disk_floor_gib: 10, job_max_hours: 6,
+  }));
+  assert.ok(cfg.ok);
+  if (!cfg.ok) return;
+  const k = await generateMachineKey();
+  const key = { machine_id: "abcdefghij", public_key: k.publicKey, private_key: k.privateKey };
+  const small = buildAgent(cfg.value, key, pathsUnder(dir), { exec: fakeExec(), log: quietLog(), memTotalGib: 7.1, cpuCount: 4 });
+  assert.equal(small.o.slots, 1);
+  assert.equal(small.slots.length, 1);
+  assert.equal(small.o.config.limits.cpus, "4", "limits split over the slots that really run");
+  const big = buildAgent(cfg.value, key, pathsUnder(dir), { exec: fakeExec(), log: quietLog(), memTotalGib: 15.5, cpuCount: 4 });
+  assert.equal(big.slots.length, 2);
 }));
 
 test("buildAgent takes the foreign-forward drop from the install manifest; unreadable = drop (fail closed)", () => withTmp(async (dir) => {

@@ -2,7 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { JitResponse } from "@sdrr/shared";
+import { BROKER_ERROR_CODES, ERROR_HTTP_STATUS, isRetryableBrokerError, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "@sdrr/shared";
+import { Agent, BACKOFF_MIN_MS, PAUSED_POLL_MS, afterOutcome, brokerErrorAction, jittered, type AgentDeps } from "../src/agent.ts";
+import { BrokerError } from "../src/broker.ts";
+import type { Status } from "../src/state.ts";
 import { containerArgsProblems, rackDaemonConfig } from "@sdrr/isolation";
 import { Docker } from "../src/docker.ts";
 import { ImageManager } from "../src/images.ts";
@@ -134,7 +137,10 @@ test("the disk watchdog stops a job that fills the disk", () => withTmp(async (d
 
 test("broker errors, impossible flavors and missing images never start a container", () => withTmp(async (dir) => {
   const down = await setup(dir, {}, { jit: async () => { throw new Error("broker 503 unavailable"); } });
-  assert.deepEqual(await runOneJob(down.d, CONFIG, 0), { kind: "broker_error", error: "broker 503 unavailable" });
+  assert.deepEqual(await runOneJob(down.d, CONFIG, 0), { kind: "broker_error", error: "broker 503 unavailable", code: null, status: null });
+  const busy = await setup(dir, {}, { jit: async () => { throw new BrokerError(409, "slot_busy", "still registered"); } });
+  assert.deepEqual(await runOneJob(busy.d, CONFIG, 0), { kind: "broker_error", error: "broker 409 slot_busy: still registered", code: "slot_busy", status: 409 });
+  assert.equal(busy.host.containers.size, 1, "only the self-test container ever ran");
   const two = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-node", "img-php"] }) });
   const r2 = await runOneJob(two.d, CONFIG, 0);
   assert.ok(r2.kind === "refused" && /several image flavors/.test(r2.problems[0]!));
@@ -366,4 +372,115 @@ test("preflight: 0 bytes free is below the floor (not 'unknown'); a RAM-backed s
   const unreadable = await setup(dir, {}, { fsType: () => { throw new Error("ENOENT"); } });
   const r3 = await runOneJob(unreadable.d, CONFIG, 0);
   assert.ok(r3.kind === "unhealthy" && r3.problems.some((p) => /can't read the scratch filesystem type/.test(p)));
+}));
+
+// ---------------------------------------------------------------- broker errors on /jit (shared contract)
+
+/** An Agent over the job setup: a real preflight against the fake host, /jit answering `jit`. */
+async function agentOver(dir: string, jit: () => Promise<JitResponse>, heartbeat: () => Promise<HeartbeatResponse> = async () => ({ status: "approved", paused_by_watchdog: false })) {
+  const s = await setup(dir, {}, { jit });
+  const statuses: Status[] = [];
+  const beats: HeartbeatRequest[] = [];
+  const d: AgentDeps = {
+    ...s.d, heartbeat: async (r) => { beats.push(r); return heartbeat(); }, logs: async () => ({}),
+    writeStatus: (st) => { statuses.push(st); }, sleep: async () => undefined, random: () => 0.5,
+  };
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", config: CONFIG });
+  await agent.heartbeatOnce(); // approved: no hold
+  return { ...s, agent, statuses, beats };
+}
+
+test("brokerErrorAction follows isRetryableBrokerError for every code in the shared contract", () => {
+  for (const code of BROKER_ERROR_CODES) {
+    const want = code === "unauthorized" || code === "forbidden" ? "refused" : isRetryableBrokerError(code) ? "retry" : "fault";
+    assert.equal(brokerErrorAction(code, ERROR_HTTP_STATUS[code]), want, code);
+  }
+  // The ones the agent must handle, spelled out (not only derived).
+  for (const c of ["slot_busy", "rack_paused", "rack_full", "rate_limited", "github_error", "storage_error", "internal"]) assert.equal(brokerErrorAction(c, 503), "retry", c);
+  for (const c of ["unauthorized", "forbidden"]) assert.equal(brokerErrorAction(c, 401), "refused", c);
+  for (const c of ["bad_request", "not_configured", "not_found", "conflict"]) assert.equal(brokerErrorAction(c, 400), "fault", c);
+  // No HTTP answer: the network or the broker is down.
+  assert.equal(brokerErrorAction(null, null), "retry");
+  // Client-side codes: an edge 5xx / 429 page is upstream trouble, anything else a fault.
+  assert.equal(brokerErrorAction("bad_json", 502), "retry");
+  assert.equal(brokerErrorAction("http_error", 429), "retry");
+  assert.equal(brokerErrorAction("bad_response", 200), "fault");
+  assert.equal(brokerErrorAction("bad_json", 404), "fault");
+});
+
+test("afterOutcome: retryable broker errors back off with jitter (between half and all of the step), refusals pause", () => {
+  const be = (code: string | null, status: number | null = null) => ({ kind: "broker_error" as const, error: "x", code, status });
+  const lo = afterOutcome(be("rack_full", 503), 240_000, () => 0);
+  const hi = afterOutcome(be("rack_full", 503), 240_000, () => 0.999999);
+  assert.deepEqual([lo.backoff, lo.state], [480_000, "backoff"]);
+  assert.equal(lo.waitMs, 240_000);
+  assert.ok(hi.waitMs > 479_000 && hi.waitMs <= 480_000);
+  assert.equal(jittered(1000, () => 7), 1000, "random clamped");
+  assert.deepEqual(afterOutcome(be("forbidden", 403), 240_000, () => 0.5), { waitMs: PAUSED_POLL_MS, backoff: 0, state: "paused" });
+  assert.equal(afterOutcome(be("bad_request", 400), 0, () => 1).state, "unhealthy");
+});
+
+for (const [code, status] of [["slot_busy", 409], ["rack_paused", 503], ["rack_full", 503], ["rate_limited", 429], ["github_error", 502], ["storage_error", 502], ["internal", 500]] as const) {
+  test(`agent: /jit ${code} backs off with jitter and the machine stays healthy`, () => withTmp(async (dir) => {
+    const { agent, jitCalls, statuses } = await agentOver(dir, async () => { throw new BrokerError(status, code, "try later"); });
+    const r = await agent.slotOnce(0, 0);
+    assert.equal(r.outcome.kind, "broker_error");
+    assert.deepEqual([r.backoff, r.waitMs], [BACKOFF_MIN_MS, BACKOFF_MIN_MS * 0.75], "30 s step, jitter 0.5");
+    assert.equal(agent.brokerRefusal, null);
+    const st = statuses.at(-1)!;
+    assert.equal(st.health, "healthy");
+    assert.deepEqual(st.problems, []);
+    assert.equal(st.slots[0]!.state, "backoff");
+    // The next try asks again.
+    await agent.slotOnce(0, r.backoff);
+    assert.deepEqual(jitCalls, [0, 0]);
+  }));
+}
+
+test("agent: no HTTP answer from the broker is retryable too (network down)", () => withTmp(async (dir) => {
+  const { agent, statuses } = await agentOver(dir, async () => { throw new TypeError("fetch failed"); });
+  const r = await agent.slotOnce(0, 0);
+  assert.equal(r.outcome.kind === "broker_error" && r.outcome.code, null);
+  assert.equal(statuses.at(-1)!.health, "healthy");
+  assert.equal(statuses.at(-1)!.slots[0]!.state, "backoff");
+}));
+
+for (const [code, status] of [["unauthorized", 401], ["forbidden", 403]] as const) {
+  test(`agent: /jit ${code} stops every slot asking for jobs and reports it until the broker status changes`, () => withTmp(async (dir) => {
+    let answer: HeartbeatResponse = { status: "approved", paused_by_watchdog: false };
+    const { agent, jitCalls, statuses, beats } = await agentOver(dir, async () => { throw new BrokerError(status, code, "machine is suspended"); }, async () => answer);
+    const r = await agent.slotOnce(0, 0);
+    assert.deepEqual([r.waitMs, r.backoff], [PAUSED_POLL_MS, 0]);
+    assert.ok(agent.brokerRefusal);
+    // Neither this slot nor the other one asks again.
+    assert.deepEqual((await agent.slotOnce(0, 0)).outcome, { kind: "paused" });
+    assert.deepEqual((await agent.slotOnce(1, 0)).outcome, { kind: "paused" });
+    assert.deepEqual(jitCalls, [0]);
+    // Reported: status file and heartbeat.
+    const st = statuses.at(-1)!;
+    assert.equal(st.health, "unhealthy");
+    assert.equal(st.paused, true);
+    assert.ok(st.problems.some((p) => new RegExp(`refused this machine \\(${code}\\)`).test(p)), JSON.stringify(st.problems));
+    await agent.heartbeatOnce(); // same status: the refusal stands
+    assert.ok(agent.brokerRefusal);
+    assert.equal(beats.at(-1)!.healthy, false);
+    assert.match(beats.at(-1)!.detail, new RegExp(code));
+    // A changed status lifts it.
+    answer = { status: "unhealthy", paused_by_watchdog: false };
+    await agent.heartbeatOnce();
+    assert.equal(agent.brokerRefusal, null);
+  }));
+}
+
+test("agent: a non-retryable broker error (bad_request) is reported unhealthy and backed off", () => withTmp(async (dir) => {
+  const { agent, statuses, jitCalls } = await agentOver(dir, async () => { throw new BrokerError(400, "bad_request", "slot 1 is beyond this machine's 1 slot(s)"); });
+  const r = await agent.slotOnce(1, 0);
+  assert.equal(r.backoff, BACKOFF_MIN_MS);
+  assert.equal(agent.brokerRefusal, null, "not a refusal: it keeps trying, slowly");
+  const st = statuses.at(-1)!;
+  assert.equal(st.health, "unhealthy");
+  assert.ok(st.problems.some((p) => /bad_request/.test(p)));
+  assert.equal(st.slots[1]!.state, "unhealthy");
+  await agent.slotOnce(1, r.backoff);
+  assert.deepEqual(jitCalls, [1, 1]);
 }));
