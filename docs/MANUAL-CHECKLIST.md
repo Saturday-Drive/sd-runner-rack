@@ -737,6 +737,11 @@ sudo nft list tables
 **Expect:** the broker revokes the machine and deletes its runners; every unit, file and package enroll added is gone: `docker-ce` removed only if enroll installed it; the `ls` fails for all four; `/etc/apt/keyrings` is gone only if enroll created it; `ip_forward` is back to its old value; no `sdrr` table. Then restart s5's own runners (`sudo systemctl start 'actions.runner.*'`).
 **Proves:** `remove` undoes all of it on a real host (M4 "done when": *`remove` leaves a clean machine*).
 
+**Before that, on a box you can re-enroll:** remove must keep the rules while a job might still run.
+
+- [ ] `sudo ctr --namespace sdrr containers list --quiet` prints the rack's containers while a job runs, and nothing when idle (the check `remove` uses; the engine is already stopped when it runs).
+- [ ] Leave a container in the rack's namespace, then run `sudo npx sdrr remove` (`sudo ctr --namespace sdrr run -d docker.io/library/busybox:latest sdrr-leftover sleep 600` after `sudo ctr --namespace sdrr images pull docker.io/library/busybox:latest`). Expect exit 1, `the isolation rules were KEPT ...`, `sudo nft list tables` still shows `inet sdrr` and `bridge sdrr`, `sysctl net.ipv4.ip_forward` unchanged. Then `sudo ctr --namespace sdrr tasks kill -s KILL sdrr-leftover; sudo ctr --namespace sdrr containers rm sdrr-leftover; sudo ctr --namespace sdrr images rm docker.io/library/busybox:latest`, and `sudo npx sdrr remove` again finishes.
+
 ## Not covered by this list
 
 From m4 "Not covered here", updated:

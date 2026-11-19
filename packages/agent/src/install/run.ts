@@ -81,21 +81,39 @@ async function undoOne(ctx: InstallCtx, a: UndoAction): Promise<void> {
 }
 
 /**
+ * Called before an entry is undone; problems ([] = go ahead) stop the
+ * removal there: that entry and every OLDER one (undone after it) stay, and
+ * so does the manifest. See ops.ts rulesRemovalProblems.
+ */
+export type UndoGuard = (step: string) => Promise<string[]>;
+
+/** The isolation rules' entries ("nft", or a half-applied "nft:partial"). */
+export const isRulesStep = (step: string) => step === "nft" || step === "nft:partial";
+
+/**
  * Undo every manifest entry, newest first; within an entry, its actions
  * newest first. Keeps going after an error (best effort), reports every
  * failure, and deletes the manifest only when everything was undone.
+ * A `guard` that refuses an entry stops everything from that entry on
+ * (fail closed: e.g. the isolation rules stay while a job may still run).
  */
-export async function removeAll(ctx: InstallCtx, manifestPath: string): Promise<{ undone: number; errors: string[] }> {
+export async function removeAll(ctx: InstallCtx, manifestPath: string, guard?: UndoGuard): Promise<{ undone: number; errors: string[]; stoppedAt: string | null }> {
   const m = loadManifest(at(ctx, manifestPath));
-  if (!m) return { undone: 0, errors: [] };
+  if (!m) return { undone: 0, errors: [], stoppedAt: null };
   const errors: string[] = [];
   let undone = 0;
   for (const e of [...m.entries].reverse()) {
+    const refused = guard ? await guard(e.step) : [];
+    if (refused.length) {
+      errors.push(...refused.map((p) => `${e.step}: ${p}`));
+      ctx.log(`- NOT undone: ${e.title}, nor anything installed before it (${refused.join("; ")})`);
+      return { undone, errors, stoppedAt: e.step };
+    }
     ctx.log(`- undo: ${e.title}`);
     for (const a of [...e.undo].reverse()) {
       try { await undoOne(ctx, a); undone++; } catch (err) { errors.push(`${e.step}: ${String((err as Error).message ?? err)}`); }
     }
   }
   if (!errors.length) fsx.rm(ctx, manifestPath);
-  return { undone, errors };
+  return { undone, errors, stoppedAt: null };
 }

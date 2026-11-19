@@ -20,6 +20,7 @@ import { ChecksumMismatch, type InstallCtx } from "../src/install/ctx.ts";
 import { enrollTurnedOnForwarding, loadManifest } from "../src/install/manifest.ts";
 import { PINS, type Pins } from "../src/install/pins.ts";
 import { applyPlan, removeAll } from "../src/install/run.ts";
+import { removeMachine, rulesRemovalProblems } from "../src/ops.ts";
 import { INSTALL_STEPS, agentCodeStep, agentStep, engineConfigProblems, installedAgentDir, nodeBinProblems, type InstallInput } from "../src/install/steps.ts";
 import { spawnSync } from "node:child_process";
 import { symlinkSync } from "node:fs";
@@ -57,6 +58,8 @@ interface SysState {
   failOn?: (c: Call) => boolean;
   /** `nft -j list chains` stdout (unset: the command fails, as without nft JSON support). */
   chains?: string;
+  /** Container ids `ctr --namespace sdrr containers list --quiet` prints (default none). */
+  containers?: string[];
 }
 
 /** A fake Ubuntu host. Files live under `root`; commands mutate `s`. */
@@ -94,6 +97,9 @@ function fakeUbuntu(root: string, s: SysState) {
         if (a[0] === "unmask") s.masked.delete(a[1]!);
         if (a[0] === "enable") for (const u of a.slice(2)) s.enabled.add(u);
         if (a[0] === "disable") for (const u of a.slice(2)) s.enabled.delete(u);
+        if (a[0] === "stop") s.enabled.delete(a[1]!);
+        // Enabled with --now = running, in this fake.
+        if (a[0] === "is-active") return s.enabled.has(a[1]!) ? { stdout: "active\n" } : { code: 3, stdout: "inactive\n" };
         return {};
       }
       case "tar": {
@@ -123,6 +129,9 @@ function fakeUbuntu(root: string, s: SysState) {
         return { code: 1, stderr: `unexpected docker ${d.join(" ")}` };
       }
       case "sshd": return {};
+      case "ctr":
+        if (a.join(" ") === "--namespace sdrr containers list --quiet") return { stdout: (s.containers ?? []).map((x) => `${x}\n`).join("") };
+        return { code: 1, stderr: `unexpected ctr ${a.join(" ")}` };
       case "nft":
         if (a.join(" ") === "-j list chains") return s.chains !== undefined ? { stdout: s.chains } : { code: 1, stderr: "Error: unexpected nft" };
         return { code: 1, stderr: `unexpected nft ${a.join(" ")}` };
@@ -194,7 +203,7 @@ test("install then remove leaves the filesystem exactly as it was, and puts syst
   assert.ok(!s.masked.has("sleep.target"));
   assert.equal(s.enabled.size, 0);
   // Calling remove again is harmless.
-  assert.deepEqual(await removeAll(ctx, MANIFEST), { undone: 0, errors: [] });
+  assert.deepEqual(await removeAll(ctx, MANIFEST), { undone: 0, errors: [], stoppedAt: null });
 }));
 
 test("the agent runs from a root-owned copy under /opt/sdrr/agent, never from the checkout; remove takes the copy back", () => withTmp(async (root) => {
@@ -569,3 +578,78 @@ test("remove also takes back the agent's world-readable status dir", () => withT
   assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
   assert.deepEqual(snapshotTree(root), before);
 }));
+
+// ---------------------------------------------------------------- remove keeps the rules while a job may run
+
+test("remove: the agent and engine stopped, no container left -> the rules go last, everything is undone", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state();
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  const calls = (ctx.exec as ReturnType<typeof fakeExec>).calls;
+  const start = calls.length;
+  const r = await removeMachine(ctx, MANIFEST, null);
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.rulesKept, null);
+  assert.deepEqual(snapshotTree(root), before);
+  // The checks ran, and BEFORE the rules' unit was stopped.
+  const seq = calls.slice(start).map((c) => `${c.cmd} ${c.args.join(" ")}`);
+  const iActive = seq.indexOf("systemctl is-active sdrr-agent.service"), iCtr = seq.indexOf("ctr --namespace sdrr containers list --quiet");
+  const iNft = seq.indexOf("systemctl disable --now sdrr-nft.service");
+  assert.ok(iActive >= 0 && iCtr > iActive && iNft > iCtr, seq.join("\n"));
+  assert.ok(seq.indexOf("systemctl disable --now sdrr-docker.service") < iActive, "the engine is stopped first");
+}));
+
+test("remove: keeps the rules (and everything older) while the agent, the engine or a container may still run; exit path says why (negative cases)", () => withTmp(async (root) => {
+  const cases: Array<[string, Partial<SysState>, RegExp]> = [
+    ["agent won't stop", { failOn: (c) => c.cmd === "systemctl" && (c.args.join(" ") === "stop sdrr-agent.service" || c.args.join(" ") === "disable --now sdrr-agent.service") }, /sdrr-agent\.service is active/],
+    ["engine won't stop", { failOn: (c) => c.cmd === "systemctl" && c.args.join(" ") === "disable --now sdrr-docker.service" }, /sdrr-docker\.service is active/],
+    ["a container is left", { containers: ["4f2a9c0d1e"] }, /1 container\(s\) still exist in the rack's containerd namespace sdrr \(4f2a9c0d1e\)/],
+    ["ctr can't list", { failOn: (c) => c.cmd === "ctr" }, /can't list the rack's containers/],
+    ["systemctl can't answer", { failOn: (c) => c.cmd === "systemctl" && c.args[0] === "is-active" }, /sdrr-agent\.service is in an unknown state/],
+  ];
+  for (const [name, over, why] of cases) {
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root);
+    seedHost(root);
+    const before = snapshotTree(root);
+    const s = state();
+    const ctx = ctxFor(root, s);
+    await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+    Object.assign(s, over);
+    const r = await removeMachine(ctx, MANIFEST, null);
+    assert.ok(r.rulesKept && r.rulesKept.some((p) => why.test(p)), `${name}: ${JSON.stringify(r.rulesKept)}`);
+    assert.ok(r.errors.length > 0, name);
+    // The rules are still loaded and still in the file the unit loads at boot; forwarding as it was.
+    assert.ok(s.enabled.has("sdrr-nft.service"), `${name}: the rules' unit is still running`);
+    assert.ok(existsSync(join(root, "etc/sd-runner-rack/sdrr.nft")), name);
+    assert.equal(s.forward, "1", `${name}: nothing older than the rules was undone`);
+    assert.ok(s.installed.has("docker-ce"), name);
+    const kept = loadManifest(join(root, MANIFEST))!.entries.map((e) => e.step);
+    assert.deepEqual(kept.slice(0, 6), ["dirs", "docker-apt-repo", "packages", "runtime", "sysctl", "nft"], `${name}: the manifest still records them`);
+    // Fixed: a second remove finishes the job.
+    s.failOn = undefined;
+    s.containers = [];
+    s.enabled.delete("sdrr-agent.service");
+    s.enabled.delete("sdrr-docker.service");
+    const again = await removeMachine(ctx, MANIFEST, null);
+    assert.deepEqual(again.errors, [], name);
+    assert.equal(again.rulesKept, null);
+    assert.deepEqual(snapshotTree(root), before, `${name}: removed after the fix`);
+  }
+}));
+
+test("rulesRemovalProblems: only inactive/failed/unknown units and an empty container list pass", async () => {
+  const exec = (states: Record<string, string>, ctr: { code?: number; stdout?: string }) => fakeExec((c) => {
+    if (c.cmd === "systemctl" && c.args[0] === "is-active") return { stdout: `${states[c.args[1]!] ?? ""}\n`, code: states[c.args[1]!] === "active" ? 0 : 3 };
+    if (c.cmd === "ctr") return ctr;
+    return { code: 127 };
+  });
+  for (const st of ["inactive", "failed", "unknown"]) assert.deepEqual(await rulesRemovalProblems(exec({ "sdrr-agent.service": st, "sdrr-docker.service": st }, { stdout: "" })), [], st);
+  for (const st of ["active", "activating", "deactivating", "reloading", ""]) {
+    assert.equal((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": st }, { stdout: "" }))).length, 1, JSON.stringify(st));
+  }
+  assert.equal((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": "inactive" }, { stdout: "a\nb\nc\nd\n" }))).length, 1);
+  assert.match((await rulesRemovalProblems(exec({ "sdrr-agent.service": "inactive", "sdrr-docker.service": "inactive" }, { code: 1, stdout: "" })))[0]!, /can't list/);
+});

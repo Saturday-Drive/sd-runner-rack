@@ -75,6 +75,8 @@ export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: numb
   const host = fakeHost(k);
   const inner = host.exec.run.bind(host.exec);
   const sysctl = { forward: st.ipForward ?? "0" };
+  /** Units started (enable --now) and not stopped since, on THIS fake machine. */
+  const active = new Set<string>();
   // A machine that already has a rules file: it was loaded at boot (sdrr-nft.service).
   const rulesFile = st.root !== undefined ? join(st.root, "etc/sd-runner-rack/sdrr.nft") : null;
   if (rulesFile && existsSync(rulesFile)) host.loadRules(readFileSync(rulesFile, "utf8"));
@@ -88,6 +90,9 @@ export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: numb
         if (args.join(" ") === "enable --now sdrr-nft.service" && st.root !== undefined) {
           host.loadRules(readFileSync(rulesFile!, "utf8"));
         }
+        if (args[0] === "enable" && args[1] === "--now") active.add(args[2]!);
+        if ((args[0] === "disable" && args[1] === "--now") || args[0] === "stop") active.delete(args.at(-1)!);
+        if (args[0] === "is-active") return active.has(args[1]!) ? { code: 0, stdout: "active\n", stderr: "" } : { code: 3, stdout: "inactive\n", stderr: "" };
         return { code: 0, stdout: "", stderr: "" };
       }
       if (cmd === "sysctl") {
@@ -97,10 +102,16 @@ export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: numb
         if (args[0] === "-w" && w) { sysctl.forward = w[1]!; return { code: 0, stdout: "", stderr: "" }; }
         return { code: 1, stdout: "", stderr: "unexpected sysctl" };
       }
+      if (cmd === "ctr") {
+        // The rack's containerd namespace: whatever the fake engine still has.
+        host.exec.calls.push({ cmd, args: [...args], opts });
+        if (args.join(" ") === "--namespace sdrr containers list --quiet") return { code: 0, stdout: [...host.alive].map((n) => `${n}\n`).join(""), stderr: "" };
+        return { code: 1, stdout: "", stderr: "unexpected ctr" };
+      }
       return inner(cmd, args, opts);
     },
   };
-  return { exec, host, sysctl };
+  return { exec, host, sysctl, active };
 }
 
 /** A scripted broker + GitHub device flow, for command tests that don't need the real broker (the e2e test does). */

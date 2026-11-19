@@ -92,7 +92,7 @@ sudo npx sdrr cache purge  # wipe all mirrors and cached data
 sudo npx sdrr remove
 ```
 
-This revokes the machine with the broker and deletes its runners from GitHub. It then uninstalls everything enroll installed, replaying the install manifest in reverse: the agent, the rack's Docker instance, runtime, images, mirrors and their data, and the firewall rules. Afterwards, `sdrr doctor` should show nothing left behind. It exits 1 and lists what's left if anything couldn't be undone, or if the broker couldn't be reached (then ask a rack admin to revoke the machine); run it again once the cause is fixed.
+This revokes the machine with the broker and deletes its runners from GitHub. It then uninstalls everything enroll installed, replaying the install manifest in reverse: the agent, the rack's Docker instance, runtime, images, mirrors and their data, and the firewall rules. **The firewall rules go only once nothing can still run a job:** `sdrr-agent` and `sdrr-docker` must both be stopped (`systemctl is-active`) and the rack's containerd namespace must hold no container (`ctr --namespace sdrr containers list`). If any of that fails, remove keeps the rules and everything installed before them (forwarding, runtime, packages), says why, and exits 1. Afterwards, `sdrr doctor` should show nothing left behind. It exits 1 and lists what's left if anything couldn't be undone, or if the broker couldn't be reached (then ask a rack admin to revoke the machine); run it again once the cause is fixed.
 
 Exit codes for every command: 0 ok, 1 problem found or failed, 2 usage error, 3 refused by a safety guard (no terminal, CI, not root, or enroll stopped before registering).
 

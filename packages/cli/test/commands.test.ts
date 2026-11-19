@@ -280,6 +280,21 @@ test("remove: refusals and failures (negative cases): non-root, broker unreachab
   assert.ok(existsSync(p.manifestFile));
 }));
 
+test("remove: a container still in the rack's containerd namespace -> the rules are KEPT, exit 1, a re-run finishes once it's gone", () => withTmp(async (root) => {
+  seed(root);
+  const o: FakeMachineOptions = { steps: TEST_STEPS_WITH_NFT, ipForward: "0" };
+  assert.equal((await run(["enroll"], root, o)).code, EXIT.ok);
+  const r = await run(["remove"], root, { ...o, extraExec: (c) => (c.cmd === "ctr" ? { stdout: "4f2a9c0d1e\n" } : undefined) });
+  assert.equal(r.code, EXIT.problem);
+  assert.match(r.err, /the isolation rules were KEPT, with everything installed before them, because a job might still be running:\s+1 container\(s\) still exist in the rack's containerd namespace sdrr \(4f2a9c0d1e\)[\s\S]*run sudo npx sdrr remove again/);
+  assert.ok(!r.m.exec.calls.some((c) => c.cmd === "systemctl" && c.args.join(" ") === "disable --now sdrr-nft.service"), "the rules' unit is never stopped");
+  assert.ok(!r.m.exec.calls.some((c) => c.cmd === "sysctl" && c.args[0] === "-w"), "forwarding is left as it is");
+  assert.ok(existsSync(join(root, "etc/sd-runner-rack/sdrr.nft")) && existsSync(join(root, MANIFEST)));
+  const again = await run(["remove"], root, o);
+  assert.equal(again.code, EXIT.ok, again.err); // the key went in the first run (newer than the rules): nothing to revoke now
+  assert.ok(!existsSync(join(root, "etc/sd-runner-rack")), again.err);
+}));
+
 test("remove: a machine key others can read is refused, reported, and the rest still undone", () => withTmp(async (root) => {
   seed(root);
   assert.equal((await run(["enroll"], root)).code, EXIT.ok);

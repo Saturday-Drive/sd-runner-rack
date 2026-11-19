@@ -266,7 +266,11 @@ export async function removeCmd(rest: string[], sys: Sys, io: Out, help: string)
   else if (identity) problems.push(`couldn't revoke machine ${identity.machineId} with the broker (${safe(r.brokerError)}): ask a rack admin to revoke it`);
   else io.out("No machine key: this machine was never registered with the broker, so there is nothing to revoke.\n");
   io.out(`Undid ${r.undone} recorded change${r.undone === 1 ? "" : "s"}.\n`);
-  for (const e of r.errors) problems.push(`couldn't undo: ${safe(e)}`);
+  if (r.rulesKept) {
+    // Fail closed: a job may still run, so the LAN stays blocked.
+    problems.push(`the isolation rules were KEPT, with everything installed before them, because a job might still be running:\n      ${r.rulesKept.map((p) => safe(p)).join("\n      ")}\n    Once that's fixed, run sudo npx sdrr remove again`);
+  }
+  for (const e of r.errors) if (!r.rulesKept?.some((p) => e.endsWith(p))) problems.push(`couldn't undo: ${safe(e)}`);
   if (problems.length) {
     io.err(`sdrr remove: not everything was undone:\n  - ${problems.join("\n  - ")}\n` +
       (r.errors.length ? "The manifest is kept: fix the cause and run sudo npx sdrr remove again.\n" : ""));
