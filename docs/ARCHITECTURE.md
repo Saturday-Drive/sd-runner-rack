@@ -30,6 +30,7 @@ npm workspaces, one per component. Dependencies are pinned exactly in `package-l
 | `packages/cli` | The `sdrr` command a person runs. |
 | `packages/agent` | The agent's two services: the root `sdrr-agent` (the JIT loop, one job per fresh container, the log spool) and `sdrr-agent-net` (`net-main.ts`: the machine key and the broker client), and the socket between them (`ipc.ts`). |
 | `packages/isolation` | nftables rules, the hardened container spec, rack Docker Engine settings, the discovery self-test. Grows out of `bench/`. |
+| `packages/mirrors` | The warm-start layers ([CACHING.md](CACHING.md)): the image flavor contract and the cache mirrors on `sdrr-svc` (npm, PyPI, apt, the rack DNS cache, the flagged-off GitHub cache mirror) with their pinned images, generated configs, hardened container args and `sdrr cache purge`. |
 | `packages/scanner` | `sdrr scan`, ported from deviceRack. |
 | `broker` | The Cloudflare Worker: enrollment, approval, JIT, revoke, `/capacity`, `/logs`, `/heartbeat`, the watchdog. The only place the GitHub App key exists. |
 | `config/runner-group.json` | The expected runner group the watchdog enforces. `group_id: null` until admin setup, which keeps the rack paused. |
