@@ -490,6 +490,7 @@ $D ps                          # rack engine: different containers
 sudo iptables -S FORWARD       # the system Docker's FORWARD policy
 sudo grep -A1 '"net.ipv4.ip_forward"' /etc/sd-runner-rack/install-manifest.json
 sudo nft list chain inet sdrr forward
+sudo nft -j list chains | head -c 2000   # the JSON the agent reads: look for "hook": "forward", "policy": "drop"
 ```
 
 - [ ] The two `ps` lists differ. If the system Docker's `FORWARD` policy drops rack traffic, rack egress fails: record it; it's a design issue to solve before M6.
@@ -501,9 +502,11 @@ sudo nft list chain inet sdrr forward
   sudo ip route del 203.0.113.0/24
   ```
   and on s5 `sudo nft list chain inet sdrr forward` shows the first rule's counter going up.
+- [ ] **Forwarding was `1`, then the system Docker goes away:** `sudo systemctl disable --now docker.service docker.socket` (or uninstall it), `sudo iptables -P FORWARD ACCEPT` if the policy stays, then wait for the agent's next preflight (`journalctl -u sdrr-agent -f` shows `foreign forwarding: now dropped`, or run `sudo sdrr isolate --test`, which says FAILED until that preflight). The drop rule appears as the forward chain's first statement, `/etc/sd-runner-rack/sdrr.nft` has it (so a reboot loads it), and `sudo sdrr isolate --test` passes. Start Docker again: the next preflight leaves the rule out again.
+- [ ] `sudo nft -j list chains` on s5 prints the JSON `forward.ts` parses (`{"nftables": [... {"chain": {"family": "ip", "table": "filter", "name": "FORWARD", "hook": "forward", "type": "filter", "policy": "drop", ...}}]}` while Docker runs). If the format differs, record it: the agent then always keeps the drop.
 - [ ] **Both:** after `sudo sdrr remove`, `sysctl -n net.ipv4.ip_forward` is the value from before enroll, and `/etc/sysctl.d/90-sdrr.conf` is gone.
 
-**Proves:** two daemons coexist (Docker's "Run multiple daemons" setup with `iptables: false`, own containerd namespace `sdrr`). If enroll turned forwarding on, the host forwards only rack traffic; if the owner already forwarded, their routing is untouched.
+**Proves:** two daemons coexist (Docker's "Run multiple daemons" setup with `iptables: false`, own containerd namespace `sdrr`). If enroll turned forwarding on, the host forwards only rack traffic; if the owner already forwarded, their routing is untouched only while another firewall still drops forwarding by default, and the drop comes back when that firewall goes.
 **Marker:** SANDBOX "The rack's Docker Engine" 🔶 (*Needs testing beside an existing Docker install*) → ✅. NETWORK-ISOLATION "The owner's own forwarding" 🔶 → ✅ for both cases (its ⚠️ about forwarding turned on *after* enroll stays).
 
 ### 9.4 The full self-test under the chosen runtime

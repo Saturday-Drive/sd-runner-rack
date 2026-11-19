@@ -5,7 +5,7 @@ import * as agent from "../src/index.ts";
 import { buildAgent, mutex, slotCount } from "../src/main.ts";
 import { parseAgentConfig } from "../src/config.ts";
 import { pathsUnder } from "../src/state.ts";
-import { BASE_IMAGE } from "./fakehost.ts";
+import { BASE_IMAGE, DOCKER_FORWARD_DROP, fakeHost, nftChains } from "./fakehost.ts";
 import { fakeExec, quietLog, withTmp } from "./helpers.ts";
 
 test("@sdrr/agent exports the library functions the CLI wires up", () => {
@@ -93,7 +93,7 @@ test("buildAgent runs slotsFor's number of slots", () => withTmp(async (dir) => 
   assert.equal(big.slots.length, 2);
 }));
 
-test("buildAgent takes the foreign-forward drop from the install manifest; unreadable = drop (fail closed)", () => withTmp(async (dir) => {
+test("buildAgent starts with the drop and wires the decision (manifest + the host's firewall now); unreadable = drop (fail closed)", () => withTmp(async (dir) => {
   const cfg = parseAgentConfig(JSON.stringify({
     broker_url: "https://broker.example.org", slots: 1, runtime: "gvisor", images: { base: BASE_IMAGE },
     runner_version: "2.338.2", runner_deadline: null, probe_node: "/usr/local/bin/node",
@@ -107,11 +107,15 @@ test("buildAgent takes the foreign-forward drop from the install manifest; unrea
   const key = { machine_id: "abcdefghij", public_key: k.publicKey, private_key: k.privateKey };
   const manifest = (value: string) => () => ({ schema: 1 as const, tool: "sdrr" as const, created_at: "x",
     entries: [{ step: "sysctl", title: "t", at: "x", undo: [{ op: "sysctl" as const, key: "net.ipv4.ip_forward", value }] }] });
-  const build = (readManifest: (p: string) => never | ReturnType<ReturnType<typeof manifest>>, log = quietLog()) =>
-    ({ a: buildAgent(cfg.value, key, pathsUnder(dir), { exec: fakeExec(), log, memTotalGib: 8, cpuCount: 2, readManifest }), log });
-  assert.equal(build(manifest("1")).a.o.config.spec.dropForeignForward, false, "owner already forwarded");
-  assert.equal(build(manifest("0")).a.o.config.spec.dropForeignForward, true, "enroll turned it on");
-  const bad = build(() => { throw new Error("not an sdrr install manifest"); });
-  assert.equal(bad.a.o.config.spec.dropForeignForward, true);
-  assert.ok(bad.log.lines.some((l) => /can't read the install manifest.*forwarding only rack traffic/.test(l)));
+  // The host's firewall: a system Docker's FORWARD chain with policy drop.
+  const exec = fakeHost({ chains: nftChains([DOCKER_FORWARD_DROP]) }).exec;
+  const build = (readManifest: (p: string) => never | ReturnType<ReturnType<typeof manifest>>) =>
+    buildAgent(cfg.value, key, pathsUnder(dir), { exec, log: quietLog(), memTotalGib: 8, cpuCount: 2, readManifest });
+  // Before any preflight: the fail-closed side, whatever the manifest says.
+  assert.equal(build(manifest("1")).o.config.spec.dropForeignForward, true);
+  assert.equal((await build(manifest("1")).d.forwardDrop!()).drop, false, "owner already forwarded and Docker drops forwarding");
+  assert.equal((await build(manifest("0")).d.forwardDrop!()).drop, true, "enroll turned it on");
+  const bad = await build(() => { throw new Error("not an sdrr install manifest"); }).d.forwardDrop!();
+  assert.equal(bad.drop, true);
+  assert.match(bad.reason, /can't read the install manifest.*forwards only rack traffic/);
 }));

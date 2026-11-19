@@ -14,8 +14,11 @@ import { newRegistry } from "../src/registry.ts";
 import { listSpool } from "../src/spool.ts";
 import { spec } from "../../isolation/test/fixtures.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
-import { BASE_IMAGE, NODE_IMAGE, RACK_NETWORKS, fakeHost, isolatedIO, rackNet, type HostKnobs } from "./fakehost.ts";
-import { dockerCalls, fakeExec, quietLog, withTmp } from "./helpers.ts";
+import { BASE_IMAGE, DOCKER_FORWARD_DROP, NODE_IMAGE, RACK_NETWORKS, fakeHost, isolatedIO, nftChains, rackNet, type HostKnobs } from "./fakehost.ts";
+import { decideForwardDrop } from "../src/forward.ts";
+import { readFileSync } from "node:fs";
+import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
+import { dockerCalls, fakeExec, manifestWith, quietLog, withTmp } from "./helpers.ts";
 
 const GIB = 2 ** 30;
 const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-7", labels: ["self-hosted", "sd-rack", "linux", "x64"], encoded_jit_config: "eyJqaXQiOjF9", expires_at: "2026-11-19T12:00:00Z" };
@@ -557,4 +560,55 @@ test("agent: a non-retryable broker error (bad_request) is reported unhealthy an
   assert.equal(st.slots[1]!.state, "unhealthy");
   await agent.slotOnce(1, r.backoff);
   assert.deepEqual(jitCalls, [1, 1]);
+}));
+
+test("preflight re-decides the foreign-forward drop every time: Docker's FORWARD drop goes away -> the drop comes back (fail closed)", () => withTmp(async (dir) => {
+  const k: HostKnobs = { chains: nftChains([DOCKER_FORWARD_DROP]) };
+  let record = "1";
+  const { d, host, log } = await setup(dir, k);
+  d.forwardDrop = () => decideForwardDrop(host.exec, () => manifestWith(record));
+  const c: JobConfig = { ...CONFIG, spec: spec() };
+  const rules = () => readFileSync(join(dir, "sdrr.nft"), "utf8");
+  // "1" + Docker's FORWARD policy drop: no drop loaded, and the verifier expects none.
+  assert.equal((await runOneJob(d, c, 0)).kind, "done");
+  assert.equal(c.spec.dropForeignForward, false);
+  assert.ok(!rules().includes(FOREIGN_FORWARD_DROP));
+  assert.ok(log.lines.some((l) => /foreign forwarding: now left alone .*ip filter FORWARD/.test(l)));
+  // The owner uninstalls Docker: no other drop policy. The next preflight puts the drop back.
+  k.chains = nftChains();
+  assert.equal((await runOneJob(d, c, 0)).kind, "done");
+  assert.equal(c.spec.dropForeignForward, true);
+  assert.ok(rules().includes(FOREIGN_FORWARD_DROP));
+  // The ruleset can't be read: drop.
+  k.chains = nftChains([DOCKER_FORWARD_DROP]);
+  assert.equal((await runOneJob(d, c, 0)).kind, "done");
+  assert.equal(c.spec.dropForeignForward, false);
+  k.chainsFail = true;
+  assert.equal((await runOneJob(d, c, 0)).kind, "done");
+  assert.equal(c.spec.dropForeignForward, true);
+  // "0": drop, even with Docker's policy.
+  k.chainsFail = false;
+  record = "0";
+  assert.equal((await runOneJob(d, c, 0)).kind, "done");
+  assert.equal(c.spec.dropForeignForward, true);
+  // A decision that throws, or none wired: drop.
+  record = "1";
+  d.forwardDrop = async () => { throw new Error("boom"); };
+  await runOneJob(d, { ...c, spec: spec({ dropForeignForward: false }) }, 0).then((r) => assert.equal(r.kind, "done"));
+  delete d.forwardDrop;
+  const c2: JobConfig = { ...CONFIG, spec: spec({ dropForeignForward: false }) };
+  assert.equal((await runOneJob(d, c2, 0)).kind, "done");
+  assert.equal(c2.spec.dropForeignForward, true);
+}));
+
+test("preflight: rules loaded without the drop, but the decision now says drop -> verified against the decision (negative case)", () => withTmp(async (dir) => {
+  // nft -f "loads" but the listing stays the one WITHOUT the drop (e.g. a stale table): verification must fail.
+  const { FIXTURE_INET_NO_DROP } = await import("./fakehost.ts");
+  const k: HostKnobs = { chains: nftChains(), listing: { inet: FIXTURE_INET_NO_DROP, bridge: FIXTURE_BRIDGE } };
+  const { d, host, jitCalls } = await setup(dir, k);
+  d.forwardDrop = () => decideForwardDrop(host.exec, () => manifestWith("1"));
+  const r = await runOneJob(d, { ...CONFIG, spec: spec({ dropForeignForward: false }) }, 0);
+  assert.equal(r.kind, "unhealthy");
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /^rules: .*chain forward lacks/.test(p)));
+  assert.deepEqual(jitCalls, [], "never asks for a job");
 }));

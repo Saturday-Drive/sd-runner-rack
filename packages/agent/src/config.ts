@@ -75,9 +75,11 @@ export type AgentConfig = ReturnType<typeof agentConfigV> extends Result<infer T
 
 /**
  * The ruleset spec (isolation) the config describes. `dropForeignForward`
- * isn't in agent.json: it's what enroll recorded in the install manifest
- * (enrollTurnedOnForwarding). The default, true, is the fail-closed side:
- * the host forwards nothing but rack traffic.
+ * isn't in agent.json: it is decided by forward.ts (decideForwardDrop), from
+ * the install manifest AND the host's firewall right now, at enroll, at every
+ * agent preflight and by the CLI (rulesetSpecNow). Never pass anything but
+ * that decision. The default, true, is the fail-closed side: the host
+ * forwards nothing but rack traffic.
  */
 export function rulesetSpec(c: AgentConfig, dropForeignForward = true): RulesetSpec {
   return {

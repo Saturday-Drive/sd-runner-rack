@@ -46,3 +46,7 @@ export function quietLog(): ((m: string) => void) & { lines: string[] } {
   f.lines = lines;
   return f;
 }
+
+/** An install manifest whose sysctl step recorded `value` as net.ipv4.ip_forward before enroll. */
+export const manifestWith = (value: string): import("../src/install/manifest.ts").Manifest => ({ schema: 1, tool: "sdrr", created_at: "x",
+  entries: [{ step: "sysctl", title: "t", at: "x", undo: [{ op: "sysctl", key: "net.ipv4.ip_forward", value }] }] });

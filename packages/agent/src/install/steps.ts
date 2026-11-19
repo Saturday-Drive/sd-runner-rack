@@ -13,7 +13,8 @@ import { PATHS } from "@sdrr/shared";
 import { Docker } from "../docker.ts";
 import { STATUS_DIR } from "../state.ts";
 import { at, downloadVerified, fsx, pins, type InstallCtx } from "./ctx.ts";
-import { IP_FORWARD_KEY, StepFailed, enrollTurnedOnForwarding, type Manifest, type UndoAction } from "./manifest.ts";
+import { decideForwardDrop } from "../forward.ts";
+import { IP_FORWARD_KEY, StepFailed, type Manifest, type UndoAction } from "./manifest.ts";
 import { HOST_PACKAGES, RUNTIME_ROOT, gvisorDir, kataDir } from "./pins.ts";
 
 export interface InstallInput {
@@ -240,7 +241,9 @@ export const sysctlStep: Step = {
     const before = (await run(ctx, "sysctl", ["-n", IP_FORWARD_KEY])).trim();
     // This undo action is also THE record of whether enroll turned forwarding
     // on (manifest.ts enrollTurnedOnForwarding): "0" = it did, so the rules
-    // get the foreign-forward drop; "1" = the owner already forwarded.
+    // get the foreign-forward drop; "1" = the owner already forwarded, and the
+    // drop is left out only while another firewall drops forwarding
+    // (forward.ts decideForwardDrop, re-decided at every agent preflight).
     // `sdrr remove` puts this exact value back.
     const undo: UndoAction[] = [snapshot(ctx, file), { op: "sysctl", key: IP_FORWARD_KEY, value: before || "0" }];
     fsx.write(ctx, file, "# sd-runner-rack: the rack's own NAT (inet sdrr) needs forwarding. Removed by sdrr remove.\nnet.ipv4.ip_forward = 1\n", 0o644);
@@ -272,9 +275,13 @@ export const nftStep: Step = {
   id: "nft", title: "Load the isolation rules, at boot too (before the rack engine)",
   async apply(ctx, input, done) {
     const rules = `${PATHS.configDir}/sdrr.nft`, unit = `/etc/systemd/system/${NFT_UNIT}`;
-    // The foreign-forward drop follows what the sysctl step recorded, never
-    // the caller's spec: only the manifest knows the value before enroll.
-    fsx.write(ctx, rules, generateRuleset({ ...input.spec, dropForeignForward: enrollTurnedOnForwarding(done) }), 0o600);
+    // The foreign-forward drop is decided by forward.ts, never by the caller's
+    // spec: what the sysctl step recorded (only the manifest knows the value
+    // before enroll) AND whether another firewall drops forwarding right now.
+    // The agent and the CLI decide it the same way.
+    const forward = await decideForwardDrop(ctx.exec, () => done);
+    ctx.log(`  foreign forwarding: ${forward.drop ? "dropped" : "left alone"} (${forward.reason})`);
+    fsx.write(ctx, rules, generateRuleset({ ...input.spec, dropForeignForward: forward.drop }), 0o600);
     fsx.write(ctx, unit, nftUnit(rules), 0o644);
     // Undo runs last-first: disable (ExecStop deletes the tables), remove the unit, reload, remove the rules.
     const undo: UndoAction[] = [

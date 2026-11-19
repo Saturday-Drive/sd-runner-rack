@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { generateMachineKey } from "@sdrr/shared";
 import { loadManifest, parseAgentConfig, saveManifest, writeStatus, type Status } from "@sdrr/agent";
@@ -16,7 +16,9 @@ import { isolatedIO } from "../../agent/test/fakehost.ts";
 import { withTmp } from "../../agent/test/helpers.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
 import { canRead } from "../src/machine.ts";
-import { PERSON, fakeMachine, rackSettings, scriptedWeb, type FakeMachineOptions } from "./machine.ts";
+import { PERSON, TEST_STEPS_WITH_NFT, fakeMachine, rackSettings, scriptedWeb, type FakeMachineOptions } from "./machine.ts";
+import { DOCKER_FORWARD_DROP, nftChains } from "../../agent/test/fakehost.ts";
+import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
 import { s5Like, wslDev } from "./helpers.ts";
 
 async function run(argv: string[], root: string, o: FakeMachineOptions = {}, sys = s5Like()) {
@@ -309,6 +311,40 @@ test("isolate --test: usage, root, enrolled; passes when isolated, fails (exit 1
   const leaky = await run(["isolate", "--test"], root, { knobs: { probeIO: isolatedIO({ tcp: async (ip) => (ip === "192.168.77.1" ? "connected" : "blocked") }) } });
   assert.equal(leaky.code, EXIT.problem);
   assert.match(leaky.err, /self-test: check tcp:router failed/);
+}));
+
+test("enroll + isolate --test with the real sysctl and nft steps: the CLI expects the drop exactly as the nft step and the agent decide it", () => withTmp(async (root) => {
+  const docker = nftChains([DOCKER_FORWARD_DROP]);
+  // [ip_forward before enroll, the host's firewall now, drop expected]
+  const cases: Array<[string, string, boolean]> = [["1", docker, false], ["1", nftChains(), true], ["0", docker, true], ["0", nftChains(), true]];
+  for (const [fwd, chains, drop] of cases) {
+    rmSync(root, { recursive: true, force: true });
+    seed(root);
+    const o: FakeMachineOptions = { steps: TEST_STEPS_WITH_NFT, ipForward: fwd, knobs: { chains } };
+    const e = await run(["enroll"], root, o);
+    // Before the fix, a recorded "1" + Docker made enroll fail its own self-test here (the CLI demanded a drop that wasn't loaded).
+    assert.equal(e.code, EXIT.ok, `ip_forward ${fwd}, drop ${drop}: ${e.err}`);
+    assert.deepEqual(loadManifest(join(root, MANIFEST))!.entries.map((x) => x.step).slice(0, 3), ["dirs", "sysctl", "nft"]);
+    assert.equal(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FOREIGN_FORWARD_DROP), drop);
+    const iso = await run(["isolate", "--test"], root, o);
+    assert.equal(iso.code, EXIT.ok, `ip_forward ${fwd}, drop ${drop}: ${iso.err}`);
+  }
+}));
+
+test("isolate --test: Docker's FORWARD drop went away since the rules were loaded -> FAILED, saying the drop is expected (negative case)", () => withTmp(async (root) => {
+  seed(root);
+  const o: FakeMachineOptions = { steps: TEST_STEPS_WITH_NFT, ipForward: "1", knobs: { chains: nftChains([DOCKER_FORWARD_DROP]) } };
+  assert.equal((await run(["enroll"], root, o)).code, EXIT.ok);
+  // The owner uninstalls Docker; the loaded rules (no drop) are now wrong until the agent's next preflight.
+  const r = await run(["isolate", "--test"], root, { ...o, knobs: { chains: nftChains() } });
+  assert.equal(r.code, EXIT.problem);
+  assert.match(r.err, /rules: chain forward lacks: iifname != \{ "sdrr0", "sdrr-svc" \}/);
+  assert.match(r.err, /foreign forwarding expected dropped: IPv4 forwarding was on before enroll, but no other firewall drops forwarded traffic/);
+  assert.equal(dockerRuns(r.m.exec.calls).length, 0, "no self-test container when the rules are wrong");
+  // nft can't list the chains: the drop is expected too (fail closed).
+  const blind = await run(["isolate", "--test"], root, { ...o, knobs: { chainsFail: true } });
+  assert.equal(blind.code, EXIT.problem);
+  assert.match(blind.err, /foreign forwarding expected dropped/);
 }));
 
 // ---------------------------------------------------------------- cache purge

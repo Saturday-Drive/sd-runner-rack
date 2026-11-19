@@ -29,6 +29,7 @@ export * from "./checks.ts";
 export * from "./config.ts";
 export * from "./docker.ts";
 export * from "./enroll.ts";
+export * from "./forward.ts";
 export * from "./hostfacts.ts";
 export * from "./images.ts";
 export * from "./job.ts";

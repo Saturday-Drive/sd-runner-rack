@@ -20,11 +20,11 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ADMIN_TEAM, type AgentStatus } from "@sdrr/shared";
-import { printable } from "@sdrr/isolation";
+import { printable, type RulesetSpec } from "@sdrr/isolation";
 import {
   BrokerClient, CONFIG_FILE, Docker, EnrollRefused, KEY_PATH, cachePurge, checkRules, defaultPaths, enroll, enrollHostProblems,
   isolateTest, jobLimits, loadAgentConfig, loadManifest, loadMachineKey, newRegistry, pauseMachine, realEnrollProbes, removeMachine,
-  mirrorOptions, resumeMachine, rulesetSpec, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type InstallCtx,
+  mirrorOptions, resumeMachine, rulesetSpec, rulesetSpecNow, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type InstallCtx,
   type InstallInput,
 } from "@sdrr/agent";
 import { mirrorCatalog } from "@sdrr/mirrors";
@@ -61,8 +61,7 @@ function enrolledConfig(m: Machine): AgentConfig {
 }
 
 /** The FULL discovery self-test in a real job container on the rack engine (checks.runSelftest). */
-async function fullSelftest(m: Machine, c: AgentConfig): Promise<CheckResult> {
-  const spec = rulesetSpec(c);
+async function fullSelftest(m: Machine, c: AgentConfig, spec: RulesetSpec): Promise<CheckResult> {
   const limits = { ...jobLimits(c.limits, c.slots, m.memTotalGib, m.cpuCount), pids: c.limits.pids };
   const r = await runSelftest(
     { docker: new Docker(m.exec), registry: newRegistry(), scratch: { root: m.paths.scratchRoot, chown: m.chown, log: m.log },
@@ -73,8 +72,21 @@ async function fullSelftest(m: Machine, c: AgentConfig): Promise<CheckResult> {
   return { ok: r.ok, problems: r.problems };
 }
 
-/** `isolate --test`: the loaded rules verified (never re-applied: this only tests), then the full self-test. */
-const isolation = (m: Machine, c: AgentConfig) => isolateTest(() => checkRules(m.exec, rulesetSpec(c)), () => fullSelftest(m, c));
+/**
+ * `isolate --test`: the loaded rules verified (never re-applied: this only
+ * tests), then the full self-test. The spec is the agent's: rulesetSpecNow
+ * decides the foreign-forward drop exactly as the nft step and every agent
+ * preflight do (install manifest + the host's firewall now, fail closed).
+ * If the answer changed since the agent last loaded the rules (e.g. the
+ * system Docker was just removed), this FAILS until the agent's next
+ * preflight re-applies them, which is the truth: until then the host routes.
+ */
+async function isolation(m: Machine, c: AgentConfig): Promise<CheckResult> {
+  const { spec, forward } = await rulesetSpecNow(c, m.exec, at(m, MANIFEST));
+  const r = await isolateTest(() => checkRules(m.exec, spec), () => fullSelftest(m, c, spec));
+  // Say which way the drop was decided when the rules don't match: that's the first thing to look at.
+  return r.ok ? r : { ok: false, problems: [...r.problems, `(foreign forwarding expected ${forward.drop ? "dropped" : "left alone"}: ${forward.reason})`] };
+}
 
 function helpOnly(f: Record<string, string | true>, io: Out, help: string): boolean {
   if (f.help) io.out(help);
@@ -101,7 +113,8 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
   if (!built.ok) { io.err(`sdrr enroll: ${safe(built.error, 500)}\nNothing was changed.\n`); return EXIT_PROBLEM; }
   const c = built.value;
   const input: InstallInput = {
-    runtime: c.runtime, spec: rulesetSpec(c), agentConfigJson: `${JSON.stringify(c, null, 2)}\n`,
+    // The nft step replaces dropForeignForward with forward.ts's decision (true here is only the fail-closed placeholder).
+    runtime: c.runtime, spec: rulesetSpec(c, true), agentConfigJson: `${JSON.stringify(c, null, 2)}\n`,
     images: Object.values(c.images).filter((x): x is string => typeof x === "string"),
     probeSource: m.probeSource, agentSource: m.agentSource, nodeBin: m.nodeBin,
   };

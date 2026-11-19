@@ -28,6 +28,7 @@ import {
 } from "@sdrr/isolation";
 import { JIT_CONFIG_ENV, RUNNER_USER } from "@sdrr/shared";
 import { checkEngine, checkRules, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
+import type { ForwardDecision } from "./forward.ts";
 import { BrokerError } from "./broker.ts";
 import type { Docker } from "./docker.ts";
 import { runnerExpired, type ImageManager } from "./images.ts";
@@ -46,6 +47,12 @@ export interface JobConfig {
   limits: { memory: string; cpus: string; pids: number };
   diskFloorBytes: number;
   jobMaxMs: number;
+  /**
+   * The spec the rules were last applied with. Its dropForeignForward is
+   * re-decided at EVERY preflight (forward.ts) and written back here, under
+   * the preflight lock, so the mid-job rules check (S4) verifies exactly
+   * what the last preflight loaded. Until the first preflight it is true.
+   */
   spec: RulesetSpec;
 }
 
@@ -78,6 +85,13 @@ export interface JobDeps {
    * Checked key by key by the container builder and checker.
    */
   jobEnv: () => Record<string, string>;
+  /**
+   * Whether the rules carry the foreign-forward drop right now
+   * (forward.ts decideForwardDrop: the install manifest AND the host's
+   * firewall). Unset means drop (fail closed). Must not throw; if it does,
+   * the drop is kept.
+   */
+  forwardDrop?: () => Promise<ForwardDecision>;
 }
 
 export type JobOutcome =
@@ -152,6 +166,16 @@ export async function preflight(d: JobDeps, c: JobConfig): Promise<CheckResult> 
     const t = d.fsType(d.scratch.root);
     if (RAM_FS.has(t)) problems.push(`scratch ${d.scratch.root} is on a RAM filesystem (tmpfs/ramfs): job scratch must be on the SSD`);
   } catch (e) { problems.push(`can't read the scratch filesystem type: ${String((e as Error).message)}`); }
+  // Re-decide the foreign-forward drop every time (fail closed): forwarding
+  // that was the owner's at enroll may since have lost the firewall that
+  // made it safe (system Docker uninstalled) while 90-sdrr.conf still turns
+  // forwarding on at every boot.
+  let forward: ForwardDecision;
+  try { forward = d.forwardDrop ? await d.forwardDrop() : { drop: true, reason: "no forwarding decision wired: the host forwards only rack traffic" }; } catch (e) {
+    forward = { drop: true, reason: `couldn't decide (${printable(String((e as Error).message ?? e), 200)}): the host forwards only rack traffic` };
+  }
+  if (forward.drop !== c.spec.dropForeignForward) d.log(`foreign forwarding: now ${forward.drop ? "dropped" : "left alone"} (${forward.reason})`);
+  c.spec = { ...c.spec, dropForeignForward: forward.drop };
   const rules = await ensureRules(d.exec, c.spec, d.paths.rulesFile);
   if (!rules.ok) problems.push(...rules.problems.map((p) => `rules: ${p}`));
   else d.registry.halt = null; // re-applied and verified: jobs may run again

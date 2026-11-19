@@ -17,7 +17,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { generateMachineKey, JIT_CONFIG_ENV, parseAgentStatus } from "@sdrr/shared";
@@ -27,7 +27,9 @@ import {
 } from "@sdrr/agent";
 import { main } from "@sdrr/cli";
 import { ORIGIN, World } from "../../broker/test/helpers/world.ts";
-import { HOST_FACTS, PERSON, fakeMachine, machineExec, type FakeMachineOptions } from "../../packages/cli/test/machine.ts";
+import { HOST_FACTS, PERSON, TEST_STEPS_WITH_NFT, fakeMachine, machineExec, type FakeMachineOptions } from "../../packages/cli/test/machine.ts";
+import { DOCKER_FORWARD_DROP, nftChains } from "../../packages/agent/test/fakehost.ts";
+import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
 import { s5Like } from "../../packages/cli/test/helpers.ts";
 import { canRead } from "../../packages/cli/src/machine.ts";
 import type { HostKnobs } from "../../packages/agent/test/fakehost.ts";
@@ -82,7 +84,9 @@ function agentFor(root: string, fetch: FetchLike, knobs: HostKnobs = {}) {
   const paths = fakeMachine(root).paths;
   const config = loadAgentConfig(paths.configDir + "/agent.json");
   const key = loadMachineKey(paths.configDir + "/machine.key", { mode: 0o100600, uid: 0 });
-  const { exec, host } = machineExec({ diag: { "Runner_20261119-120000-utc.log": `runner ok\nAuthorization: token ${LEAKED}\n` }, ...knobs });
+  // The caller's knobs object itself (not a copy), so a test can change the host while the agent runs.
+  knobs.diag ??= { "Runner_20261119-120000-utc.log": `runner ok\nAuthorization: token ${LEAKED}\n` };
+  const { exec, host } = machineExec(knobs);
   const log = quietLog();
   const agent: Agent = buildAgent(config, key, paths, { exec, fetch, log, memTotalGib: 7.1, cpuCount: 4 });
   agent.d.host = async () => HOST_FACTS;
@@ -277,6 +281,43 @@ test("e2e negative: a request signed with another key is 401 on every machine en
   assert.equal((await w.store.getMachine(key.machine_id))?.status, "approved", "a forged revoke changes nothing");
   assert.equal(w.gh.runners.size, 0, "no runner was minted");
   assert.deepEqual(w.gh.violations, []);
+}));
+
+test("e2e: ip_forward recorded '1' or '0', with the real sysctl and nft steps: enroll, the agent's preflight and isolate --test decide the drop alike", () => withTmp(async (root) => {
+  for (const fwd of ["1", "0"]) {
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(join(root, "etc/sysctl.d"), { recursive: true }); // there before enroll, like on Ubuntu
+    const { w, fetch, before } = await setup(root);
+    const knobs = { chains: nftChains([DOCKER_FORWARD_DROP]) }; // a running system Docker
+    const opts: FakeMachineOptions = { ...ROOT_OPTS(fetch), steps: TEST_STEPS_WITH_NFT, ipForward: fwd, knobs };
+    const e = await sdrr(["enroll"], root, opts);
+    assert.equal(e.code, 0, `ip_forward ${fwd}: ${e.err}`);
+    const drop = fwd !== "1";
+    assert.equal(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FOREIGN_FORWARD_DROP), drop);
+    // The agent, approved: its preflight decides the same, loads it and verifies it.
+    const a = agentFor(root, fetch, knobs);
+    assert.equal((await w.req("POST", `/machines/${a.key.machine_id}/approve`, { headers: { authorization: "Bearer tok-admin" } })).status, 200);
+    await w.tick();
+    await firstMinute(a.agent, w);
+    assert.equal(a.agent.o.config.spec.dropForeignForward, drop);
+    assert.equal((await a.agent.slotOnce(0, 0)).outcome.kind, "done");
+    const iso = await sdrr(["isolate", "--test"], root, opts);
+    assert.equal(iso.code, 0, `ip_forward ${fwd}: ${iso.err}`);
+    if (fwd === "1") {
+      // The owner uninstalls Docker: isolate --test fails until the agent's next preflight puts the drop back.
+      knobs.chains = nftChains();
+      assert.equal((await sdrr(["isolate", "--test"], root, opts)).code, 1);
+      assert.equal((await a.agent.slotOnce(0, 0)).outcome.kind, "done");
+      assert.equal(a.agent.o.config.spec.dropForeignForward, true);
+      assert.ok(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FOREIGN_FORWARD_DROP), "the boot-time rules file carries the drop too");
+      const again = await sdrr(["isolate", "--test"], root, opts);
+      assert.equal(again.code, 0, again.err);
+    }
+    const removed = await sdrr(["remove"], root, opts);
+    assert.equal(removed.code, 0, removed.err);
+    assert.deepEqual(snapshotTree(root), before, "remove undoes the sysctl and nft steps too");
+    assert.deepEqual(w.gh.violations, []);
+  }
 }));
 
 test("e2e: the agent's device-flow client against FakeGitHub's endpoints (pending, then the token)", async () => {

@@ -18,7 +18,8 @@ import { loadAgentConfig, loadMachineKey, rulesetSpec, type AgentConfig, type Ma
 import { Docker } from "./docker.ts";
 import { collectHostFacts, hostControlPorts, jobLimits } from "./hostfacts.ts";
 import { ImageManager } from "./images.ts";
-import { enrollTurnedOnForwarding, loadManifest, type Manifest } from "./install/manifest.ts";
+import { decideForwardDropAt } from "./forward.ts";
+import type { Manifest } from "./install/manifest.ts";
 import { MirrorManager, mirrorOptions } from "./mirrors.ts";
 import { installSignalCleanup, newRegistry } from "./registry.ts";
 import { realScratchDeps } from "./scratch.ts";
@@ -33,25 +34,6 @@ export function mutex(): <T>(fn: () => Promise<T>) => Promise<T> {
     tail = run.catch(() => undefined);
     return run;
   };
-}
-
-/**
- * Whether the rules carry the foreign-forward drop, from what enroll
- * recorded (install manifest). An unreadable or corrupt manifest means
- * "drop" (fail closed: the host routes only rack traffic), and says so.
- */
-export function forwardDropFromManifest(path: string, log: (m: string) => void,
-  read: (p: string) => Manifest | null = loadManifest): boolean {
-  let m: Manifest | null;
-  try { m = read(path); } catch (e) {
-    log(`can't read the install manifest ${path} (${printable(String((e as Error).message ?? e), 200)}): forwarding only rack traffic`);
-    return true;
-  }
-  const drop = enrollTurnedOnForwarding(m);
-  if (!m) log(`no install manifest at ${path}: forwarding only rack traffic`);
-  else log(drop ? "enroll turned IPv4 forwarding on: the host forwards only rack traffic"
-    : "IPv4 forwarding was already on before enroll: the owner's own forwarding is left alone");
-  return drop;
 }
 
 /**
@@ -76,7 +58,9 @@ export function buildAgent(c: AgentConfig, key: MachineKey, paths: AgentPaths,
   const broker = new BrokerClient({ baseUrl: c.broker_url, fetch: o.fetch, identity: { machineId: key.machine_id, privateKey: key.private_key } });
   const images = new ImageManager(docker, log);
   images.want(c.images);
-  const spec = rulesetSpec(c, forwardDropFromManifest(paths.manifestFile, log, o.readManifest));
+  // Starts on the fail-closed side (drop); every preflight re-decides it
+  // (job.ts, deps.forwardDrop below: the manifest AND the host's firewall).
+  const spec = rulesetSpec(c, true);
   const gatewayIp = c.network.job_subnet.replace(/\.\d+\/\d+$/, ".1");
   const memTotalGib = o.memTotalGib ?? totalmem() / 2 ** 30;
   const slots = slotCount(memTotalGib, c.slots, log);
@@ -92,6 +76,7 @@ export function buildAgent(c: AgentConfig, key: MachineKey, paths: AgentPaths,
     controls: (ip, ports) => hostControlPorts(ip, ports),
     freeBytes, fsType: (p) => statfsSync(p).type, isPaused: () => isPaused(paths), now: Date.now, newId: () => randomBytes(5).toString("hex"), log,
     preflightLock: mutex(),
+    forwardDrop: () => decideForwardDropAt(exec, paths.manifestFile, o.readManifest),
     heartbeat: (r) => broker.heartbeat(r), logs: (r) => broker.logs(r),
     writeStatus: (s) => writeStatus(paths.statusFile, s),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),

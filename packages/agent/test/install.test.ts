@@ -28,6 +28,7 @@ import { symlinkSync } from "node:fs";
 const REPO = join(import.meta.dirname, "..", "..", "..");
 import { spec } from "../../isolation/test/fixtures.ts";
 import type { Call } from "./helpers.ts";
+import { DOCKER_FORWARD_DROP, nftChains } from "./fakehost.ts";
 import { fakeExec, quietLog, withTmp } from "./helpers.ts";
 
 const GVISOR_BYTES = Buffer.from("fake gvisor tarball");
@@ -54,6 +55,8 @@ interface SysState {
   /** `docker info` of the started engine: runtimes TAB default. */
   engineInfo?: string;
   failOn?: (c: Call) => boolean;
+  /** `nft -j list chains` stdout (unset: the command fails, as without nft JSON support). */
+  chains?: string;
 }
 
 /** A fake Ubuntu host. Files live under `root`; commands mutate `s`. */
@@ -120,6 +123,9 @@ function fakeUbuntu(root: string, s: SysState) {
         return { code: 1, stderr: `unexpected docker ${d.join(" ")}` };
       }
       case "sshd": return {};
+      case "nft":
+        if (a.join(" ") === "-j list chains") return s.chains !== undefined ? { stdout: s.chains } : { code: 1, stderr: "Error: unexpected nft" };
+        return { code: 1, stderr: `unexpected nft ${a.join(" ")}` };
       default: return { code: 127, stderr: `unexpected command ${c.cmd}` };
     }
   });
@@ -263,10 +269,10 @@ test("ip_forward was 0: enroll records it, the rules get the foreign-forward dro
   assert.equal(s.forward, "0");
 }));
 
-test("ip_forward was already 1: no foreign-forward drop (the owner's routing keeps working), and remove leaves it at 1", () => withTmp(async (root) => {
+test("ip_forward was already 1 and a system Docker drops forwarding: no foreign-forward drop (the owner's routing keeps working), and remove leaves it at 1", () => withTmp(async (root) => {
   seedHost(root);
   const before = snapshotTree(root);
-  const s = state({ forward: "1" });
+  const s = state({ forward: "1", chains: nftChains([DOCKER_FORWARD_DROP]) });
   const ctx = ctxFor(root, s);
   await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST); // INPUT's spec says true: the manifest wins here too
   const m = loadManifest(join(root, MANIFEST))!;
@@ -282,6 +288,19 @@ test("ip_forward was already 1: no foreign-forward drop (the owner's routing kee
   assert.equal(s.forward, "1");
   assert.ok(calls.slice(start).some((c) => c.cmd === "sysctl" && c.args.join(" ") === "-w net.ipv4.ip_forward=1"));
   assert.deepEqual(snapshotTree(root), before, "the sysctl.d drop-in is gone too");
+}));
+
+test("ip_forward was already 1 but nothing else drops forwarding (or nft can't say): the nft step keeps the drop (fail closed)", () => withTmp(async (root) => {
+  for (const chains of [nftChains(), undefined, "not json", nftChains([{ ...DOCKER_FORWARD_DROP, policy: "accept" }])]) {
+    rmSync(join(root, "etc"), { recursive: true, force: true });
+    seedHost(root);
+    const s = state({ forward: "1", ...(chains !== undefined ? { chains } : {}) });
+    const ctx = ctxFor(root, s);
+    await applyPlan(ctx, INSTALL_STEPS, { ...INPUT(), spec: spec({ dropForeignForward: false }) }, MANIFEST);
+    assert.equal(enrollTurnedOnForwarding(loadManifest(join(root, MANIFEST))), false, "the record says the owner forwarded");
+    assert.ok(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FWD_DROP), `drop kept for chains=${String(chains).slice(0, 40)}`);
+    assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  }
 }));
 
 test("a re-run of enroll keeps the first run's ip_forward record (it never re-reads the 1 enroll set)", () => withTmp(async (root) => {

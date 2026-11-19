@@ -11,10 +11,10 @@
  * agent's install.test.ts.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ENGINE_CONFIG_FILE, rackDaemonConfig, type HostFacts } from "@sdrr/isolation";
-import { agentCodeStep, agentStep, dirsStep, pathsUnder, probeStep, type EnrollProbes, type Exec, type FetchLike, type Step } from "@sdrr/agent";
+import { agentCodeStep, agentStep, dirsStep, nftStep, pathsUnder, probeStep, sysctlStep, type EnrollProbes, type Exec, type FetchLike, type Step } from "@sdrr/agent";
 import { PROBE_DIR } from "@sdrr/isolation";
 import { BASE_IMAGE, NODE_IMAGE, fakeHost, type HostKnobs } from "../../agent/test/fakehost.ts";
 import type { Call } from "../../agent/test/helpers.ts";
@@ -54,24 +54,53 @@ export const engineStep: Step = {
 };
 
 export const TEST_STEPS: readonly Step[] = [dirsStep, engineStep, probeStep, agentCodeStep, agentStep];
+/** The same with the REAL sysctl and nft steps in their install order (fake sysctl/nft/systemctl). */
+export const TEST_STEPS_WITH_NFT: readonly Step[] = [dirsStep, sysctlStep, nftStep, engineStep, probeStep, agentCodeStep, agentStep];
+
+/** The machine as the sysctl and nft install steps see it (only with those steps in the plan). */
+export interface MachineState {
+  /** The filesystem root: `systemctl enable --now sdrr-nft.service` loads <root>/etc/sd-runner-rack/sdrr.nft into the fake nft. */
+  root?: string;
+  /** `sysctl -n net.ipv4.ip_forward` before enroll (default "0"); `sysctl -w` changes it. */
+  ipForward?: string;
+}
 
 /**
  * The fake rack host (nft + docker, from the agent's tests) plus systemctl,
- * which always succeeds. Every call is recorded in `calls`.
+ * which always succeeds, and sysctl. Starting the nft unit loads the rules
+ * file the nft step wrote, as the real unit's ExecStart does. Every call is
+ * recorded in `calls`.
  */
-export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: number; stdout?: string; stderr?: string } | undefined = () => undefined) {
+export function machineExec(k: HostKnobs = {}, extra: (c: Call) => { code?: number; stdout?: string; stderr?: string } | undefined = () => undefined, st: MachineState = {}) {
   const host = fakeHost(k);
   const inner = host.exec.run.bind(host.exec);
+  const sysctl = { forward: st.ipForward ?? "0" };
+  // A machine that already has a rules file: it was loaded at boot (sdrr-nft.service).
+  const rulesFile = st.root !== undefined ? join(st.root, "etc/sd-runner-rack/sdrr.nft") : null;
+  if (rulesFile && existsSync(rulesFile)) host.loadRules(readFileSync(rulesFile, "utf8"));
   const exec: Exec & { calls: Call[] } = {
     calls: host.exec.calls,
     async run(cmd, args, opts) {
       const x = extra({ cmd, args: [...args], opts });
       if (x) { host.exec.calls.push({ cmd, args: [...args], opts }); return { code: x.code ?? 0, stdout: x.stdout ?? "", stderr: x.stderr ?? "" }; }
-      if (cmd === "systemctl") { host.exec.calls.push({ cmd, args: [...args], opts }); return { code: 0, stdout: "", stderr: "" }; }
+      if (cmd === "systemctl") {
+        host.exec.calls.push({ cmd, args: [...args], opts });
+        if (args.join(" ") === "enable --now sdrr-nft.service" && st.root !== undefined) {
+          host.loadRules(readFileSync(rulesFile!, "utf8"));
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "sysctl") {
+        host.exec.calls.push({ cmd, args: [...args], opts });
+        if (args.join(" ") === "-n net.ipv4.ip_forward") return { code: 0, stdout: `${sysctl.forward}\n`, stderr: "" };
+        const w = /^net\.ipv4\.ip_forward=(\d)$/.exec(args[1] ?? "");
+        if (args[0] === "-w" && w) { sysctl.forward = w[1]!; return { code: 0, stdout: "", stderr: "" }; }
+        return { code: 1, stdout: "", stderr: "unexpected sysctl" };
+      }
       return inner(cmd, args, opts);
     },
   };
-  return { exec, host };
+  return { exec, host, sysctl };
 }
 
 /** A scripted broker + GitHub device flow, for command tests that don't need the real broker (the e2e test does). */
@@ -93,14 +122,16 @@ export function scriptedWeb(over: { finish?: { status: number; body: unknown }; 
 
 export interface FakeMachineOptions extends Partial<Machine> {
   knobs?: HostKnobs;
+  /** net.ipv4.ip_forward before enroll (the sysctl step reads it). */
+  ipForward?: string;
   extraExec?: Parameters<typeof machineExec>[1];
   answers?: Array<string | null>;
 }
 
 /** A Machine under `root`, root user, a person at the terminal who answers `answers` in turn. */
 export function fakeMachine(root: string, o: FakeMachineOptions = {}): Machine & { asked: string[]; logs: string[]; exec: Exec & { calls: Call[] } } {
-  const { knobs, extraExec, answers = ["yes"], ...over } = o;
-  const { exec } = machineExec(knobs, extraExec);
+  const { knobs, extraExec, answers = ["yes"], ipForward, ...over } = o;
+  const { exec } = machineExec(knobs, extraExec, { root, ...(ipForward !== undefined ? { ipForward } : {}) });
   const asked: string[] = [];
   const logs: string[] = [];
   const queue = [...answers];

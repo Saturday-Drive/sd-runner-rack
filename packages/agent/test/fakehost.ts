@@ -14,6 +14,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runSelftest, type IO } from "../../isolation/probe/selftest.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
+import { FOREIGN_FORWARD_DROP } from "../../isolation/src/ruleset.ts";
 import type { Call } from "./helpers.ts";
 import { fakeExec } from "./helpers.ts";
 
@@ -22,7 +23,12 @@ export const NODE_IMAGE = `ghcr.io/saturday-drive/sdrr-node@sha256:${"c".repeat(
 
 export interface HostKnobs {
   nftLoadFails?: boolean;
+  /** A fixed `nft list` answer. Unset: the captured listing, with or without the foreign-forward drop as last loaded. */
   listing?: { inet: string; bridge: string };
+  /** `nft -j list chains` stdout (default: no chain but ours: nothing else drops forwarding). */
+  chains?: string;
+  /** `nft -j list chains` fails. */
+  chainsFail?: boolean;
   /** The fake network the probe sees. */
   probeIO?: IO;
   jobExit?: number;
@@ -53,6 +59,19 @@ export const rackNet = (name: string, subnet: string, over: Record<string, unkno
   Options: { "com.docker.network.bridge.name": name, "com.docker.network.bridge.enable_icc": "false" }, ...over,
 });
 export const RACK_NETWORKS = { "sdrr0": rackNet("sdrr0", "10.213.0.0/24"), "sdrr-svc": rackNet("sdrr-svc", "10.214.0.0/24") };
+/** The captured inet listing (generated WITH the foreign-forward drop) without that rule: what nft lists after loading drop = false. */
+export const FIXTURE_INET_NO_DROP = FIXTURE_INET.replace(/\t\tiifname != \{ "sdrr0", "sdrr-svc" \} oifname != \{ "sdrr0", "sdrr-svc" \} counter packets \d+ bytes \d+ drop\n/, "");
+
+/** `nft -j list chains` output: our own tables plus `other` chains. */
+export const nftChains = (other: Array<Record<string, unknown>> = []) => JSON.stringify({ nftables: [
+  { metainfo: { version: "1.0.9", release_name: "Old Doc Yak #3", json_schema_version: 1 } },
+  { chain: { family: "inet", table: "sdrr", name: "forward", handle: 3, type: "filter", hook: "forward", prio: 0, policy: "accept" } },
+  { chain: { family: "bridge", table: "sdrr", name: "forward", handle: 1, type: "filter", hook: "forward", prio: -200, policy: "accept" } },
+  ...other.map((c) => ({ chain: c })),
+] });
+/** What a running system Docker leaves (iptables-nft): ip filter FORWARD, policy drop. */
+export const DOCKER_FORWARD_DROP = { family: "ip", table: "filter", name: "FORWARD", handle: 2, type: "filter", hook: "forward", prio: 0, policy: "drop" };
+
 export const GOOD_ENGINE_INFO = '{"runsc":{"path":"/opt/sdrr/runtimes/gvisor/runsc"}}\t"runsc"\n';
 
 /** A probe environment where everything is properly isolated. */
@@ -90,10 +109,19 @@ export function fakeHost(k: HostKnobs = {}) {
   const killed: string[] = [];
   const alive = new Set<string>(); // containers `docker ps -a` would list
   const present = new Set(k.presentImages ?? [BASE_IMAGE, NODE_IMAGE]);
+  // What `nft list table inet sdrr` shows: the capture, with or without the
+  // foreign-forward drop as the last loaded ruleset said (null = nothing loaded yet: the capture).
+  let loadedInet: string | null = null;
+  const loadRules = (text: string) => { loadedInet = text.includes(FOREIGN_FORWARD_DROP) ? FIXTURE_INET : FIXTURE_INET_NO_DROP; };
   const exec = fakeExec((c: Call) => {
     if (c.cmd === "nft") {
-      if (c.args[0] === "-f") return k.nftLoadFails ? { code: 1, stderr: "Error: Could not process rule: Operation not supported" } : {};
-      if (c.args.join(" ") === "list table inet sdrr") return { stdout: (k.listing ?? { inet: FIXTURE_INET }).inet };
+      if (c.args[0] === "-f") {
+        if (k.nftLoadFails) return { code: 1, stderr: "Error: Could not process rule: Operation not supported" };
+        try { loadRules(readFileSync(c.args[1]!, "utf8")); } catch { /* a path the test didn't write: keep the capture */ }
+        return {};
+      }
+      if (c.args.join(" ") === "-j list chains") return k.chainsFail ? { code: 1, stderr: "Error: Operation not permitted" } : { stdout: k.chains ?? nftChains() };
+      if (c.args.join(" ") === "list table inet sdrr") return { stdout: (k.listing ?? { inet: loadedInet ?? FIXTURE_INET }).inet };
       if (c.args.join(" ") === "list table bridge sdrr") return { stdout: (k.listing ?? { bridge: FIXTURE_BRIDGE }).bridge };
       return { code: 1, stderr: "unexpected nft call" };
     }
@@ -162,5 +190,5 @@ export function fakeHost(k: HostKnobs = {}) {
     }
     return r;
   };
-  return { exec, containers, killed, present, alive };
+  return { exec, containers, killed, present, alive, loadRules };
 }
