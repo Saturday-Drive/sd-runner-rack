@@ -321,7 +321,7 @@ test("units: the net side runs as the locked user with no capabilities and a rea
   const net = netUnit("/opt/sdrr/node/v22.23.5/bin/node /opt/sdrr/agent/x/packages/agent/src/net-main.ts");
   for (const line of ["User=sdrr-agent", "Group=sdrr-agent", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes",
     "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "CapabilityBoundingSet=", "AmbientCapabilities=", "SystemCallFilter=@system-service",
-    "PrivateDevices=yes", "RuntimeDirectory=sdrr-status"]) {
+    "PrivateDevices=yes", "RuntimeDirectory=sdrr-status", "SystemCallErrorNumber=EPERM"]) {
     assert.match(net, new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"), line);
   }
   assert.doesNotMatch(net, /^MemoryDenyWriteExecute=/m, "V8's JIT needs W^X memory: the process wouldn't start");

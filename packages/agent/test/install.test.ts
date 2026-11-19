@@ -921,3 +921,22 @@ test("re-running enroll after the checkout moved to a new commit refreshes the c
   assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
   assert.deepEqual(snapshotTree(root), before, "both copies are gone");
 }));
+
+test("remove: an undo that fails keeps exactly that entry in the manifest (the config dir's own undo doesn't lose it); a re-run finishes", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state({ failOn: (c) => c.cmd === "userdel" });
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.match(readFileSync(join(root, "etc/passwd"), "utf8"), /^sdrr-agent:/m, "the user step ran");
+  const r = await removeAll(ctx, MANIFEST);
+  assert.ok(r.errors.some((e) => /^user: userdel sdrr-agent failed/.test(e)), JSON.stringify(r.errors));
+  // Before the fix, the dirs step's rm-tree of /etc/sd-runner-rack took the manifest with it: nothing left to re-run.
+  const kept = loadManifest(join(root, MANIFEST));
+  assert.ok(kept, "the manifest is written back");
+  assert.deepEqual(kept.entries.map((e) => e.step), ["user", "dirs"], "what didn't undo, and the entry that removes the manifest's own directory");
+  s.failOn = undefined;
+  const again = await removeAll(ctx, MANIFEST);
+  assert.deepEqual(again.errors, []);
+  assert.deepEqual(snapshotTree(root), before, "the user is gone too, and the root is as before");
+}));

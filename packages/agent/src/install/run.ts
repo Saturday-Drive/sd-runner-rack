@@ -3,10 +3,11 @@
  * remove everything a manifest records, in reverse.
  */
 
+import { posix } from "node:path";
 import { NET_USER } from "@sdrr/shared";
 import { groupEntry, passwdEntry } from "../account.ts";
 import { at, fsx, type InstallCtx } from "./ctx.ts";
-import { StepFailed, loadManifest, newManifest, saveManifest, type Manifest, type UndoAction } from "./manifest.ts";
+import { StepFailed, loadManifest, newManifest, saveManifest, type Manifest, type ManifestEntry, type UndoAction } from "./manifest.ts";
 import type { InstallInput, Step } from "./steps.ts";
 
 /**
@@ -128,6 +129,8 @@ export async function removeAll(ctx: InstallCtx, manifestPath: string, guard?: U
   if (!m) return { undone: 0, errors: [], stoppedAt: null };
   const errors: string[] = [];
   let undone = 0;
+  /** Entries with an action that failed: what a re-run of remove must still undo. */
+  const failed: ManifestEntry[] = [];
   for (const e of [...m.entries].reverse()) {
     const refused = guard ? await guard(e.step) : [];
     if (refused.length) {
@@ -136,10 +139,25 @@ export async function removeAll(ctx: InstallCtx, manifestPath: string, guard?: U
       return { undone, errors, stoppedAt: e.step };
     }
     ctx.log(`- undo: ${e.title}`);
+    let ok = true;
     for (const a of [...e.undo].reverse()) {
-      try { await undoOne(ctx, a); undone++; } catch (err) { errors.push(`${e.step}: ${String((err as Error).message ?? err)}`); }
+      try { await undoOne(ctx, a); undone++; } catch (err) { ok = false; errors.push(`${e.step}: ${String((err as Error).message ?? err)}`); }
     }
+    if (!ok) failed.unshift(e);
   }
   if (!errors.length) fsx.rm(ctx, manifestPath);
+  // The oldest entry (dirs) deletes the config dir, manifest included, so a
+  // failure anywhere would otherwise leave nothing to re-run: write back the
+  // entries that didn't fully undo (their actions are idempotent), so
+  // `sdrr remove` again retries exactly those (e.g. a userdel that failed
+  // while sdrr-agent-net still ran).
+  // The entry that removes the manifest's own directory goes back in too:
+  // writing the manifest re-creates that directory, and a successful re-run
+  // must take it away again.
+  else {
+    const dir = posix.dirname(manifestPath);
+    const ownsDir = (e: ManifestEntry) => e.undo.some((a) => a.op === "rm-tree" && (dir === a.path || dir.startsWith(`${a.path}/`)));
+    saveManifest(at(ctx, manifestPath), { ...m, entries: m.entries.filter((e) => failed.includes(e) || ownsDir(e)) });
+  }
   return { undone, errors, stoppedAt: null };
 }

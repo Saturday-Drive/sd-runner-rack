@@ -775,6 +775,8 @@ RemoveIPC=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# A filtered call fails with EPERM instead of killing the process (then it logs why and systemd restarts it).
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
