@@ -32,6 +32,7 @@
 
 import {
   BROKER_ERROR_CODES, isRetryableBrokerError, mayRequestJit, type BrokerErrorCode, type HeartbeatRequest, type HeartbeatResponse,
+  type MachineStatus,
 } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
 import type { CheckResult } from "./checks.ts";
@@ -123,7 +124,7 @@ export class Agent {
   brokerHold: string | null = "waiting for the first heartbeat";
   lastProblems: string[] = [];
   isolation: "ok" | "failed" | "unknown" = "unknown";
-  brokerStatus: string | null = null;
+  brokerStatus: MachineStatus | null = null;
   readonly slots: Status["slots"];
 
   constructor(d: AgentDeps, o: AgentOptions) {

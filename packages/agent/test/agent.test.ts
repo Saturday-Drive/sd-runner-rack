@@ -202,7 +202,7 @@ test("images: digest-pinned only; ready only after a completed pull with the rig
 
 test("state: status file is world-readable and atomic; pause survives as a root-only flag", () => withTmp((dir) => {
   const p = pathsUnder(dir);
-  writeStatus(p.statusFile, { schema: 1, updated_at: "x", machine_id: "abcdefghij", health: "healthy", isolation: "ok", problems: [], paused: false, broker_status: "approved", runtime: "gvisor", flavors: ["base"], slots: [] });
+  writeStatus(p.statusFile, { schema: 1, updated_at: "2026-11-19T10:00:00.000Z", machine_id: "abcdefghij", health: "healthy", isolation: "ok", problems: [], paused: false, broker_status: "approved", runtime: "gvisor", flavors: ["base"], slots: [] });
   assert.equal(statSync(p.statusFile).mode & 0o777, 0o644);
   assert.equal(readStatus(p.statusFile)?.machine_id, "abcdefghij");
   assert.equal(readStatus(join(dir, "nope")), null);
@@ -316,7 +316,7 @@ test("status: its own world-readable dir (not the root-only /run/sdrr), modes su
   const fakeJit = "eyJ".padEnd(300, "A");
   const old = process.umask(0o077); // the agent unit's UMask
   try {
-    writeStatus(p.statusFile, { schema: 1, updated_at: "x", machine_id: "abcdefghij", health: "unhealthy", isolation: "failed",
+    writeStatus(p.statusFile, { schema: 1, updated_at: "2026-11-19T10:00:00.000Z", machine_id: "abcdefghij", health: "unhealthy", isolation: "failed",
       problems: [`broker said: Bearer ${fakeGh}`, `SDRR_JIT_CONFIG=${fakeJit}`, `token ${fakeGh}`],
       paused: false, broker_status: "approved", runtime: "gvisor", flavors: [], slots: [] });
   } finally { process.umask(old); }

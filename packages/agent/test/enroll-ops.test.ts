@@ -129,7 +129,7 @@ test("enroll stops before registering when the full self-test fails (and says ho
 test("status / pause / resume", () => withTmp((root) => {
   const p = pathsUnder(root);
   assert.deepEqual(status(p), { enrolled: false, paused: false, agent: null, problems: [] });
-  writeStatus(p.statusFile, { schema: 1, updated_at: "x", machine_id: "abcdefghij", health: "unhealthy", isolation: "failed", problems: ["self-test: \x1b]52;c;x\x07check failed"], paused: false, broker_status: "approved", runtime: "gvisor", flavors: [], slots: [] });
+  writeStatus(p.statusFile, { schema: 1, updated_at: "2026-11-19T10:00:00.000Z", machine_id: "abcdefghij", health: "unhealthy", isolation: "failed", problems: ["self-test: \x1b]52;c;x\x07check failed"], paused: false, broker_status: "approved", runtime: "gvisor", flavors: [], slots: [] });
   const s = status(p);
   assert.ok(s.enrolled);
   assert.deepEqual(s.problems, ["self-test: check failed"], "escape sequences never reach the terminal");

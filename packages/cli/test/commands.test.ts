@@ -1,0 +1,370 @@
+/**
+ * The machine commands through the real router (main), against a fake
+ * machine (test/machine.ts): success, refusal and usage-error cases for
+ * each. The broker here is scripted; test/e2e runs the real one.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { generateMachineKey } from "@sdrr/shared";
+import { loadManifest, parseAgentConfig, saveManifest, writeStatus, type Status } from "@sdrr/agent";
+import { EXIT, main } from "../src/index.ts";
+import { buildAgentConfig } from "../src/rack.ts";
+import { isolatedIO } from "../../agent/test/fakehost.ts";
+import { withTmp } from "../../agent/test/helpers.ts";
+import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
+import { canRead } from "../src/machine.ts";
+import { PERSON, fakeMachine, rackSettings, scriptedWeb, type FakeMachineOptions } from "./machine.ts";
+import { s5Like, wslDev } from "./helpers.ts";
+
+async function run(argv: string[], root: string, o: FakeMachineOptions = {}, sys = s5Like()) {
+  const m = fakeMachine(root, o);
+  sys.machine = m;
+  let out = "", err = "";
+  const code = await main(argv, sys, { out: (s) => { out += s; }, err: (s) => { err += s; } });
+  return { code, out, err, m };
+}
+
+const dockerRuns = (calls: Array<{ cmd: string; args: string[] }>) => calls.filter((c) => c.cmd === "docker" && c.args[2] === "run");
+const KEY = "etc/sd-runner-rack/machine.key";
+const MANIFEST = "etc/sd-runner-rack/install-manifest.json";
+
+/** What the fake root holds before enroll (the parents the steps write into). */
+function seed(root: string): void {
+  for (const d of ["etc/systemd/system", "var/lib", "opt", "run"]) mkdirSync(join(root, d), { recursive: true });
+}
+
+const STATUS: Status = {
+  schema: 1, updated_at: "2026-11-19T10:00:00.000Z", machine_id: "abcdefghij", health: "healthy", isolation: "ok", problems: [],
+  paused: false, broker_status: "approved", runtime: "gvisor", flavors: ["base", "node"],
+  slots: [{ slot: 0, state: "running", runner_name: "sdrr-abcdefghij-0-3", since: "2026-11-19T09:59:00.000Z" }],
+};
+
+// ---------------------------------------------------------------- rack settings
+
+test("rack settings: agent.json = rack.json + this machine's slots and lan; machine-decided or bad fields refused", () => {
+  const ok = buildAgentConfig(rackSettings(), { ram_gib: 15.5 });
+  assert.ok(ok.ok, ok.ok ? "" : ok.error);
+  if (ok.ok) { assert.equal(ok.value.slots, 2); assert.deepEqual(ok.value.lan, { hosts: [], names: [] }); }
+  assert.equal(buildAgentConfig(rackSettings(), { ram_gib: 7.1 }).ok && (buildAgentConfig(rackSettings(), { ram_gib: 7.1 }) as { value: { slots: number } }).value.slots, 1);
+  const bad: Array<[string | null, RegExp]> = [
+    [null, /missing/],
+    ["{", /invalid JSON/],
+    ["[]", /must be a JSON object/],
+    [rackSettings({ slots: 9 }), /"slots" is decided per machine/],
+    [rackSettings({ lan: { hosts: ["192.168.1.5"], names: [] } }), /"lan" is decided per machine/],
+    [rackSettings({ images: { base: null } }), /images/],
+    [rackSettings({ images: { base: "ghcr.io/saturday-drive/sdrr-base:latest" } }), /images/],
+    [rackSettings({ runtime: "runc" }), /runtime/],
+    [rackSettings({ broker_url: "http://broker.test" }), /broker_url/],
+    [rackSettings({ extra: true }), /unknown field "extra"/],
+    [rackSettings({ network: { job_subnet: "10.214.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9"], wan4: [] } }), /overlap/],
+    [rackSettings({ network: { job_subnet: "10.213.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9", "8.8.8.8"], wan4: [] } }), /resolvers may only be 9\.9\.9\.9, 1\.1\.1\.2 \(THREAT-MODEL rule 4\), not 8\.8\.8\.8/],
+  ];
+  for (const [text, want] of bad) {
+    const r = buildAgentConfig(text, { ram_gib: 7.1 });
+    assert.equal(r.ok, false, String(text));
+    if (!r.ok) assert.match(r.error, want);
+  }
+});
+
+// ---------------------------------------------------------------- enroll
+
+test("enroll: doctor, plan, confirm, install, full self-test, key, device flow, pending; agent.json from rack.json", () => withTmp(async (root) => {
+  seed(root);
+  const web = scriptedWeb();
+  const r = await run(["enroll"], root, { fetch: web.fetch });
+  assert.equal(r.code, EXIT.ok, r.err);
+  assert.match(r.out, /will set up this machine for the rack \(runtime gvisor, 1 slot, broker https:\/\/broker\.test\)/);
+  assert.match(r.out, /1\. Create the rack's root-only directories/);
+  assert.deepEqual(r.m.asked, ["Install all of this and enroll this machine? Type yes to continue: "]);
+  assert.match(r.out, /open https:\/\/github\.com\/login\/device and enter the code WDJB-MJHT/);
+  assert.match(r.out, /Enrolled: machine abcdefghij \(owner nico\)[\s\S]*pending approval/);
+  const m = loadManifest(join(root, MANIFEST))!;
+  assert.deepEqual(m.entries.map((e) => e.step), ["dirs", "engine", "probe", "agent-code", "machine-key", "agent"]);
+  assert.equal(statSync(join(root, KEY)).mode & 0o777, 0o600);
+  const cfg = parseAgentConfig(readFileSync(join(root, "etc/sd-runner-rack/agent.json"), "utf8"));
+  assert.ok(cfg.ok && cfg.value.slots === 1 && cfg.value.broker_url === "https://broker.test");
+  // The full self-test ran in a job container, after the rules were verified.
+  assert.ok(r.m.exec.calls.some((c) => c.cmd === "nft" && c.args.join(" ") === "list table inet sdrr"));
+  assert.equal(dockerRuns(r.m.exec.calls).length, 1);
+  assert.match(dockerRuns(r.m.exec.calls)[0]!.args.join(" "), /--name sdrr-job-st-[0-9a-f]{10} /);
+  // Device flow before /enroll/finish; the user token is sent once and never written.
+  assert.deepEqual(web.seen.map((s) => s.url.replace(/^https:\/\/[^/]+/, "")), ["/enroll/start", "/login/device/code", "/login/oauth/access_token", "/login/oauth/access_token", "/enroll/finish"]);
+  assert.equal(web.seen.at(-1)!.headers["authorization"], "Bearer gho_scripted_user_token");
+  for (const f of ["etc/sd-runner-rack/agent.json", MANIFEST, KEY]) assert.ok(!readFileSync(join(root, f), "utf8").includes("gho_scripted_user_token"), f);
+}));
+
+test("enroll: rule 6 refusals exit 3 before doctor, the plan or any network call (negative cases)", () => withTmp(async (root) => {
+  const cases: Array<[Partial<FakeMachineOptions>, RegExp]> = [
+    [{ enrollProbes: { ...PERSON, stdinIsTTY: false } }, /not running in a terminal/],
+    [{ enrollProbes: { ...PERSON, stdoutIsTTY: false } }, /not running in a terminal/],
+    [{ enrollProbes: { ...PERSON, env: { CI: "true" } } }, /CI is set/],
+    [{ enrollProbes: { ...PERSON, env: { GITHUB_ACTIONS: "true" } } }, /GITHUB_ACTIONS is set/],
+    [{ enrollProbes: { ...PERSON, uid: 1000 } }, /not running as root/],
+  ];
+  for (const [over, want] of cases) {
+    const web = scriptedWeb();
+    const sys = s5Like();
+    const r = await run(["enroll"], root, { fetch: web.fetch, ...over }, sys);
+    assert.equal(r.code, EXIT.refused, `${JSON.stringify(over)}: ${r.err}`);
+    assert.match(r.err, want);
+    assert.deepEqual(r.m.asked, [], "never asked");
+    assert.deepEqual(web.seen, [], "nothing sent anywhere");
+    assert.deepEqual(sys.ran, [], "doctor didn't even run");
+    assert.ok(!existsSync(join(root, "etc")), "nothing installed");
+  }
+}));
+
+test("enroll: there is no --yes (usage error, exit 2); unknown flags too", () => withTmp(async (root) => {
+  for (const flag of ["--yes", "-y", "--assume-yes", "--non-interactive"]) {
+    const r = await run(["enroll", flag], root);
+    assert.equal(r.code, EXIT.usage, flag);
+    assert.match(r.err, /a person confirms enrollment at the terminal/);
+    assert.deepEqual(r.m.asked, []);
+  }
+  const r = await run(["enroll", "--frob"], root);
+  assert.equal(r.code, EXIT.usage);
+  assert.ok(!existsSync(join(root, "etc")));
+  assert.equal((await run(["enroll", "--help"], root)).code, EXIT.ok);
+}));
+
+test("enroll: no 'yes', no terminal answer, doctor not ready, or bad rack settings: nothing changed", () => withTmp(async (root) => {
+  for (const answers of [["no"], [""], ["yess"], [null]]) {
+    const web = scriptedWeb();
+    const r = await run(["enroll"], root, { answers, fetch: web.fetch });
+    assert.equal(r.code, EXIT.refused, String(answers));
+    assert.match(r.err, /cancelled: nothing was changed/);
+    assert.deepEqual(web.seen, []);
+    assert.ok(!existsSync(join(root, MANIFEST)));
+  }
+  // Doctor's FAIL lines refuse enrollment (WSL is not a supported host).
+  const wsl = await run(["enroll"], root, {}, wslDev());
+  assert.equal(wsl.code, EXIT.refused);
+  assert.match(wsl.err, /can't enroll yet[\s\S]*WSL/i);
+  assert.ok(!existsSync(join(root, MANIFEST)));
+  // Rack settings missing or unpinned: exit 1, never asked.
+  for (const text of [null, rackSettings({ images: { base: null } })]) {
+    const r = await run(["enroll"], root, { rackSettings: () => text });
+    assert.equal(r.code, EXIT.problem);
+    assert.match(r.err, /config\/rack\.json[\s\S]*Nothing was changed/);
+    assert.deepEqual(r.m.asked, []);
+  }
+}));
+
+test("enroll: a failing self-test stops before the broker and the key (exit 3, says how to undo)", () => withTmp(async (root) => {
+  seed(root);
+  const web = scriptedWeb();
+  const leaky = await run(["enroll"], root, { fetch: web.fetch, knobs: { probeIO: isolatedIO({ tcp: async (ip) => (ip === "192.168.77.1" ? "connected" : "blocked") }) } });
+  assert.equal(leaky.code, EXIT.refused);
+  assert.match(leaky.err, /self-test failed[\s\S]*tcp:router[\s\S]*sudo sdrr remove/);
+  assert.deepEqual(web.seen, []);
+  assert.ok(!existsSync(join(root, KEY)));
+  // Tampered rules fail it too.
+  const tampered = await run(["enroll"], root, { fetch: web.fetch, knobs: { listing: { inet: FIXTURE_INET.replace("1.1.1.2, 9.9.9.9", "1.1.1.2, 8.8.8.8, 9.9.9.9"), bridge: FIXTURE_BRIDGE } } });
+  assert.equal(tampered.code, EXIT.refused);
+  assert.match(tampered.err, /rules: set resolvers4 differs/);
+}));
+
+test("enroll: the broker refusing the person (not an org member) is exit 1 and says how to undo what's installed", () => withTmp(async (root) => {
+  seed(root);
+  const web = scriptedWeb({ finish: { status: 403, body: { error: "forbidden", message: "not an active member of Saturday-Drive" } } });
+  const r = await run(["enroll"], root, { fetch: web.fetch });
+  assert.equal(r.code, EXIT.problem);
+  assert.match(r.err, /broker 403 forbidden: not an active member[\s\S]*Undo all of it with: sudo npx sdrr remove/);
+  assert.ok(!loadManifest(join(root, MANIFEST))!.entries.some((e) => e.step === "agent"), "the agent is never installed");
+}));
+
+// ---------------------------------------------------------------- status
+
+test("status: not enrolled, healthy, unhealthy, invalid file; no root needed; --json", () => withTmp(async (root) => {
+  const nonRoot = { uid: () => 1000, readable: canRead };
+  const none = await run(["status"], root, nonRoot);
+  assert.equal(none.code, EXIT.ok);
+  assert.match(none.out, /isn't enrolled/);
+  // Enrolled, but the root-only manifest can't be read and no status yet: never claims "not enrolled".
+  const blind = await run(["status"], root, { uid: () => 1000, readable: () => false });
+  assert.match(blind.out, /enrolled, but the agent hasn't reported yet/);
+  const p = fakeMachine(root).paths;
+  writeStatus(p.statusFile, STATUS);
+  const ok = await run(["status"], root, nonRoot);
+  assert.equal(ok.code, EXIT.ok, ok.err);
+  assert.match(ok.out, /machine abcdefghij[\s\S]*approval: +approved[\s\S]*health: +healthy, isolation ok[\s\S]*slot 0: +running \(sdrr-abcdefghij-0-3\)/);
+  const j = JSON.parse((await run(["status", "--json"], root, nonRoot)).out);
+  assert.equal(j.status_file, "ok");
+  assert.equal(j.agent.machine_id, "abcdefghij");
+  writeStatus(p.statusFile, { ...STATUS, health: "unhealthy", isolation: "failed", problems: ["rules: table inet sdrr is missing"] });
+  const sick = await run(["status"], root, nonRoot);
+  assert.equal(sick.code, EXIT.problem);
+  assert.match(sick.out, /isolation FAILED[\s\S]*- rules: table inet sdrr is missing/);
+  // A tampered file is refused by the shared validator and never printed raw.
+  const leak = ["ghs", "q".repeat(36)].join("_");
+  writeFileSync(p.statusFile, JSON.stringify({ ...STATUS, note: leak }));
+  const bad = await run(["status"], root, nonRoot);
+  assert.equal(bad.code, EXIT.problem);
+  assert.match(bad.out, /status file is INVALID/);
+  assert.ok(!bad.out.includes(leak));
+  assert.equal(JSON.parse((await run(["status", "--json"], root, nonRoot)).out).status_file, "invalid");
+  assert.equal((await run(["status", "--frob"], root)).code, EXIT.usage);
+}));
+
+// ---------------------------------------------------------------- pause / resume
+
+test("pause / resume: root only, enrolled only (never creates the config dir), flag file round trip", () => withTmp(async (root) => {
+  const p = fakeMachine(root).paths;
+  for (const cmd of ["pause", "resume"]) {
+    const r = await run([cmd], root, { uid: () => 1000 });
+    assert.equal(r.code, EXIT.refused, cmd);
+    assert.match(r.err, new RegExp(`run it as root \\(sudo npx sdrr ${cmd}\\)`));
+    const n = await run([cmd], root);
+    assert.equal(n.code, EXIT.problem);
+    assert.match(n.err, /isn't enrolled/);
+    assert.ok(!existsSync(join(root, "etc")), "nothing created on a machine that isn't enrolled");
+    assert.equal((await run([cmd, "now"], root)).code, EXIT.usage);
+  }
+  saveManifest(p.manifestFile, { schema: 1, tool: "sdrr", created_at: "2026-11-19T10:00:00.000Z", entries: [] });
+  const paused = await run(["pause"], root);
+  assert.equal(paused.code, EXIT.ok);
+  assert.ok(existsSync(p.pauseFile) && (statSync(p.pauseFile).mode & 0o777) === 0o600);
+  writeStatus(p.statusFile, STATUS);
+  assert.match((await run(["status"], root)).out, /paused: +yes/);
+  assert.match((await run(["resume"], root)).out, /Resumed/);
+  assert.ok(!existsSync(p.pauseFile));
+  assert.match((await run(["resume"], root)).out, /Not paused/);
+}));
+
+// ---------------------------------------------------------------- remove
+
+test("remove: revokes (signed), undoes every manifest entry, leaves the root as it was", () => withTmp(async (root) => {
+  seed(root);
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok);
+  const web = scriptedWeb();
+  const r = await run(["remove"], root, { fetch: web.fetch });
+  assert.equal(r.code, EXIT.ok, r.err);
+  assert.match(r.out, /Revoked machine abcdefghij[\s\S]*Undid \d+ recorded changes[\s\S]*Everything sdrr enroll installed is removed/);
+  const revoke = web.seen.find((s) => s.url.endsWith("/machines/abcdefghij/revoke"))!;
+  assert.match(revoke.headers["x-sdrr-signature"] ?? "", /^[A-Za-z0-9_-]{80,}$/, "signed with the machine key");
+  for (const gone of ["etc/sd-runner-rack", "var/lib/sdrr", "opt/sdrr", "run/sdrr-status", "etc/systemd/system/sdrr-agent.service"]) assert.ok(!existsSync(join(root, gone)), gone);
+  assert.ok(r.m.exec.calls.some((c) => c.cmd === "systemctl" && c.args.join(" ") === "stop sdrr-agent.service"));
+  // Nothing left: a second remove says so.
+  const again = await run(["remove"], root);
+  assert.equal(again.code, EXIT.ok);
+  assert.match(again.out, /Nothing to remove/);
+}));
+
+test("remove: refusals and failures (negative cases): non-root, broker unreachable, an undo that fails", () => withTmp(async (root) => {
+  seed(root);
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok);
+  const nonRoot = await run(["remove"], root, { uid: () => 1000 });
+  assert.equal(nonRoot.code, EXIT.refused);
+  assert.ok(existsSync(join(root, KEY)), "nothing removed");
+  assert.equal((await run(["remove", "--force"], root)).code, EXIT.usage);
+  assert.ok(existsSync(join(root, KEY)));
+  // The broker down: local cleanup still completes, exit 1 with what to do.
+  const down = await run(["remove"], root, { fetch: async () => { throw new Error("ENOTFOUND broker.test"); } });
+  assert.equal(down.code, EXIT.problem);
+  assert.match(down.err, /couldn't revoke machine abcdefghij[\s\S]*ENOTFOUND[\s\S]*ask a rack admin/);
+  assert.ok(!existsSync(join(root, "etc/sd-runner-rack")), "local cleanup done anyway");
+  // An undo action that can't run: exit 1, the manifest is kept for a re-run.
+  const p = fakeMachine(root).paths;
+  saveManifest(p.manifestFile, { schema: 1, tool: "sdrr", created_at: "2026-11-19T10:00:00.000Z", entries: [
+    { step: "evil", title: "evil", at: "2026-11-19T10:00:00.000Z", undo: [{ op: "rm-tree", path: "/home/nico" }] },
+  ] });
+  const stuck = await run(["remove"], root);
+  assert.equal(stuck.code, EXIT.problem);
+  assert.match(stuck.err, /couldn't undo: evil: refusing to remove \/home\/nico[\s\S]*manifest is kept/);
+  assert.ok(existsSync(p.manifestFile));
+}));
+
+test("remove: a machine key others can read is refused, reported, and the rest still undone", () => withTmp(async (root) => {
+  seed(root);
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok);
+  const r = await run(["remove"], root, { keyStat: () => ({ mode: 0o100644, uid: 0 }) });
+  assert.equal(r.code, EXIT.problem);
+  assert.match(r.err, /machine key: .*readable by others/);
+  assert.ok(!existsSync(join(root, "etc/sd-runner-rack")));
+}));
+
+// ---------------------------------------------------------------- isolate --test
+
+test("isolate --test: usage, root, enrolled; passes when isolated, fails (exit 1) on tampered rules or a leaky network", () => withTmp(async (root) => {
+  assert.equal((await run(["isolate"], root)).code, EXIT.usage);
+  assert.equal((await run(["isolate", "--fix"], root)).code, EXIT.usage);
+  assert.equal((await run(["isolate", "--test"], root, { uid: () => 1000 })).code, EXIT.refused);
+  const none = await run(["isolate", "--test"], root);
+  assert.equal(none.code, EXIT.problem);
+  assert.match(none.err, /isn't enrolled/);
+  seed(root);
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok);
+  const ok = await run(["isolate", "--test"], root);
+  assert.equal(ok.code, EXIT.ok, ok.err);
+  assert.match(ok.out, /Isolation OK/);
+  assert.ok(!ok.m.exec.calls.some((c) => c.cmd === "nft" && c.args[0] === "-f"), "it only tests: rules are never re-applied");
+  const rules = await run(["isolate", "--test"], root, { knobs: { listing: { inet: FIXTURE_INET, bridge: "" } } });
+  assert.equal(rules.code, EXIT.problem);
+  assert.match(rules.err, /Isolation FAILED[\s\S]*rules: table bridge sdrr is missing/);
+  assert.equal(dockerRuns(rules.m.exec.calls).length, 0, "no self-test container when the rules are wrong");
+  const leaky = await run(["isolate", "--test"], root, { knobs: { probeIO: isolatedIO({ tcp: async (ip) => (ip === "192.168.77.1" ? "connected" : "blocked") }) } });
+  assert.equal(leaky.code, EXIT.problem);
+  assert.match(leaky.err, /self-test: check tcp:router failed/);
+}));
+
+// ---------------------------------------------------------------- cache purge
+
+test("cache purge: usage, root, enrolled; wipes each mirror; uninstalled mirrors are fine, real failures exit 1", () => withTmp(async (root) => {
+  assert.equal((await run(["cache"], root)).code, EXIT.usage);
+  assert.equal((await run(["cache", "wipe"], root)).code, EXIT.usage);
+  assert.equal((await run(["cache", "purge", "--all"], root)).code, EXIT.usage);
+  assert.equal((await run(["cache", "purge"], root, { uid: () => 1000 })).code, EXIT.refused);
+  assert.match((await run(["cache", "purge"], root)).err, /isn't enrolled/);
+  seed(root);
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok);
+  // Every docker call succeeds: each mirror's container and data volume go.
+  const calls: string[][] = [];
+  const ok = await run(["cache", "purge"], root, { extraExec: (c) => (c.cmd === "docker" ? (calls.push(c.args), {}) : undefined) });
+  assert.equal(ok.code, EXIT.ok, ok.err);
+  assert.match(ok.out, /npm: cache emptied[\s\S]*Cache purged/);
+  assert.ok(calls.some((a) => a.join(" ").endsWith("volume rm -f sdrr-mirror-npm-data")), JSON.stringify(calls));
+  // Never a host directory: the data lives in the rack engine's volumes only.
+  assert.ok(!calls.some((a) => a.some((x) => x.startsWith("/var/lib/sdrr/mirrors"))));
+  // Nothing installed yet: "no such container/volume" is fine.
+  // (stop/rm/volume rm say "no such ..."; the start of a mirror that may run still works).
+  const missing = await run(["cache", "purge"], root, { extraExec: (c) => (c.cmd !== "docker" ? undefined
+    : c.args.includes("run") ? {} : { code: 1, stderr: "Error response from daemon: No such container: x" }) });
+  assert.equal(missing.code, EXIT.ok, missing.err);
+  // A real failure (the engine is down while removing a volume) exits 1 and names it.
+  const broken = await run(["cache", "purge"], root, { extraExec: (c) => (c.cmd === "docker" && c.args.includes("volume") ? { code: 1, stderr: "Cannot connect to the Docker daemon" } : c.cmd === "docker" ? {} : undefined) });
+  assert.equal(broken.code, EXIT.problem);
+  assert.match(broken.err, /rm-volume failed: Cannot connect/);
+}));
+
+test("every machine command answers --help without touching the machine", () => withTmp(async (root) => {
+  for (const argv of [["enroll", "--help"], ["status", "--help"], ["pause", "--help"], ["resume", "--help"], ["remove", "--help"], ["isolate", "--help"], ["cache", "--help"], ["cache", "purge", "--help"]]) {
+    const r = await run(argv, root, { uid: () => 1000 });
+    assert.equal(r.code, EXIT.ok, argv.join(" "));
+    assert.match(r.out, /^sdrr 0\.0\.0/);
+    assert.deepEqual(r.m.exec.calls, []);
+  }
+  assert.ok(!existsSync(join(root, "etc")));
+}));
+
+test("canRead (status without root): an absent dir is plainly absent; a root-only file isn't readable", () => withTmp((dir) => {
+  assert.equal(canRead(join(dir, "etc/sd-runner-rack/install-manifest.json")), true, "no config dir: not enrolled, and we can tell");
+  mkdirSync(join(dir, "cfg"));
+  writeFileSync(join(dir, "cfg/m.json"), "{}");
+  assert.equal(canRead(join(dir, "cfg/m.json")), true);
+  if (process.getuid?.() === 0) return; // root reads everything
+  chmodSync(join(dir, "cfg/m.json"), 0o000);
+  assert.equal(canRead(join(dir, "cfg/m.json")), false);
+  chmodSync(join(dir, "cfg/m.json"), 0o600);
+}));
+
+// Machine keys are real Ed25519 keys (the CLI signs revoke with them).
+test("an enrolled key is a real Ed25519 key the broker client can sign with", () => withTmp(async (root) => {
+  seed(root);
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok);
+  const k = JSON.parse(readFileSync(join(root, KEY), "utf8"));
+  assert.equal(k.public_key.length, (await generateMachineKey()).publicKey.length);
+}));

@@ -27,7 +27,7 @@
  */
 
 import { posix } from "node:path";
-import { NETWORK, RUNNER_USER } from "@sdrr/shared";
+import { JIT_CONFIG_ENV, NETWORK, RUNNER_USER } from "@sdrr/shared";
 import { DOCKER_RUNTIME_NAME, assertRackRuntime, isRuncName, type RackRuntime } from "./runtime.ts";
 
 /** Every rack container is named with this prefix; the agent removes only these. */
@@ -82,7 +82,7 @@ export const SCRATCH_MOUNTS: ReadonlyArray<readonly [string, string]> = [
 ];
 
 /** Env vars whose values travel only through the docker CLI's environment (never argv). */
-export const PASS_ENV_ALLOWED: readonly string[] = ["SDRR_JIT_CONFIG"];
+export const PASS_ENV_ALLOWED: readonly string[] = [JIT_CONFIG_ENV];
 
 const NAME_RE = /^sdrr-job-[a-z0-9][a-z0-9-]{2,60}$/;
 const DIGEST_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$/;

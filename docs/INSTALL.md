@@ -1,6 +1,6 @@
 # Adding a machine to the rack
 
-> **Planned interface.** None of these commands exist yet. This doc is the spec they'll be built against.
+> **Built, not yet run on a real machine.** Every command below is implemented and tested against fakes (no real install, nft or Docker yet; see `docs/manual-checklist/`). `sdrr enroll` also needs `config/rack.json`, which a rack admin publishes once the broker is deployed and the image digests are pinned: until then enroll stops and says so, without changing anything.
 
 ## Before you start
 
@@ -67,10 +67,12 @@ npx sdrr scan
 sudo npx sdrr enroll
 ```
 
+It only runs when a person types it in a terminal, as root, outside CI (THREAT-MODEL rule 6). **There is no `--yes`:** you confirm by typing `yes`.
+
 What happens, in order (it stops at the first failure):
-1. It runs `doctor` again, and shows the list of what it will install. You confirm.
+1. It runs `doctor` again, builds this machine's agent config from `config/rack.json` (the rack-wide settings: broker, runtime, pinned images, networks) plus its own slot count, and shows the list of what it will install. You confirm.
 2. It installs everything above and pulls the images. This takes a while the first time.
-3. It starts a test job container and runs the **discovery self-test** inside it: the container must not reach or discover your router, your LAN or this machine, must not misuse the mirrors, and must reach GitHub.
+3. It verifies the loaded firewall rules, then starts a test job container and runs the full **discovery self-test** inside it: the container must not reach or discover your router, your LAN or this machine, must not misuse the mirrors, and must reach GitHub.
 4. It shows a code. Open the link, sign in to GitHub and enter the code. The machine then waits for **an admin's approval**, and `sdrr status` shows `pending approval`.
 5. Once approved, the agent starts and keeps one warm runner ready.
 
@@ -80,7 +82,7 @@ What happens, in order (it stops at the first failure):
 npx sdrr status          # health, isolation result, approval state, current job, cache sizes (no sudo: reads /run/sdrr-status/status.json, which holds no secrets)
 sudo npx sdrr pause      # finish the current job, then take no more
 sudo npx sdrr resume
-npx sdrr isolate --test  # re-run the full isolation test
+sudo npx sdrr isolate --test  # verify the rules and re-run the full isolation test (changes nothing)
 sudo npx sdrr cache purge  # wipe all mirrors and cached data
 ```
 
@@ -90,7 +92,9 @@ sudo npx sdrr cache purge  # wipe all mirrors and cached data
 sudo npx sdrr remove
 ```
 
-This revokes the machine with the broker and deletes its runners from GitHub. It then uninstalls everything enroll installed: the agent, the rack's Docker instance, runtime, images, mirrors and their data, and the firewall rules. Afterwards, `sdrr doctor` should show nothing left behind.
+This revokes the machine with the broker and deletes its runners from GitHub. It then uninstalls everything enroll installed, replaying the install manifest in reverse: the agent, the rack's Docker instance, runtime, images, mirrors and their data, and the firewall rules. Afterwards, `sdrr doctor` should show nothing left behind. It exits 1 and lists what's left if anything couldn't be undone, or if the broker couldn't be reached (then ask a rack admin to revoke the machine); run it again once the cause is fixed.
+
+Exit codes for every command: 0 ok, 1 problem found or failed, 2 usage error, 3 refused by a safety guard (no terminal, CI, not root, or enroll stopped before registering).
 
 ## Troubleshooting
 

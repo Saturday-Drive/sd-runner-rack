@@ -33,15 +33,18 @@
 import { type CacheMirrorSettings } from "./configs.ts";
 
 /** Where cached objects go. Keys are storage object identities, never URLs with credentials. */
+/** Bytes backed by a plain ArrayBuffer (what a Response body accepts). */
+export type Bytes = Uint8Array<ArrayBuffer>;
+
 export interface BlobStore {
-  get(objectKey: string): Promise<Uint8Array | null>;
-  put(objectKey: string, bytes: Uint8Array): Promise<void>;
+  get(objectKey: string): Promise<Bytes | null>;
+  put(objectKey: string, bytes: Bytes): Promise<void>;
 }
 
 export class MemoryBlobStore implements BlobStore {
-  readonly items = new Map<string, Uint8Array>();
+  readonly items = new Map<string, Bytes>();
   async get(k: string) { return this.items.get(k) ?? null; }
-  async put(k: string, b: Uint8Array) { this.items.set(k, b); }
+  async put(k: string, b: Bytes) { this.items.set(k, b); }
 }
 
 export interface CacheMirrorDeps {

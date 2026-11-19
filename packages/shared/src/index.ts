@@ -12,6 +12,7 @@ export * from "./encoding.ts";
 export * from "./validate.ts";
 export * from "./labels.ts";
 export * from "./status.ts";
+export * from "./agent-status.ts";
 export * from "./signing.ts";
 export * from "./api.ts";
 export * from "./runner-group.ts";

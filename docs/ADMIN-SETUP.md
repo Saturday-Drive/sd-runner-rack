@@ -66,6 +66,7 @@ Decided: a Cloudflare Worker with D1, R2 and a cron trigger (see [ARCHITECTURE.m
 - An alert channel (Slack or email) for watchdog, runner-version and health alerts.
 - Object storage for **runner logs** (`_diag`), kept 14 days and readable by rack admins only.
 - If the scale-set option is chosen ([ARCHITECTURE.md](ARCHITECTURE.md#broker-implementation-two-options)): a small always-on VM or container service for the listener, since it holds a long-running connection.
+- **`config/rack.json`, by PR**, once the broker is deployed and the images are published: the rack-wide part of every machine's `agent.json` (`broker_url`, `runtime`, `runner_version`, `runner_deadline`, `probe_node`, digest-pinned `images`, `network`, `mirrors`, `limits`, `disk_floor_gib`, `job_max_hours`; the agent's own strict schema, `packages/agent/src/config.ts`). `slots` and `lan` are decided per machine by enroll and are refused here, and `network.resolvers` may only be `9.9.9.9` / `1.1.1.2`. Until the file exists, `sdrr enroll` stops before changing anything.
 
 ## Recurring admin tasks
 

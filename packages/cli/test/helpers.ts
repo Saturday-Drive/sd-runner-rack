@@ -61,6 +61,7 @@ export function fakeSys(f: Fake): Sys & { ran: string[] } {
     benchNet: async () => 88.5,
     now: () => new Date(f.now ?? "2026-11-19T12:00:00Z"),
     scan: undefined as never, // scan tests use the scanner's own fake host
+    machine: undefined as never, // machine-command tests use test/machine.ts
   };
   return sys;
 }

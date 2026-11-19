@@ -11,7 +11,9 @@ import { pathToFileURL } from "node:url";
 import { main } from "./main.ts";
 import { realSys } from "./sys.ts";
 
-export { EXIT, HELP, main, NOT_YET, parseFlags, printable, VERSION, type Io } from "./main.ts";
+export { EXIT, GuardRefused, HELP, MACHINE_COMMANDS, main, parseFlags, printable, UsageError, VERSION, type Io } from "./main.ts";
+export { buildAgentConfig, MACHINE_DECIDED } from "./rack.ts";
+export { realMachine, RACK_SETTINGS_FILE, type Machine } from "./machine.ts";
 export { formatDoctor, profileOf, runDoctor, type DoctorReport } from "./doctor/index.ts";
 export { realSys, type Sys } from "./sys.ts";
 
