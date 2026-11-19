@@ -67,6 +67,14 @@ export interface MirrorSpec {
   /** Disk quota in bytes, enforced by the software (lru) and checked by the agent. */
   quotaBytes: number;
   /**
+   * Cap on files + directories in the data volume (inodes), checked by the
+   * agent's quota watchdog for eviction "agent" mirrors alongside the bytes:
+   * millions of tiny files can exhaust the filesystem's inodes while using
+   * little space. Sized generously above what the mirror needs (npm:
+   * Verdaccio keeps about two files per cached version).
+   */
+  quotaInodes: number;
+  /**
    * "lru": the mirror software itself evicts to stay under the quota.
    * "agent": nothing in the software enforces it; the sdrr-agent's quota
    * watchdog does (packages/agent/src/mirrors.ts: measure the volume, purge
@@ -112,6 +120,7 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
       dataPath: "/var/lib/unbound",
       configPath: "/etc/unbound/unbound.conf",
       quotaBytes: 64 * 1024 ** 2,
+      quotaInodes: 10_000,
       eviction: "lru",
       memory: "128m",
       enabledByDefault: true,
@@ -130,6 +139,7 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
       dataPath: "/verdaccio/storage",
       configPath: "/verdaccio/conf/config.yaml",
       quotaBytes: 15 * GiB,
+      quotaInodes: 2_000_000,
       // Verdaccio has no size limit: the agent's quota watchdog enforces it (AGENT_ENFORCED_QUOTAS).
       eviction: "agent",
       memory: "512m",
@@ -147,6 +157,7 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
       dataPath: "/data",
       configPath: "/etc/sdrr/proxpi.env",
       quotaBytes: 5 * GiB,
+      quotaInodes: 500_000,
       eviction: "lru",
       memory: "384m",
       enabledByDefault: true,
@@ -172,6 +183,7 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
       dataPath: "/var/cache/apt-cacher-ng",
       configPath: "/etc/apt-cacher-ng/acng.conf",
       quotaBytes: 5 * GiB,
+      quotaInodes: 500_000,
       eviction: "agent",
       memory: "256m",
       enabledByDefault: false,
@@ -190,6 +202,7 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
       dataPath: "/data",
       configPath: "/etc/sdrr/cache-mirror.json",
       quotaBytes: 20 * GiB,
+      quotaInodes: 200_000,
       eviction: "agent",
       memory: "256m",
       enabledByDefault: false,

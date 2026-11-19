@@ -254,7 +254,7 @@ export class Agent {
     const gib = (n: number) => `${(n / 2 ** 30).toFixed(1)} GiB`;
     for (const o of out) {
       if (o.kind === "ok") this.mirrorNotes.delete(o.mirror);
-      else if (o.kind === "purged") this.mirrorNotes.set(o.mirror, `mirror ${o.mirror} was over its ${gib(o.quota)} quota (${gib(o.used)}): purged and restarted at ${new Date(this.d.now()).toISOString()}`);
+      else if (o.kind === "purged") this.mirrorNotes.set(o.mirror, `mirror ${o.mirror} was over its quota (${gib(o.used)} of ${gib(o.quota)}, ${o.inodes} of ${o.quotaInodes} files): purged and restarted at ${new Date(this.d.now()).toISOString()}`);
       else this.mirrorNotes.set(o.mirror, `mirror ${o.mirror} stopped by the quota watchdog: ${o.reason}; jobs use the public registry`);
     }
     try { this.d.writeStatus(this.status()); } catch { /* status is best effort */ }

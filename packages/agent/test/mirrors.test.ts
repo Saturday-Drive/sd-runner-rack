@@ -21,8 +21,12 @@ const catalog = () => mirrorCatalog().map(pin);
 const npm = () => catalog().find((m) => m.name === "npm")!;
 
 interface Knobs {
-  /** Bytes `du` reports per volume name. */
+  /** ALLOCATED bytes (`du -B1`) per volume name. */
   used?: Record<string, number>;
+  /** Apparent bytes (`du -b`) per volume name: what the old, wrong measurement saw. Default: = used. */
+  apparent?: Record<string, number>;
+  /** Inodes (`du --inodes`) per volume name (default 1000). */
+  inodes?: Record<string, number>;
   /** Overrides any call (return a result to replace the default). */
   fail?: (c: Call) => { code: number; stdout?: string; stderr?: string } | undefined;
 }
@@ -35,7 +39,10 @@ function fakeEngine(k: Knobs = {}) {
     if (c.cmd === "du") {
       const path = c.args.at(-1)!;
       const vol = path.split("/").at(-2)!;
-      return { stdout: `${k.used?.[vol] ?? 0}\t${path}\n` };
+      const n = c.args.includes("--inodes") ? (k.inodes?.[vol] ?? 1000)
+        : c.args.includes("-b") ? (k.apparent?.[vol] ?? k.used?.[vol] ?? 0)
+        : c.args.includes("-B1") ? (k.used?.[vol] ?? 0) : NaN;
+      return Number.isNaN(n) ? { code: 1, stderr: "fake du: unexpected flags" } : { stdout: `${n}\t${path}\n` };
     }
     if (c.cmd === "docker") {
       const a = c.args.slice(2);
@@ -70,11 +77,12 @@ test("every mirror the catalog says the agent enforces is watched by the agent's
 
 // ---------------------------------------------------------------- measuring
 
-test("measureVolume: du on exactly the rack engine's volume dir, exact bytes", async () => {
-  const { d, exec } = fakeEngine({ used: { [volumeName(npm())]: 1234567 } });
-  assert.equal(await measureVolume(d, npm()), 1234567);
-  const du = exec.calls.find((c) => c.cmd === "du")!;
-  assert.deepEqual(du.args, ["-s", "-b", "-x", "--", `${DATA}/volumes/sdrr-mirror-npm-data/_data`]);
+test("measureVolume: du on exactly the rack engine's volume dir: allocated bytes (-B1, never -b) and inodes", async () => {
+  const { d, exec } = fakeEngine({ used: { [volumeName(npm())]: 1234567 }, inodes: { [volumeName(npm())]: 42 } });
+  assert.deepEqual(await measureVolume(d, npm()), { bytes: 1234567, inodes: 42 });
+  const du = exec.calls.filter((c) => c.cmd === "du").map((c) => c.args);
+  const p = `${DATA}/volumes/sdrr-mirror-npm-data/_data`;
+  assert.deepEqual(du, [["-s", "-B1", "-x", "--", p], ["-s", "--inodes", "-x", "--", p]]);
   assert.deepEqual(dockerCalls(exec.calls)[0], ["volume", "inspect", "--format", "{{.Mountpoint}}", "sdrr-mirror-npm-data"]);
 });
 
@@ -87,6 +95,13 @@ test("measureVolume refuses odd answers (negative cases): never du a path the en
     [(c) => (c.cmd === "du" ? { code: 1, stderr: "du: cannot access" } : undefined), /du .* failed/, true],
     [(c) => (c.cmd === "du" ? { code: 0, stdout: "4.0K\tx\n" } : undefined), /unexpected output/, true],
     [(c) => (c.cmd === "du" ? { code: 0, stdout: "" } : undefined), /unexpected output/, true],
+    // Unparseable: not exactly one "<n>TAB<our path>" line.
+    [(c) => (c.cmd === "du" ? { code: 0, stdout: `12\t/elsewhere\n` } : undefined), /unexpected output/, true],
+    [(c) => (c.cmd === "du" ? { code: 0, stdout: `12\t${c.args.at(-1)}\n13\t${c.args.at(-1)}\n` } : undefined), /unexpected output/, true],
+    [(c) => (c.cmd === "du" ? { code: 0, stdout: `-5\t${c.args.at(-1)}\n` } : undefined), /unexpected output/, true],
+    [(c) => (c.cmd === "du" ? { code: 0, stdout: `99999999999999999999\t${c.args.at(-1)}\n` } : undefined), /unreadable number/, true],
+    // Only the inode count fails: still a failed measurement.
+    [(c) => (c.cmd === "du" && c.args.includes("--inodes") ? { code: 1, stderr: "du: unrecognized option '--inodes'" } : undefined), /du inodes .* failed/, true],
   ];
   for (const [fail, want, duRan] of cases) {
     const { d, exec } = fakeEngine({ fail });
@@ -99,7 +114,7 @@ test("measureVolume refuses odd answers (negative cases): never du a path the en
 
 test("quota: under the quota, nothing happens", async () => {
   const { d, exec } = fakeEngine({ used: { "sdrr-mirror-npm-data": 14 * GiB } });
-  assert.deepEqual(await checkQuota(d, npm()), { kind: "ok", mirror: "npm", used: 14 * GiB, quota: 15 * GiB });
+  assert.deepEqual(await checkQuota(d, npm()), { kind: "ok", mirror: "npm", used: 14 * GiB, quota: 15 * GiB, inodes: 1000, quotaInodes: 2_000_000 });
   assert.deepEqual(dockerCalls(exec.calls).map((a) => a.slice(0, 2).join(" ")), ["volume inspect"], "only measured");
   // Exactly at the quota is still fine.
   const at = fakeEngine({ used: { "sdrr-mirror-npm-data": 15 * GiB } });
@@ -109,7 +124,7 @@ test("quota: under the quota, nothing happens", async () => {
 test("quota: over it, the mirror is purged (stop, rm, volume rm, fresh start) with the cache-purge plan", async () => {
   const { d, exec, log } = fakeEngine({ used: { "sdrr-mirror-npm-data": 15 * GiB + 1 } });
   const o = await checkQuota(d, npm());
-  assert.deepEqual(o, { kind: "purged", mirror: "npm", used: 15 * GiB + 1, quota: 15 * GiB });
+  assert.deepEqual(o, { kind: "purged", mirror: "npm", used: 15 * GiB + 1, quota: 15 * GiB, inodes: 1000, quotaInodes: 2_000_000 });
   const calls = dockerCalls(exec.calls).slice(1);
   assert.deepEqual(calls.slice(0, 3), [["stop", "--time", "10", "sdrr-mirror-npm"], ["rm", "-f", "sdrr-mirror-npm"], ["volume", "rm", "-f", "sdrr-mirror-npm-data"]]);
   const run = calls[3]!;
@@ -119,7 +134,38 @@ test("quota: over it, the mirror is purged (stop, rm, volume rm, fresh start) wi
     "type=bind,src=/var/lib/sdrr/mirrors/npm/config.yaml,dst=/verdaccio/conf/config.yaml,readonly", `@sha256:${"c".repeat(64)}`]) {
     assert.ok(run.join(" ").includes(want), want);
   }
-  assert.ok(log.lines.some((l) => /over its 15\.0 GiB quota: purging it/.test(l)));
+  assert.ok(log.lines.some((l) => /over its quota \(15\.0 GiB of 15\.0 GiB, 1000 of 2000000 files\): purging it/.test(l)));
+});
+
+test("quota: millions of tiny files (apparent size small, allocated over quota) -> purged", async () => {
+  // A million 1-byte files: about 1 MB apparent, but each takes a 4 KiB block (and a 16 GiB allocation here).
+  const { d } = fakeEngine({ used: { "sdrr-mirror-npm-data": 16 * GiB }, apparent: { "sdrr-mirror-npm-data": 1_000_000 }, inodes: { "sdrr-mirror-npm-data": 1_000_000 } });
+  const o = await checkQuota(d, npm());
+  assert.equal(o.kind, "purged", JSON.stringify(o));
+});
+
+test("quota: over the inode limit, under the byte limit -> purged; exactly at it is fine", async () => {
+  const over = fakeEngine({ used: { "sdrr-mirror-npm-data": 1 * GiB }, inodes: { "sdrr-mirror-npm-data": 2_000_001 } });
+  const o = await checkQuota(over.d, npm());
+  assert.deepEqual(o, { kind: "purged", mirror: "npm", used: 1 * GiB, quota: 15 * GiB, inodes: 2_000_001, quotaInodes: 2_000_000 });
+  assert.ok(dockerCalls(over.exec.calls).some((a) => a.join(" ") === "volume rm -f sdrr-mirror-npm-data"));
+  const at = fakeEngine({ used: { "sdrr-mirror-npm-data": 1 * GiB }, inodes: { "sdrr-mirror-npm-data": 2_000_000 } });
+  assert.equal((await checkQuota(at.d, npm())).kind, "ok");
+});
+
+test("quota: unparseable du output stops the mirror (fail closed), never purges or keeps it running", async () => {
+  for (const stdout of ["4.0K\tx\n", "", "garbage", "12 /var/lib/sdrr/docker/volumes/sdrr-mirror-npm-data/_data\n"]) {
+    const { d, exec } = fakeEngine({ fail: (c) => (c.cmd === "du" ? { code: 0, stdout } : undefined) });
+    const o = await checkQuota(d, npm());
+    assert.ok(o.kind === "stopped" && /can't measure its volume.*unexpected output/.test(o.reason), JSON.stringify(o));
+    assert.deepEqual(dockerCalls(exec.calls).at(-1), ["stop", "--time", "10", "sdrr-mirror-npm"]);
+    assert.ok(!dockerCalls(exec.calls).some((a) => a[0] === "run" || a[1] === "rm"), "neither purged nor restarted");
+  }
+});
+
+test("catalog: every mirror has a reasonable inode quota", () => {
+  for (const m of mirrorCatalog()) assert.ok(Number.isSafeInteger(m.quotaInodes) && m.quotaInodes >= 1000 && m.quotaInodes <= 10_000_000, m.name);
+  assert.equal(npm().quotaInodes, 2_000_000);
 });
 
 test("quota: measurement failure stops the mirror (fail closed)", async () => {
@@ -186,7 +232,7 @@ test("a stopped mirror stays stopped (and watched) until it's running again AND 
   let used = 1 * GiB;
   const { d, exec } = fakeEngine({
     fail: (c) => {
-      if (c.cmd === "du") return duFails ? { code: 1, stderr: "x" } : { code: 0, stdout: `${used}\t${c.args.at(-1)}\n` };
+      if (c.cmd === "du") return duFails ? { code: 1, stderr: "x" } : { code: 0, stdout: `${c.args.includes("--inodes") ? 10 : used}\t${c.args.at(-1)}\n` };
       if (c.args[2] === "container" && c.args[3] === "inspect") return { code: 0, stdout: `${running}\n` };
       return undefined;
     },
@@ -217,7 +263,7 @@ test("a stopped mirror stays stopped (and watched) until it's running again AND 
 });
 
 test("agent: the quota round reports purges and stops in the status file and heartbeat detail, without making the machine unhealthy", async () => {
-  let round: Array<Awaited<ReturnType<MirrorManager["checkQuotas"]>>[number]> = [{ kind: "purged", mirror: "npm", used: 16 * GiB, quota: 15 * GiB }];
+  let round: Array<Awaited<ReturnType<MirrorManager["checkQuotas"]>>[number]> = [{ kind: "purged", mirror: "npm", used: 16 * GiB, quota: 15 * GiB, inodes: 10, quotaInodes: 2_000_000 }];
   const statuses: Array<{ problems: string[]; health: string }> = [];
   const beats: Array<{ healthy: boolean; detail: string }> = [];
   const d = {
@@ -228,8 +274,8 @@ test("agent: the quota round reports purges and stops in the status file and hea
   } as unknown as AgentDeps;
   const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", config: { runtime: "gvisor" } as never });
   await agent.quotaOnce();
-  assert.ok(statuses.at(-1)!.problems.some((p) => /mirror npm was over its 15\.0 GiB quota \(16\.0 GiB\): purged and restarted/.test(p)));
-  round = [{ kind: "ok", mirror: "npm", used: 1 * GiB, quota: 15 * GiB }];
+  assert.ok(statuses.at(-1)!.problems.some((p) => /mirror npm was over its quota \(16\.0 GiB of 15\.0 GiB, 10 of 2000000 files\): purged and restarted/.test(p)));
+  round = [{ kind: "ok", mirror: "npm", used: 1 * GiB, quota: 15 * GiB, inodes: 10, quotaInodes: 2_000_000 }];
   await agent.quotaOnce();
   assert.deepEqual(statuses.at(-1)!.problems, [], "cleared once it's under quota again");
   round = [{ kind: "stopped", mirror: "npm", reason: "can't measure its volume (x)" }];

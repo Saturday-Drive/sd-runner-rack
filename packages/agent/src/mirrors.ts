@@ -10,7 +10,8 @@
  *                volumes have none either, so this is the only thing that
  *                keeps such a mirror from filling the SSD:
  *                  under quota            nothing
- *                  over quota             purge it: stop, remove container
+ *                  over quota (bytes OR   purge it: stop, remove container
+ *                  inodes)
  *                                         and volume, start fresh (the same
  *                                         plan as `sdrr cache purge`)
  *                  can't measure, or the  stop the mirror (fail closed: it
@@ -24,9 +25,19 @@
  *                and under quota.
  *
  * Measuring: `docker volume inspect` for the volume's host path (which must
- * be exactly where the rack engine keeps it), then `du -sb -x` on that path
- * as root. Exact bytes, no human-readable sizes to parse, and both go
- * through the injected Exec, so the fake host tests every branch.
+ * be exactly where the rack engine keeps it), then two `du` runs on that
+ * path as root, both through the injected Exec (the fake host tests every
+ * branch):
+ *   `du -s -B1 -x`        ALLOCATED bytes (blocks in use, in bytes). Not
+ *                         `-b`: that is the apparent size, and a million
+ *                         empty or tiny files would read as almost nothing
+ *                         while filling the disk.
+ *   `du -s --inodes -x`   files + directories, against quotaInodes: tiny
+ *                         files can run the filesystem out of inodes too.
+ * Each must print exactly one "<number>TAB<the path>" line; anything else
+ * is a failed measurement, and the mirror is stopped. A hard filesystem
+ * quota (XFS project quota, or a loop-mounted filesystem per volume) would
+ * be the stronger layer: CACHING.md lists it as a follow-up.
  */
 
 import { posix } from "node:path";
@@ -51,8 +62,8 @@ export const QUOTA_POLL_MS = 10 * 60_000;
 export const ENFORCED_BY_AGENT = AGENT_ENFORCED_QUOTAS;
 
 export type QuotaOutcome =
-  | { kind: "ok"; mirror: string; used: number; quota: number }
-  | { kind: "purged"; mirror: string; used: number; quota: number }
+  | { kind: "ok"; mirror: string; used: number; quota: number; inodes: number; quotaInodes: number }
+  | { kind: "purged"; mirror: string; used: number; quota: number; inodes: number; quotaInodes: number }
   | { kind: "stopped"; mirror: string; reason: string };
 
 export interface MirrorDeps {
@@ -68,8 +79,17 @@ export interface MirrorDeps {
 const GiB = 2 ** 30;
 const gib = (n: number) => `${(n / GiB).toFixed(1)} GiB`;
 
-/** Bytes used by a mirror's data volume. Throws when it can't be measured (the caller fails closed). */
-export async function measureVolume(d: MirrorDeps, m: MirrorSpec): Promise<number> {
+/** `du -s`'s one line for `path` ("<n>TAB<path>"), as a safe integer; throws on anything else. */
+export function parseDu(stdout: string, path: string, what: string): number {
+  const m = /^(\d+)\t([^\n]*)\n?$/.exec(stdout);
+  if (!m || m[2] !== path) throw new Error(`du ${what} ${path}: unexpected output ${JSON.stringify(printable(stdout.trim(), 100))}`);
+  const n = Number(m[1]);
+  if (!Number.isSafeInteger(n)) throw new Error(`du ${what} ${path}: unreadable number ${printable(m[1]!, 30)}`);
+  return n;
+}
+
+/** Allocated bytes and inodes of a mirror's data volume. Throws when it can't be measured (the caller fails closed). */
+export async function measureVolume(d: MirrorDeps, m: MirrorSpec): Promise<{ bytes: number; inodes: number }> {
   const vol = volumeName(m);
   const r = await d.docker.raw(["volume", "inspect", "--format", "{{.Mountpoint}}", vol], 30_000);
   if (r.code !== 0) throw new Error(`docker volume inspect ${vol} failed: ${printable(r.stderr.trim(), 200)}`);
@@ -77,13 +97,15 @@ export async function measureVolume(d: MirrorDeps, m: MirrorSpec): Promise<numbe
   // Never `du` a path the engine hands back unless it is exactly the rack's own volume dir.
   const want = posix.join(d.dockerDataDir, "volumes", vol, "_data");
   if (path !== want) throw new Error(`volume ${vol} is at ${JSON.stringify(printable(path, 200))}, expected ${want}`);
-  const du = await d.exec.run("du", ["-s", "-b", "-x", "--", path], { timeoutMs: 300_000 });
-  if (du.code !== 0) throw new Error(`du ${path} failed: ${printable(du.stderr.trim(), 200)}`);
-  const m2 = /^(\d+)\s/.exec(du.stdout);
-  if (!m2) throw new Error(`du ${path}: unexpected output ${JSON.stringify(printable(du.stdout.trim(), 100))}`);
-  const bytes = Number(m2[1]);
-  if (!Number.isSafeInteger(bytes)) throw new Error(`du ${path}: unreadable size ${m2[1]}`);
-  return bytes;
+  const run = async (args: string[], what: string) => {
+    const r = await d.exec.run("du", [...args, "--", path], { timeoutMs: 300_000 });
+    if (r.code !== 0) throw new Error(`du ${what} ${path} failed: ${printable(r.stderr.trim(), 200)}`);
+    return parseDu(r.stdout, path, what);
+  };
+  // -B1: allocated blocks, in bytes (never -b, the apparent size). -x: one filesystem.
+  const bytes = await run(["-s", "-B1", "-x"], "bytes");
+  const inodes = await run(["-s", "--inodes", "-x"], "inodes");
+  return { bytes, inodes };
 }
 
 /** Stop a mirror; if `docker stop` fails, remove it. True when it's not running any more. */
@@ -113,21 +135,24 @@ export async function checkQuota(d: MirrorDeps, m: MirrorSpec): Promise<QuotaOut
     d.log(`mirror ${m.name}: ${reason}: stopped (jobs use the public registry)`);
     return { kind: "stopped", mirror: m.name, reason };
   };
-  let used: number;
-  try { used = await measureVolume(d, m); } catch (e) {
+  let used: number, inodes: number;
+  try { ({ bytes: used, inodes } = await measureVolume(d, m)); } catch (e) {
     return stopped(`can't measure its volume (${printable(String((e as Error).message ?? e), 300)})`);
   }
-  if (used <= m.quotaBytes) return { kind: "ok", mirror: m.name, used, quota: m.quotaBytes };
-  d.log(`mirror ${m.name}: ${gib(used)} is over its ${gib(m.quotaBytes)} quota: purging it`);
+  const sizes = { used, quota: m.quotaBytes, inodes, quotaInodes: m.quotaInodes };
+  // Over EITHER limit means purge.
+  if (used <= m.quotaBytes && inodes <= m.quotaInodes) return { kind: "ok", mirror: m.name, ...sizes };
+  const over = `${gib(used)} of ${gib(m.quotaBytes)}, ${inodes} of ${m.quotaInodes} files`;
+  d.log(`mirror ${m.name}: over its quota (${over}): purging it`);
   let failed: string;
   try {
     const r = await runPurge(purgePlan([m], d.options), (args) => d.docker.raw(args, 300_000));
-    if (r.ok) return { kind: "purged", mirror: m.name, used, quota: m.quotaBytes };
+    if (r.ok) return { kind: "purged", mirror: m.name, ...sizes };
     failed = r.failed.map((f) => `${f.step.kind}: ${printable(f.error, 200)}`).join("; ");
   } catch (e) {
     failed = printable(String((e as Error).message ?? e), 300);
   }
-  return stopped(`over its quota (${gib(used)} of ${gib(m.quotaBytes)}) and the purge failed (${failed})`);
+  return stopped(`over its quota (${over}) and the purge failed (${failed})`);
 }
 
 /**
