@@ -38,6 +38,9 @@ export const RUNTIME_ALLOW: readonly string[] = [
   "bench/config.json",   // local copy of config.example.json (gitignored)
   "HANDOFF.md",          // optional note between sessions
   "node_modules",
+  // Not a path here: GitHub's upstream repo (the runner), named by its
+  // owner/name. It only looks like one because this repo has an actions/ dir.
+  "actions/runner",
 ];
 
 /** Every file git knows about here: tracked, plus untracked-but-not-ignored. */
