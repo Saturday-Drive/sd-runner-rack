@@ -187,6 +187,18 @@ for l in \
 	pick idle PICK_LABELS="$l"; expect_refused "labels: $l"
 done
 [ -s "$LOG" ] && bad "a refused label set must not reach the broker" || ok
+# Low-memory machines: sd-rack-small in place of sd-rack routes to them (HARDWARE "Low-memory machines").
+SMALL='["self-hosted","sd-rack-small","linux","x64"]'
+pick idle PICK_LABELS="$SMALL"
+[ "$rc" = 0 ] && [ "$runner" = "$SMALL" ] && [ "$source" = rack ] && ok || bad "sd-rack-small labels go to the rack: rc=$rc runner=$runner source=$source"
+grep -q '"path":"/capacity".*"labels":"self-hosted,sd-rack-small,linux,x64"' "$LOG" && ok || bad "capacity asked for the small labels: $(cat "$LOG")"
+# Both rack labels: no machine carries both, so GitHub would never match it. Neither: not the rack.
+for l in '["self-hosted","sd-rack","sd-rack-small"]' '["self-hosted","sd-rack-smal"]' '["self-hosted","linux","ram-2gb"]'; do
+	pick idle PICK_LABELS="$l"; expect_refused "labels: $l"
+done
+for f in '"sd-rack-small"' '["ubuntu-latest","sd-rack-small"]'; do
+	pick idle PICK_FALLBACK="$f"; expect_refused "fallback: $f"
+done
 # Fallbacks that aren't GitHub-hosted labels. GitHub matches runs-on labels
 # against self-hosted runners even without "self-hosted", so "linux" alone
 # could land on a team machine.

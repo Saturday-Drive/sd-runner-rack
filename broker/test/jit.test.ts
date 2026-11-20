@@ -124,3 +124,33 @@ test("a GitHub failure releases the slot reservation", async () => {
   assert.equal(await w.store.openJitFor(m.id, 0), null, "reservation dropped");
   assert.equal((await jit(w, m)).status, 201, "next number works");
 });
+
+// ---- Low-memory tier (shared labels.ts memoryTier; HARDWARE "Low-memory machines")
+
+test("a small machine (3.2 GiB) gets one slot and is minted with sd-rack-small, never sd-rack", async () => {
+  const w = await World.create();
+  await w.tick();
+  const small = await w.approved("tok-member", { ...FACTS, ram_gib: 3.2 });
+  const r = await jit(w, small, 0);
+  assert.equal(r.status, 201);
+  const labels = ((await r.json()) as { labels: string[] }).labels;
+  assert.ok(labels.includes("sd-rack-small") && labels.includes("ram-2gb"), labels.join(","));
+  assert.ok(!labels.includes("sd-rack"), "a normal rack job must not be able to match it");
+  for (const run of w.gh.runners.values()) w.gh.runners.delete(run.id);
+  assert.equal((await jit(w, small, 1)).status, 400, "one slot only");
+  assert.deepEqual(w.gh.violations, []);
+});
+
+test("enroll/start refuses a machine below the 3 GiB floor, and records nothing", async () => {
+  const w = await World.create();
+  const { generateMachineKey } = await import("@sdrr/shared");
+  const start = async (ram_gib: number) => {
+    const key = await generateMachineKey();
+    return await w.req("POST", "/enroll/start", { body: { public_key: key.publicKey, facts: { ...FACTS, ram_gib }, runtime: "gvisor" } });
+  };
+  const refused = await start(2.9);
+  assert.equal(refused.status, 400);
+  assert.match(JSON.stringify(await refused.json()), /below the rack's 3 GiB minimum/);
+  assert.equal((await w.store.auditLog()).filter((e) => e.event === "enroll.start").length, 0, "nothing recorded for a refused machine");
+  assert.equal((await start(3)).status, 201, "exactly the floor is accepted (small tier)");
+});

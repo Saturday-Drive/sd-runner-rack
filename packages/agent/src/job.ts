@@ -48,6 +48,14 @@ export interface JobConfig {
   diskFloorBytes: number;
   jobMaxMs: number;
   /**
+   * The rack label this machine's LIVE RAM gives it (shared memoryTier:
+   * sd-rack or sd-rack-small). The broker labels runners from the RAM
+   * recorded at enrollment; if the two ever disagree (a MemTotal shift, a
+   * wrong report), a runner is never started: normal jobs must not land on
+   * a machine running the small tier, nor small-tier settings serve them.
+   */
+  rackLabel: string;
+  /**
    * The spec the rules were last applied with. Its dropForeignForward is
    * re-decided at EVERY preflight (forward.ts) and written back here, under
    * the preflight lock, so the mid-job rules check (S4) verifies exactly
@@ -206,6 +214,9 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
     return { kind: "broker_error", error: printable(String((e as Error).message ?? e), 300), code: be ? be.code : null, status: be ? be.status : null };
   }
 
+  if (!jit.labels.includes(c.rackLabel)) {
+    return { kind: "refused", problems: [`the broker labelled ${jit.runner_name} ${jit.labels.filter((l) => l.startsWith("sd-rack")).join(",") || "without a rack label"}, but this machine's RAM now makes it ${c.rackLabel}: no runner started (re-enroll it: ./setup.sh remove, then ./setup.sh)`] };
+  }
   const flavor = flavorFor(jit.labels);
   if (typeof flavor !== "string") return { kind: "refused", problems: [flavor.error] };
   const image = d.images.ready(flavor);

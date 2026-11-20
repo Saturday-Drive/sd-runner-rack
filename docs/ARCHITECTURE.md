@@ -123,7 +123,7 @@ GitHub stops sending jobs to a runner version **63 days** after a newer version 
 
 ## Labels
 
-`self-hosted`, `sd-rack`, `linux` (every v1 job is Linux), the architecture (`x64` / `arm64`), `cpus-<n>`, `ram-<n>gb` (the same rounding rule as deviceRack: floor(log2(GiB × 1.2)), as a power of two), `x64-v2` / `x64-v3`, and `ssd`. See [HARDWARE.md](HARDWARE.md#labels-that-help-repos-pick-the-right-machine).
+`self-hosted`, `sd-rack` (`sd-rack-small` instead on a [low-memory machine](HARDWARE.md#low-memory-machines), from `memoryTier` in `packages/shared/src/labels.ts`), `linux` (every v1 job is Linux), the architecture (`x64` / `arm64`), `cpus-<n>`, `ram-<n>gb` (the same rounding rule as deviceRack: floor(log2(GiB × 1.2)), as a power of two), `x64-v2` / `x64-v3`, and `ssd`. See [HARDWARE.md](HARDWARE.md#labels-that-help-repos-pick-the-right-machine).
 
 ## Why not Kubernetes
 

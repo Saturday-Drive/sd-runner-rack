@@ -8,10 +8,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PATHS } from "@sdrr/shared";
 import { containerArgsProblems, jobContainerArgs, registryEnvProblem } from "@sdrr/isolation";
-import { AGENT_ENFORCED_QUOTAS, JOB_ENV, mirrorCatalog, notRunnable, volumeName, type MirrorSpec } from "@sdrr/mirrors";
+import { AGENT_ENFORCED_QUOTAS, JOB_ENV, mirrorCatalog, notRunnable, purgePlan, volumeName, type MirrorSpec } from "@sdrr/mirrors";
 import { Agent, type AgentDeps } from "../src/agent.ts";
 import { Docker } from "../src/docker.ts";
-import { ENFORCED_BY_AGENT, MirrorManager, QUOTA_POLL_MS, checkQuota, measureVolume, mirrorOptions, type MirrorDeps } from "../src/mirrors.ts";
+import { ENFORCED_BY_AGENT, MirrorManager, QUOTA_POLL_MS, SMALL_TIER_MIRRORS, checkQuota, measureVolume, mirrorOptions, type MirrorDeps } from "../src/mirrors.ts";
 import { TEST_VERSIONS, dockerCalls, fakeExec, quietLog, type Call } from "./helpers.ts";
 
 const GiB = 2 ** 30;
@@ -55,7 +55,7 @@ function fakeEngine(k: Knobs = {}) {
   const log = quietLog();
   const rulesChecks: number[] = [];
   const rulesOk = async () => { rulesChecks.push(1); return k.rules ? await k.rules() : { ok: true, problems: [] }; };
-  const d: MirrorDeps = { exec, docker: new Docker(exec), log, options: mirrorOptions("gvisor"), dockerDataDir: DATA, rulesOk };
+  const d: MirrorDeps = { exec, docker: new Docker(exec), log, options: mirrorOptions("gvisor", 7.1), dockerDataDir: DATA, rulesOk };
   return { exec, d, log, rulesChecks };
 }
 
@@ -72,7 +72,7 @@ test("every mirror the catalog says the agent enforces is watched by the agent's
     assert.ok(watched.has(name), `${name} is enabled and pinned: the watchdog must watch it`);
   }
   // And it watches every running "agent" mirror, not only the declared ones (apt, turned on explicitly).
-  const opts = mirrorOptions("gvisor");
+  const opts = mirrorOptions("gvisor", 7.1);
   const withApt = new MirrorManager({ ...d, options: (m) => ({ ...opts(m), enabled: m.name === "apt" ? true : undefined }) }, catalog());
   assert.ok(withApt.watched().some((m) => m.name === "apt"));
   // Mirrors with their own eviction (lru) aren't measured.
@@ -226,7 +226,7 @@ test("quota: a purge that fails stops the mirror; a stop that fails falls back t
   assert.ok(o3.kind === "stopped" && /stopping it failed too/.test(o3.reason));
   // A purge plan that can't even be built (bad runtime) stops it too.
   const bad = fakeEngine({ used: { "sdrr-mirror-npm-data": 20 * GiB } });
-  const o4 = await checkQuota({ ...bad.d, options: (m) => ({ ...mirrorOptions("gvisor")(m), runtime: "runc" }) }, npm());
+  const o4 = await checkQuota({ ...bad.d, options: (m) => ({ ...mirrorOptions("gvisor", 7.1)(m), runtime: "runc" }) }, npm());
   assert.ok(o4.kind === "stopped" && /never allowed/.test(o4.reason), JSON.stringify(o4));
 });
 
@@ -251,7 +251,7 @@ test("job env: a mirror that's up keeps the baked mirror URL; one that isn't, or
   const unpinned = new MirrorManager(d, mirrorCatalog().map((m) => (m.name === "npm" ? { ...m, image: { ...m.image, digest: null } } : m)));
   assert.equal(unpinned.jobEnv().NPM_CONFIG_REGISTRY, "https://registry.npmjs.org/");
   // Every override is a key the image bakes, and one the container checker accepts.
-  const all = new MirrorManager({ ...d, options: (m) => ({ ...mirrorOptions("gvisor")(m), enabled: false }) }, catalog()).jobEnv();
+  const all = new MirrorManager({ ...d, options: (m) => ({ ...mirrorOptions("gvisor", 7.1)(m), enabled: false }) }, catalog()).jobEnv();
   assert.ok(Object.keys(all).length >= 6);
   for (const [k, v] of Object.entries(all)) {
     assert.ok(k in JOB_ENV, k);
@@ -324,4 +324,53 @@ test("agent: the quota round reports purges and stops in the status file and hea
   assert.match(beats.at(-1)!.detail, /mirror npm stopped/);
   assert.equal(beats.at(-1)!.healthy, true, "jobs still run safely (public registry): not a health problem");
   assert.equal(QUOTA_POLL_MS, 600_000);
+});
+
+// ---------------------------------------------------------------- low-memory tier (HARDWARE "Low-memory machines")
+
+test("small machine (3.2 GiB): only the DNS cache may run; every package mirror is off, unwatched, and jobs go upstream", () => {
+  const { d } = fakeEngine();
+  const small = mirrorOptions("gvisor", 3.2);
+  for (const m of mirrorCatalog()) {
+    if (m.name === "dns") assert.equal(small(m).enabled, undefined, "dns keeps its catalog default (on): rule 4");
+    else assert.equal(small(m).enabled, false, `${m.name} must be off on a small machine`);
+  }
+  assert.ok(SMALL_TIER_MIRRORS.has("dns") && SMALL_TIER_MIRRORS.size === 1);
+  const mm = new MirrorManager({ ...d, options: small }, mirrorCatalog());
+  assert.deepEqual(mm.watched(), [], "nothing for the quota watchdog to measure");
+  assert.equal(mm.isUp(mirrorCatalog().find((m) => m.name === "dns")!), true, "the DNS cache stays up");
+  assert.equal(mm.jobEnv().NPM_CONFIG_REGISTRY, "https://registry.npmjs.org/", "npm goes straight to the public registry");
+  // The purge (sdrr cache purge, the watchdog) stops every mirror but starts only dns.
+  const starts = purgePlan([...mirrorCatalog()], small).filter((s) => s.kind === "start").map((s) => (s as { mirror: string }).mirror);
+  assert.deepEqual(starts, ["dns"]);
+});
+
+test("standard machines keep the catalog defaults: the tier never turns a mirror on or off there", () => {
+  for (const gib of [3.4, 3.8, 7.1, 31.2]) {
+    const o = mirrorOptions("gvisor", gib);
+    for (const m of mirrorCatalog()) assert.equal(o(m).enabled, undefined, `${gib} GiB, ${m.name}`);
+  }
+  // RAM is rounded like slotCount (one decimal): 3.3349 GiB reads as 3.3, a small machine.
+  assert.equal(mirrorOptions("gvisor", 3.3349)(npm()).enabled, false);
+});
+
+test("a package mirror left running on a machine that is now small is stopped by the next quota round; dns and standard machines are left alone", async () => {
+  // Every mirror container answers "running".
+  const running = (c: Call) => (c.cmd === "docker" && c.args.includes("inspect") && c.args.includes("{{.State.Running}}") ? { code: 0, stdout: "true\n" } : undefined);
+  const small = fakeEngine({ fail: running });
+  const mm = new MirrorManager({ ...small.d, options: mirrorOptions("gvisor", 3.2) }, mirrorCatalog());
+  await mm.checkQuotas();
+  const stops = dockerCalls(small.exec.calls).filter((a) => a[0] === "stop").map((a) => a.at(-1));
+  const off = mirrorCatalog().filter((m) => m.name !== "dns").map((m) => `sdrr-mirror-${m.name}`);
+  assert.deepEqual(stops.sort(), off.sort(), "every package mirror stopped");
+  assert.ok(!stops.includes("sdrr-mirror-dns"), "the DNS cache keeps running (rule 4)");
+  assert.match(small.log.lines.join("\n"), /mirror npm: turned off on this machine: stopped/);
+  // A stop that fails (stop and rm both) is reported, never silently left running.
+  const stuck = fakeEngine({ fail: (c) => running(c) ?? (c.cmd === "docker" && (c.args.includes("stop") || c.args.includes("rm")) ? { code: 1, stderr: "daemon busy" } : undefined) });
+  const out = await new MirrorManager({ ...stuck.d, options: mirrorOptions("gvisor", 3.2) }, mirrorCatalog()).checkQuotas();
+  assert.ok(out.some((o) => o.kind === "stopped" && o.mirror === "npm" && /couldn't|still running/.test(o.reason)), JSON.stringify(out));
+  // Standard machine: nothing is stopped for being "off".
+  const std = fakeEngine({ fail: running });
+  await new MirrorManager({ ...std.d, options: mirrorOptions("gvisor", 7.1) }, mirrorCatalog()).checkQuotas();
+  assert.ok(!std.log.lines.some((l) => /turned off on this machine/.test(l)));
 });

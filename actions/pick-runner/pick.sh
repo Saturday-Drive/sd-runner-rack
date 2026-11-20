@@ -3,7 +3,7 @@
 # "Hosted fallback"). Runs on a GitHub-hosted runner only.
 #
 # Env (from action.yml inputs; never interpolated into code):
-#   PICK_LABELS      JSON array of rack labels (must include self-hosted, sd-rack)
+#   PICK_LABELS      JSON array of rack labels (must include self-hosted and exactly one of sd-rack, sd-rack-small)
 #   PICK_FALLBACK    JSON string or array of strings: GitHub-hosted labels only
 #   PICK_TIMEOUT     seconds per HTTP call (1-60, default 10)
 #   ACTIONS_ID_TOKEN_REQUEST_URL / _TOKEN  set by GitHub when the job has id-token: write
@@ -67,15 +67,18 @@ command -v jq >/dev/null 2>&1 || die "jq is not available on this runner"
 command -v curl >/dev/null 2>&1 || die "curl is not available on this runner"
 
 # Labels: a JSON array of 1-32 unique strings, each matching the broker's rule,
-# including self-hosted and sd-rack (otherwise the "rack" answer would route
-# the job to some other self-hosted runner, or GitHub would never match it).
+# including self-hosted and exactly one rack label: sd-rack, or sd-rack-small
+# for the low-memory machines (otherwise the "rack" answer would route the job
+# to some other self-hosted runner, or GitHub would never match it: no
+# machine carries both).
 labels_json="$(printf '%s' "${PICK_LABELS-}" | jq -ce --arg re "$LABEL_RE" '
 	if type == "array" and length >= 1 and length <= 32
 	   and all(.[]; type == "string" and test($re))
 	   and (unique | length) == length
-	   and index("self-hosted") != null and index("sd-rack") != null
+	   and index("self-hosted") != null
+	   and ([.[] | select(. == "sd-rack" or . == "sd-rack-small")] | length) == 1
 	then . else error("bad") end' 2>/dev/null)" \
-	|| die "labels must be a JSON array of 1-32 unique lowercase labels ([a-z0-9-]) that includes \"self-hosted\" and \"sd-rack\""
+	|| die "labels must be a JSON array of 1-32 unique lowercase labels ([a-z0-9-]) that includes \"self-hosted\" and exactly one of \"sd-rack\" or \"sd-rack-small\""
 
 # Fallback: a JSON string or a non-empty array of GitHub-hosted labels, none of
 # them one of the rack labels.

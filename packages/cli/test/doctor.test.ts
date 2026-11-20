@@ -55,10 +55,10 @@ test("facts always pass the shared contract's validator (what the broker checks)
   }
 });
 
-test("hard requirements fail: 32-bit, under 4 GB, under 60 GB free, unreadable disk", async () => {
+test("hard requirements fail: 32-bit, under 3 GiB, under 60 GB free, unreadable disk", async () => {
   const cases: Array<[Parameters<typeof s5Like>[0], string, RegExp]> = [
     [{ arch: "ia32" }, "arch", /no 32-bit builds/],
-    [{ files: { "/proc/meminfo": "MemTotal:        2900000 kB\n" } }, "ram", /below the 4 GB minimum/],
+    [{ files: { "/proc/meminfo": "MemTotal:        2900000 kB\n" } }, "ram", /2.8 GiB: below the 3 GiB minimum/],
     [{ freeBytes: 40e9 }, "disk", /40 GB free/],
     [{ freeBytes: null }, "disk", /can't read free space/],
   ];
@@ -168,4 +168,21 @@ test("real benchmarks run and clean up after themselves", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("low-memory machine (the Aspire V3-371's 3.2 GiB): warned, not refused; one slot, sd-rack-small instead of sd-rack", async () => {
+  const r = await runDoctor(s5Like({ files: { "/proc/meminfo": "MemTotal:        3392836 kB\n" } }), { bench: false });
+  const ram = byId(r).ram!;
+  assert.equal(ram.status, "warn");
+  assert.match(ram.detail, /3\.2 GiB: a low-memory machine\. One small job slot, labelled sd-rack-small instead of sd-rack/);
+  assert.match(ram.detail, /no package mirrors/);
+  assert.equal(r.ready, true);
+  assert.ok(r.labels.includes("sd-rack-small") && r.labels.includes("ram-2gb"), r.labels.join(","));
+  assert.ok(!r.labels.includes("sd-rack"), "never sd-rack: normal jobs can't land here");
+  // Exactly the floor is small; just under it fails.
+  const floor = await runDoctor(s5Like({ files: { "/proc/meminfo": `MemTotal:        ${3 * 1024 * 1024} kB\n` } }), { bench: false });
+  assert.equal(byId(floor).ram!.status, "warn");
+  const under = await runDoctor(s5Like({ files: { "/proc/meminfo": "MemTotal:        3093299 kB\n" } }), { bench: false }); // 2.95 -> 2.9 GiB
+  assert.equal(byId(under).ram!.status, "fail");
+  assert.equal(under.ready, false);
 });
