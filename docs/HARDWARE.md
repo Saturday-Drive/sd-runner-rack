@@ -59,6 +59,21 @@ A laptop with 4 GB of RAM often shows only about 3.2 GiB to the OS (the integrat
 
 Adding memory is still the better fix: an 8 GB stick makes it a standard machine.
 
+### Browser E2E needs the 8 GB class
+
+**Browser E2E jobs (`img-wp-e2e`) run only on machines in the 8 GB RAM class or above** (Nico, 2026-11-21). The `wp-e2e` flavor runs Chrome, Cypress, Xvfb, MariaDB and a PHP server in one job, from a ~5 GB image. A 4 GB class machine or a low-memory machine never runs them.
+
+- **The class is the `ram-<n>gb` rounding:** floor(log2(GiB × 1.2)). An "8 GB" laptop that reports 7.1 GiB is in the 8 GB class. The boundary is 6.7 GiB: 6.7 is in, 6.6 is in the 4 GB class and out. "16 GB" machines report about 15.x GiB and are in.
+- **GitHub labels are exact strings,** so "8 GB or more" can't be a job label. A machine below the floor simply never carries `img-wp-e2e`. It still takes every other job.
+- **Decided in one place:** `FLAVOR_MIN_RAM_CLASS_GB` in `packages/shared/src/labels.ts` (`wp-e2e` → 8; no other flavor has a floor beyond the machine tier). Enforced, fail closed, at every point that decides what a machine offers:
+  - `deriveLabels` leaves `img-wp-e2e` out below the floor, even when the image is present;
+  - the broker's `/jit` mints a runner without it, from the RAM recorded at enrollment, even if a stored label row still has it;
+  - the broker's `/capacity` counts a runner for an `img-wp-e2e` request only if its machine meets the floor (an unknown machine doesn't count), so `pick-runner` never answers "rack" from a below-floor machine; `pick-runner` also refuses a label set that pairs `img-wp-e2e` with `sd-rack-small` or a `ram-1gb`/`ram-2gb`/`ram-4gb` label (no machine could match it);
+  - the agent never pulls the `wp-e2e` image below the floor (so never reports it), `sdrr enroll` doesn't pre-pull it, and the agent refuses a runner whose labels include `img-wp-e2e` when the machine's **live** RAM is below the floor: no runner is started (`labelRamProblems` in `packages/agent/src/job.ts`);
+  - `sdrr doctor` says whether the machine can take E2E jobs, and why not (check `e2e`, a warning, never a failure).
+- **After a RAM change, re-enroll.** The broker labels and counts from the RAM recorded at enrollment; the agent and `doctor` read the RAM now. A machine enrolled below the floor and upgraded since pulls the image and `doctor` says yes, but it gets no E2E jobs until it is enrolled again. The other way round (RAM lower now), the agent refuses the runner. Both fail closed.
+- 🔶 Tested against fakes only; the real-machine check is [MANUAL-CHECKLIST 7.10](MANUAL-CHECKLIST.md#710-browser-e2e-ram-floor).
+
 ## Labels that help repos pick the right machine
 
 The agent adds labels for the hardware facts it measured, so workflows can ask for what they need:

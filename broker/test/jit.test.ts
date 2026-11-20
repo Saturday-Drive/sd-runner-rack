@@ -5,6 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { HardwareFacts } from "@sdrr/shared";
 import { World, FACTS } from "./helpers/world.ts";
 
 const jit = async (w: World, m: { id: string; key: never } | any, slot = 0) => await w.signed(m, "POST", "/jit", { slot });
@@ -153,4 +154,50 @@ test("enroll/start refuses a machine below the 3 GiB floor, and records nothing"
   assert.match(JSON.stringify(await refused.json()), /below the rack's 3 GiB minimum/);
   assert.equal((await w.store.auditLog()).filter((e) => e.event === "enroll.start").length, 0, "nothing recorded for a refused machine");
   assert.equal((await start(3)).status, 201, "exactly the floor is accepted (small tier)");
+});
+
+// ---- Flavor RAM floor (shared labels.ts FLAVOR_MIN_RAM_CLASS_GB): E2E only from the 8 GB class
+
+const E2E_FLAVORS: HardwareFacts["flavors"] = ["base", "node", "php", "wp", "wp-e2e"];
+
+test("img-wp-e2e: never minted for a machine below the 8 GB class (6.6 GiB), minted from it (6.7, 7.1 GiB)", async () => {
+  const w = await World.create();
+  await w.tick();
+  for (const [token, ram_gib, want] of [["tok-member", 6.6, false], ["tok-bob", 6.7, true], ["tok-admin", 7.1, true]] as const) {
+    const m = await w.approved(token, { ...FACTS, ram_gib, flavors: E2E_FLAVORS });
+    const stored = (await w.store.getMachine(m.id))!.labels;
+    assert.equal(stored.includes("img-wp-e2e"), want, `${ram_gib} GiB stored labels: ${stored.join(",")}`);
+    const r = await jit(w, m, 0);
+    assert.equal(r.status, 201);
+    const out = (await r.json()) as { runner_name: string; labels: string[] };
+    assert.equal(out.labels.includes("img-wp-e2e"), want, `${ram_gib} GiB minted: ${out.labels.join(",")}`);
+    assert.ok(out.labels.includes("img-wp"), "the other flavors stay");
+    const atGitHub = [...w.gh.runners.values()].find((x) => x.name === out.runner_name)!;
+    assert.equal(atGitHub.labels.includes("img-wp-e2e"), want, "GitHub's runner carries the same labels");
+  }
+  assert.deepEqual(w.gh.violations, []);
+});
+
+test("img-wp-e2e: a stale stored label on a below-floor machine is still never minted", async () => {
+  const w = await World.create();
+  await w.tick();
+  const m = await w.approved("tok-member", { ...FACTS, ram_gib: 6.6, flavors: E2E_FLAVORS });
+  // A row written by a broker from before the floor (deriveLabels then kept img-wp-e2e).
+  const stale = [...(await w.store.getMachine(m.id))!.labels, "img-wp-e2e"];
+  await w.db.prepare("UPDATE machines SET labels_json = ? WHERE id = ?").bind(JSON.stringify(stale), m.id).run();
+  assert.ok((await w.store.getMachine(m.id))!.labels.includes("img-wp-e2e"));
+  const r = await jit(w, m, 0);
+  assert.equal(r.status, 201);
+  const out = (await r.json()) as { runner_name: string; labels: string[] };
+  assert.ok(!out.labels.includes("img-wp-e2e"), out.labels.join(","));
+  assert.ok(![...w.gh.runners.values()].some((x) => x.labels.includes("img-wp-e2e")), "GitHub never got the label");
+});
+
+test("img-wp-e2e: a heartbeat reporting the wp-e2e image below the floor doesn't add the label", async () => {
+  const w = await World.create();
+  await w.tick();
+  const m = await w.approved("tok-member", { ...FACTS, ram_gib: 6.6, flavors: ["base"] });
+  assert.equal((await w.signed(m, "POST", "/heartbeat", w.hb({ flavors: E2E_FLAVORS }))).status, 200);
+  const labels = (await w.store.getMachine(m.id))!.labels;
+  assert.ok(labels.includes("img-wp") && !labels.includes("img-wp-e2e"), labels.join(","));
 });

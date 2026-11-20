@@ -30,7 +30,7 @@ No runtime or dev dependencies beyond the workspace's TypeScript: the Worker bin
 | POST | `/machines/{id}/revoke` | that machine's signature, its owner, or an admin | deletes the machine's rack runners; the cron retries failures |
 | GET | `/machines` | user token (org member) | |
 | GET | `/health` | user token (org member) | watchdog verdict, minting allowed or not, alert delivery failures, pending machines, open runners |
-| GET | `/capacity?labels=a,b` | Actions OIDC token for audience `sdrr-broker`: `runner_environment = github-hosted`, owner Saturday-Drive by name and id, a rack repo | rate-limited per client before verification; 0 while the rack is paused |
+| GET | `/capacity?labels=a,b` | Actions OIDC token for audience `sdrr-broker`: `runner_environment = github-hosted`, owner Saturday-Drive by name and id, a rack repo | rate-limited per client before verification; 0 while the rack is paused; an `img-wp-e2e` request counts only runners of machines in the 8 GB RAM class or above |
 | POST | `/logs` | machine signature | approved/unhealthy machines, runners the broker minted for them, once per runner (reserved before the R2 write), ≤ 8 MiB gzip, ≤ 16 MiB decompressed (413 past it), redacted as a stream |
 | GET | `/logs/{runner}` | user token (`runner-rack-admins`) | gzip tarball; reads are audited |
 

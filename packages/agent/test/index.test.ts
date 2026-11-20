@@ -140,6 +140,34 @@ test("low-memory tier: 3.2 GiB runs 1 slot as sd-rack-small; below 3 GiB no slot
   assert.match(tiny.o.config.limits.cpus, /^\d+(\.\d+)?$/);
   assert.ok(!n.calls.some((c) => c.startsWith("jit")));
 }));
+test("flavor RAM floor: below the 8 GB class the agent never wants (pulls) the wp-e2e image, and says why; from it, it does", () => withTmp(async (dir) => {
+  const E2E_IMAGE = `ghcr.io/saturday-drive/sdrr-wp-e2e@sha256:${"e".repeat(64)}`;
+  const cfg = parseAgentConfig(JSON.stringify({
+    broker_url: "https://broker.example.org", slots: 1, runtime: "gvisor", images: { base: BASE_IMAGE, "wp-e2e": E2E_IMAGE },
+    runner_version: "2.338.2", runner_deadline: null, probe_node: "/usr/local/bin/node",
+    network: { job_subnet: "10.213.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9", "1.1.1.2"], wan4: [] },
+    mirrors: [], lan: { hosts: [], names: [] }, limits: { memory: "auto", cpus: "auto", pids: 4096, reserve_gib: 1.5 },
+    disk_floor_gib: 10, job_max_hours: 6,
+  }));
+  assert.ok(cfg.ok, cfg.ok ? "" : cfg.error);
+  if (!cfg.ok) return;
+  const at = (memTotalGib: number) => {
+    const log = quietLog();
+    const a = buildAgent(loadedOf(cfg.value), pathsUnder(dir), { net: fakeNet().net, versions: TEST_VERSIONS, exec: fakeExec(), log, memTotalGib, cpuCount: 4 });
+    return { a, log };
+  };
+  for (const gib of [6.6, 6.62, 3.2]) {
+    const { a, log } = at(gib);
+    assert.deepEqual([...a.d.images.state.keys()], ["base"], `${gib} GiB: only base wanted`);
+    assert.match(log.lines.join("\n"), /image wp-e2e: not pulled here: .*needs the 8 GB RAM class/);
+    assert.equal(a.o.config.ramGib, Math.round(gib * 10) / 10, "the job check gets the same rounded live RAM");
+  }
+  for (const gib of [6.66, 7.1, 15.5]) {
+    const { a } = at(gib);
+    assert.deepEqual([...a.d.images.state.keys()].sort(), ["base", "wp-e2e"], `${gib} GiB`);
+  }
+}));
+
 test("buildAgent starts with the drop and wires the decision (manifest + the host's firewall now); unreadable = drop (fail closed)", () => withTmp(async (dir) => {
   const cfg = parseAgentConfig(JSON.stringify({
     broker_url: "https://broker.example.org", slots: 1, runtime: "gvisor", images: { base: BASE_IMAGE },

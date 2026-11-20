@@ -26,7 +26,7 @@ import type { Flavor, JitResponse } from "@sdrr/shared";
 import {
   containerArgsProblems, jobContainerArgs, printable, type HostFacts, type Mirror, type RackRuntime, type RulesetSpec,
 } from "@sdrr/isolation";
-import { JIT_CONFIG_ENV, RUNNER_USER } from "@sdrr/shared";
+import { JIT_CONFIG_ENV, RUNNER_USER, labelRamProblems } from "@sdrr/shared";
 import { checkEngine, checkRules, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
 import type { ForwardDecision } from "./forward.ts";
 import { BrokerError } from "./broker.ts";
@@ -55,6 +55,14 @@ export interface JobConfig {
    * a machine running the small tier, nor small-tier settings serve them.
    */
   rackLabel: string;
+  /**
+   * This machine's LIVE RAM (MemTotal GiB, one decimal, as rackLabel; read
+   * when the agent starts, like rackLabel, not per job). A JIT
+   * whose labels ask for a flavor below its RAM floor (img-wp-e2e: the 8 GB
+   * class, shared labels.ts FLAVOR_MIN_RAM_CLASS_GB) is refused and no runner
+   * is started, whatever the broker labelled it.
+   */
+  ramGib: number;
   /**
    * The spec the rules were last applied with. Its dropForeignForward is
    * re-decided at EVERY preflight (forward.ts) and written back here, under
@@ -226,6 +234,11 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
 
   if (!jit.labels.includes(c.rackLabel)) {
     return { kind: "refused", problems: [`the broker labelled ${jit.runner_name} ${jit.labels.filter((l) => l.startsWith("sd-rack")).join(",") || "without a rack label"}, but this machine's RAM now makes it ${c.rackLabel}: no runner started (re-enroll it: ./setup.sh remove, then ./setup.sh)`] };
+  }
+  // The flavor RAM floor, against the live RAM: an E2E runner never starts on a below-floor machine.
+  const ramProblems = labelRamProblems(jit.labels, c.ramGib);
+  if (ramProblems.length) {
+    return { kind: "refused", problems: ramProblems.map((p) => `the broker labelled ${jit.runner_name} for a flavor this machine can't take: ${p}: no runner started (the broker labels from the RAM recorded at enrollment: after a RAM change, re-enroll this machine)`) };
   }
   const flavor = flavorFor(jit.labels);
   if (typeof flavor !== "string") return { kind: "refused", problems: [flavor.error] };

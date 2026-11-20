@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MIN_RAM_GIB, RACK_LABEL, RACK_LABEL_SMALL, deriveLabels, isRackRunnerName, memoryTier, parseRunnerName, ramTierGb, runnerName, type HardwareFacts } from "../src/index.ts";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  FLAVOR_MIN_RAM_CLASS_GB, MIN_RAM_GIB, RACK_LABEL, RACK_LABEL_SMALL, deriveLabels, flavorAllowed, flavorRamProblem, imagesFor, isRackRunnerName,
+  labelFlavor, labelRamProblems, labelsAllowedFor, memoryTier, parseRunnerName, ramTierGb, runnerName, type HardwareFacts,
+} from "../src/index.ts";
 
 const s5: HardwareFacts = { arch: "x64", cpus: 4, ram_gib: 7.1, x64_level: "v3", ssd: true, flavors: ["base", "node", "php"] };
 
@@ -97,4 +102,68 @@ test("standard machines never carry sd-rack-small", () => {
     const l = deriveLabels({ ...s5, ram_gib });
     assert.ok(l.includes(RACK_LABEL) && !l.includes(RACK_LABEL_SMALL), `${ram_gib} GiB: ${l.join(",")}`);
   }
+});
+
+// ---- Per-flavor RAM floor (Nico, 2026-11-21): E2E (wp-e2e) only from the 8 GB class
+
+test("wp-e2e floor: the 8 GB class boundary sits where ramTierGb puts ram-8gb (6.7 GiB in, 6.6 GiB out)", () => {
+  assert.equal(FLAVOR_MIN_RAM_CLASS_GB.get("wp-e2e"), 8);
+  // Below: the 4 GB class (and the small tier) never offer wp-e2e.
+  for (const gib of [3, 3.8, 5.9, 6, 6.6]) {
+    assert.ok(ramTierGb(gib) < 8, `${gib} GiB is below the 8 GB class`);
+    assert.equal(flavorAllowed("wp-e2e", gib), false, `${gib} GiB`);
+    assert.match(flavorRamProblem("wp-e2e", gib)!, /needs the 8 GB RAM class/);
+  }
+  // At and above: "8 GB" machines report about 7.x GiB, "16 GB" ones about 15.x.
+  for (const gib of [6.7, 7.1, 7.6, 7.9, 15.4, 15.6, 31.2]) {
+    assert.equal(ramTierGb(gib) >= 8, true, `${gib} GiB is in the 8 GB class or above`);
+    assert.equal(flavorAllowed("wp-e2e", gib), true, `${gib} GiB`);
+    assert.equal(flavorRamProblem("wp-e2e", gib), null);
+  }
+});
+
+test("wp-e2e floor fails closed on a RAM value that isn't a finite number", () => {
+  for (const gib of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) assert.equal(flavorAllowed("wp-e2e", gib), false, String(gib));
+});
+
+test("every other flavor has no floor beyond the machine tier; inherited names never look like a floor", () => {
+  for (const f of ["base", "node", "php", "wp"]) assert.equal(flavorAllowed(f, 3.2), true, f);
+  for (const f of ["constructor", "__proto__", "toString", "unknown"]) assert.equal(flavorRamProblem(f, 3.2), null, f);
+  assert.equal(labelFlavor("img-wp-e2e"), "wp-e2e");
+  assert.equal(labelFlavor("sd-rack"), null);
+});
+
+test("deriveLabels: no img-wp-e2e below the 8 GB class even with the image present; kept from it", () => {
+  const all = ["base", "node", "php", "wp", "wp-e2e"] as const;
+  const at = (ram_gib: number) => deriveLabels({ ...s5, ram_gib, flavors: [...all] });
+  for (const gib of [3.2, 6.6]) {
+    const l = at(gib);
+    assert.ok(!l.includes("img-wp-e2e"), `${gib} GiB: ${l.join(",")}`);
+    assert.ok(l.includes("img-wp"), "the other flavors stay");
+  }
+  assert.ok(at(3.2).includes(RACK_LABEL_SMALL), "a small machine keeps its small-tier label");
+  for (const gib of [6.7, 7.1, 15.6]) assert.ok(at(gib).includes("img-wp-e2e"), `${gib} GiB`);
+});
+
+test("pick-runner's early E2E refusal lists exactly the ram classes below the shared wp-e2e floor (no drift)", () => {
+  const pick = readFileSync(fileURLToPath(new URL("../../../actions/pick-runner/pick.sh", import.meta.url)), "utf8");
+  const min = FLAVOR_MIN_RAM_CLASS_GB.get("wp-e2e")!;
+  const below = [1, 2, 4, 8, 16, 32].filter((c) => c < min).map((c) => `ram-${c}gb`);
+  const jq = /index\("img-wp-e2e"\) == null[\s\S]*?\| length\) == 0/.exec(pick)?.[0] ?? "";
+  assert.ok(jq, "pick.sh has the img-wp-e2e check");
+  assert.deepEqual([...jq.matchAll(/"(ram-\d+gb)"/g)].map((m) => m[1]).sort(), below.sort());
+  assert.match(jq, /"sd-rack-small"/, "the small tier (always below the 4 GB class) is refused too");
+  assert.equal(FLAVOR_MIN_RAM_CLASS_GB.size, 1, "a new floored flavor needs its own early refusal in pick.sh (and here)");
+});
+
+test("imagesFor / labelRamProblems / labelsAllowedFor drop exactly the below-floor flavor", () => {
+  const images = { base: "b@sha256:" + "1".repeat(64), wp: "w@sha256:" + "2".repeat(64), "wp-e2e": "e@sha256:" + "3".repeat(64) };
+  assert.deepEqual(Object.keys(imagesFor(images, 6.6)), ["base", "wp"]);
+  assert.deepEqual(Object.keys(imagesFor(images, 7.1)), ["base", "wp", "wp-e2e"]);
+  const labels = ["self-hosted", "sd-rack", "linux", "img-wp", "img-wp-e2e"];
+  assert.deepEqual(labelsAllowedFor(labels, 6.6), ["self-hosted", "sd-rack", "linux", "img-wp"]);
+  assert.deepEqual(labelsAllowedFor(labels, 7.1), labels);
+  assert.equal(labelRamProblems(labels, 6.6).length, 1);
+  assert.match(labelRamProblems(labels, 6.6)[0]!, /img-wp-e2e.*8 GB RAM class.*6\.6 GiB.*4 GB class/);
+  assert.deepEqual(labelRamProblems(labels, 7.1), []);
 });

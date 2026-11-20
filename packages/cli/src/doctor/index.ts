@@ -15,7 +15,7 @@
  * ones the broker would derive from them.
  */
 
-import { MIN_RAM_GIB, RACK_LABEL, RACK_LABEL_SMALL, deriveLabels, hardwareFacts, memoryTier, ramTierGb, type Arch, type HardwareFacts } from "@sdrr/shared";
+import { FLAVOR_MIN_RAM_CLASS_GB, MIN_RAM_GIB, RACK_LABEL, RACK_LABEL_SMALL, deriveLabels, flavorRamProblem, hardwareFacts, memoryTier, ramTierGb, type Arch, type HardwareFacts } from "@sdrr/shared";
 import { benchDir, type Sys } from "../sys.ts";
 import { macosVerdict, otherLinuxVerdict, ubuntuVerdict, windowsVerdict, wslVerdict, type OsVerdict, type Status } from "./os-support.ts";
 import {
@@ -132,6 +132,18 @@ export async function runDoctor(sys: Sys, opts: DoctorOptions = {}): Promise<Doc
     : tier < 8
       ? { id: "ram", status: "warn", title: "RAM", detail: `${ramGib} GiB: one job slot, tight.`, fix: "8 GB+ is recommended." }
       : { id: "ram", status: "ok", title: "RAM", detail: `${ramGib} GiB: ${tier >= 16 ? "room for two job slots" : "one job slot"}` });
+
+  // ---- Browser E2E (the wp-e2e flavor): the same RAM floor the broker and
+  // agent enforce (shared labels.ts flavorRamProblem). Information, never a
+  // failure: the machine still takes every other job.
+  const e2eProblem = flavorRamProblem("wp-e2e", ramGib);
+  add(e2eProblem === null
+    ? { id: "e2e", status: "ok", title: "Browser E2E jobs (img-wp-e2e)", detail: `${ramGib} GiB is in the ${tier} GB class: this machine can take E2E jobs` }
+    : {
+      id: "e2e", status: "warn", title: "Browser E2E jobs (img-wp-e2e)",
+      detail: `no E2E jobs here: ${e2eProblem}. The wp-e2e image is never pulled and img-wp-e2e never advertised; every other job still runs.`,
+      fix: `E2E needs the ${FLAVOR_MIN_RAM_CLASS_GB.get("wp-e2e")} GB RAM class (an 8 GB machine).`,
+    });
 
   // ---- Disk
   const fsStat = sys.statfs(linux ? WORK_PATH : "/");

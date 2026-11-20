@@ -123,7 +123,7 @@ GitHub stops sending jobs to a runner version **63 days** after a newer version 
 
 ## Labels
 
-`self-hosted`, `sd-rack` (`sd-rack-small` instead on a [low-memory machine](HARDWARE.md#low-memory-machines), from `memoryTier` in `packages/shared/src/labels.ts`), `linux` (every v1 job is Linux), the architecture (`x64` / `arm64`), `cpus-<n>`, `ram-<n>gb` (the same rounding rule as deviceRack: floor(log2(GiB × 1.2)), as a power of two), `x64-v2` / `x64-v3`, and `ssd`. See [HARDWARE.md](HARDWARE.md#labels-that-help-repos-pick-the-right-machine).
+`self-hosted`, `sd-rack` (`sd-rack-small` instead on a [low-memory machine](HARDWARE.md#low-memory-machines), from `memoryTier` in `packages/shared/src/labels.ts`), `linux` (every v1 job is Linux), the architecture (`x64` / `arm64`), `cpus-<n>`, `ram-<n>gb` (the same rounding rule as deviceRack: floor(log2(GiB × 1.2)), as a power of two), `x64-v2` / `x64-v3`, `ssd`, and `img-<flavor>` for each non-base image flavor the machine has ready. A flavor can have a RAM floor (`FLAVOR_MIN_RAM_CLASS_GB` in the same file): `img-wp-e2e` only from the 8 GB class, enforced by `deriveLabels`, `/jit`, `/capacity`, the agent and `doctor` ([HARDWARE](HARDWARE.md#browser-e2e-needs-the-8-gb-class)). See [HARDWARE.md](HARDWARE.md#labels-that-help-repos-pick-the-right-machine).
 
 ## Why not Kubernetes
 
@@ -158,7 +158,7 @@ These guards are a courtesy to people using the CLI. The firewall is what actual
 | POST | `/machines/{id}/revoke` | Machine signature, owner, or admin | Remove a machine and delete its runners |
 | GET | `/machines` | Org member | List machines: owner, status, labels, last seen, agent version and commit, rack config hash, runner version, and `rack_config` (`current`, `outdated` or `no_rack_config`). What `sdrr rack` shows |
 | GET | `/client-id` | none (rate-limited per IP) | The GitHub App's public client id, for `sdrr rack`'s device flow. Added in PR #8 |
-| GET | `/capacity?labels=…` | GitHub Actions OIDC token from a **hosted** job in an org repo | Number of idle rack runners matching the labels, for the hosted fallback pattern ([USING-THE-RACK.md](USING-THE-RACK.md#hosted-fallback)) |
+| GET | `/capacity?labels=…` | GitHub Actions OIDC token from a **hosted** job in an org repo | Number of idle rack runners matching the labels (for a flavor with a RAM floor, `img-wp-e2e`, only runners of machines that meet it), for the hosted fallback pattern ([USING-THE-RACK.md](USING-THE-RACK.md#hosted-fallback)) |
 | POST | `/logs` | Machine signature | Upload one finished runner's `_diag` logs. Kept **14 days**, readable by rack admins only |
 | POST | `/heartbeat` | Machine signature | Report health (isolation result, runner version, flavors present) and what the machine runs (agent version and commit, rack config hash; optional on the wire, so an older agent is understood, as outdated). The source of `unhealthy`, last-seen times and current/outdated. Added to the draft during implementation |
 | GET | `/logs/{runner}` | Rack admin | Read one runner's stored `_diag` logs (token-like strings already stripped, by the agent and again by the broker). Added during implementation |

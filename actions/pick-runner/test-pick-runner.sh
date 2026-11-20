@@ -199,6 +199,18 @@ done
 for f in '"sd-rack-small"' '["ubuntu-latest","sd-rack-small"]'; do
 	pick idle PICK_FALLBACK="$f"; expect_refused "fallback: $f"
 done
+# The flavor RAM floor: img-wp-e2e only from the 8 GB class, so with sd-rack-small
+# or a smaller ram class it can never match: refused before the broker.
+: >"$LOG"
+for l in '["self-hosted","sd-rack-small","img-wp-e2e"]' '["self-hosted","sd-rack","ram-4gb","img-wp-e2e"]' '["self-hosted","sd-rack","ram-2gb","img-wp-e2e"]'; do
+	pick idle PICK_LABELS="$l"; expect_refused "labels: $l"
+	grep -q '8 GB RAM class' "$T/pick.out" && ok || bad "labels $l: says why: $(tr '\n' ' ' <"$T/pick.out")"
+done
+[ -s "$LOG" ] && bad "an impossible E2E label set must not reach the broker" || ok
+for l in '["self-hosted","sd-rack","img-wp-e2e"]' '["self-hosted","sd-rack","ram-8gb","img-wp-e2e"]' '["self-hosted","sd-rack","ram-16gb","img-wp-e2e"]' '["self-hosted","sd-rack-small","ram-4gb"]'; do
+	pick idle PICK_LABELS="$l"
+	[ "$rc" = 0 ] && [ "$runner" = "$l" ] && [ "$source" = rack ] && ok || bad "labels $l go to the rack: rc=$rc runner=$runner source=$source"
+done
 # Fallbacks that aren't GitHub-hosted labels. GitHub matches runs-on labels
 # against self-hosted runners even without "self-hosted", so "linux" alone
 # could land on a team machine.

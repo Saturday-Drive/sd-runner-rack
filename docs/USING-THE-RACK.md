@@ -39,11 +39,7 @@ jobs:
       - run: npm ci && npm test
 ```
 
-<<<<<<< HEAD
-Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, `x64-v2` / `x64-v3`, `ssd`, image flavors `img-node` / `img-php` / `img-wp` / `img-wp-e2e` / `img-android`, and admin-assigned pools such as `pool-appnow`.
-=======
-Available labels: `sd-rack` (or `sd-rack-small`, below), `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, `x64-v2` / `x64-v3`, `ssd`, image flavors `img-node` / `img-php` / `img-wp` / `img-android`, and admin-assigned pools such as `pool-appnow`.
->>>>>>> origin/main
+Available labels: `sd-rack` (or `sd-rack-small`, below), `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, `x64-v2` / `x64-v3`, `ssd`, image flavors `img-node` / `img-php` / `img-wp` / `img-wp-e2e` / `img-android`, and admin-assigned pools such as `pool-appnow`.
 
 - **v1 runs Linux jobs only**, in a container on Ubuntu hosts. There's no `macos` or `windows` label.
 - **Light jobs can use the low-memory machines:** ask for `sd-rack-small` **instead of** `sd-rack` (`runs-on: [self-hosted, sd-rack-small, linux, x64]`). Those machines have about 1.5 GiB per job (a hard cap, no swap), a single slot, often a spinning disk, and no package mirrors, so installs come cold from the public registries. They suit lint, small unit tests and scripts. A job that goes over the cap is killed. A job that asks for `sd-rack` never lands there. See [HARDWARE](HARDWARE.md#low-memory-machines).
@@ -66,17 +62,6 @@ Available labels: `sd-rack` (or `sd-rack-small`, below), `linux`, `x64` / `arm64
   - run: vendor/bin/phpunit             # your bootstrap reads getenv('WP_TESTS_DIR')
   ```
   In one shell instead: `eval "$(wp-test-setup latest)"`. Add `--multisite` for a multisite run. Never run `install-wp-tests.sh` on the rack. Details: [WP-TESTING.md](WP-TESTING.md#25-e2e-and-wordpress-integration-tests).
-<<<<<<< HEAD
-- **Browser E2E (Cypress) uses `img-wp-e2e`**, with no Docker, no `wp-env` and no download in the job. *Built, tested in CI against the built image (real Cypress runs in Chrome for Testing and Electron against a baked WordPress, offline); its digest isn't pinned yet, so the rack refuses `img-wp-e2e` jobs until the first pin PR, and no real workflow uses it yet.* One step serves a baked WordPress on `127.0.0.1` with PHP's built-in server (any PHP from 8.0 to 8.5), logs in as `admin` / `password`, and writes the URL, the plugins directory and the rest to `$GITHUB_ENV` (and the PHP to `$GITHUB_PATH`); the image has Cypress 14.5.4 and the E2E toolkit and test data snapshots (`$SDRR_WP_E2E_TOOLKIT`, `$SDRR_WP_E2E_DATA`):
-  ```yaml
-  - run: wp-e2e-setup latest 8.3 --theme twentytwentyfive   # http://127.0.0.1:8888
-  - run: |
-      cp -R . "$SDRR_WP_PLUGINS_DIR/my-plugin"    # your plugin's built files
-      wp plugin activate my-plugin                  # wp-cli finds the site (WP_CLI_CONFIG_PATH)
-  - run: npx cypress run --browser chrome-for-testing   # or electron; your cypress config's baseUrl: $SDRR_WP_E2E_URL
-  ```
-  Cypress lists the baked browser as `chrome-for-testing`, not `chrome`. A job's own `npm install` of `cypress` downloads nothing (`CYPRESS_INSTALL_BINARY=0`); it must be 14.5.4 to use the baked binary. The toolkit takes `--skip-wp-env --external-url "$SDRR_WP_E2E_URL" --wp-cli-prefix "$SDRR_WP_CLI_PREFIX" --plugins-path "$SDRR_WP_PLUGINS_DIR"` (`wp-e2e-setup` prints the whole line, run under `env -u GITHUB_TOKEN -u CYPRESS_GITHUB_TOKEN`): the toolkit's `setup` writes `GITHUB_TOKEN` into `cypress.config.js` and passes it on a command line, so never give that step the token (a later artifact upload of the workspace would carry it out). Specs that call `npx wp-env run cli` need changing first, and specs that need licence keys or SaaS secrets stay hosted (rule 3). Details: [WP-TESTING.md](WP-TESTING.md#25-e2e-and-wordpress-integration-tests).
-=======
 
   **A WordPress repo in the org calls the reusable workflow instead** of writing these steps: nf-workflows' `rack-integration.yml` (template [`wp/workflows/rack-integration.yml`](../wp/workflows/rack-integration.yml), *tested against fakes, not yet copied to nf-workflows*), at `@main`, with no `secrets:`, granting `contents: read` and `id-token: write`:
   ```yaml
@@ -91,7 +76,15 @@ Available labels: `sd-rack` (or `sd-rack-small`, below), `linux`, `x64` / `arm64
       multisite: "[false,true]"
   ```
   It runs only on the rack: with no idle `img-wp` runner (and always until the wp flavor's digest is pinned) its jobs are skipped, so keep your hosted integration job as the required check. Details: [`wp/workflows/README.md`](../wp/workflows/README.md#rack-integrationyml-what-a-caller-must-know).
->>>>>>> origin/main
+- **Browser E2E (Cypress) uses `img-wp-e2e`**, with no Docker, no `wp-env` and no download in the job. **Only machines in the 8 GB RAM class or above carry it** (low-memory and 4 GB class machines never do: [HARDWARE](HARDWARE.md#browser-e2e-needs-the-8-gb-class)), so ask for `sd-rack`, never `sd-rack-small`, and no `ram-1gb`/`ram-2gb`/`ram-4gb` with it: `pick-runner` refuses that set, and its `/capacity` answer counts only machines that meet the floor. *Built, tested in CI against the built image (real Cypress runs in Chrome for Testing and Electron against a baked WordPress, offline); its digest isn't pinned yet, so the rack refuses `img-wp-e2e` jobs until the first pin PR, and no real workflow uses it yet.* One step serves a baked WordPress on `127.0.0.1` with PHP's built-in server (any PHP from 8.0 to 8.5), logs in as `admin` / `password`, and writes the URL, the plugins directory and the rest to `$GITHUB_ENV` (and the PHP to `$GITHUB_PATH`); the image has Cypress 14.5.4 and the E2E toolkit and test data snapshots (`$SDRR_WP_E2E_TOOLKIT`, `$SDRR_WP_E2E_DATA`):
+  ```yaml
+  - run: wp-e2e-setup latest 8.3 --theme twentytwentyfive   # http://127.0.0.1:8888
+  - run: |
+      cp -R . "$SDRR_WP_PLUGINS_DIR/my-plugin"    # your plugin's built files
+      wp plugin activate my-plugin                  # wp-cli finds the site (WP_CLI_CONFIG_PATH)
+  - run: npx cypress run --browser chrome-for-testing   # or electron; your cypress config's baseUrl: $SDRR_WP_E2E_URL
+  ```
+  Cypress lists the baked browser as `chrome-for-testing`, not `chrome`. A job's own `npm install` of `cypress` downloads nothing (`CYPRESS_INSTALL_BINARY=0`); it must be 14.5.4 to use the baked binary. The toolkit takes `--skip-wp-env --external-url "$SDRR_WP_E2E_URL" --wp-cli-prefix "$SDRR_WP_CLI_PREFIX" --plugins-path "$SDRR_WP_PLUGINS_DIR"` (`wp-e2e-setup` prints the whole line, run under `env -u GITHUB_TOKEN -u CYPRESS_GITHUB_TOKEN`): the toolkit's `setup` writes `GITHUB_TOKEN` into `cypress.config.js` and passes it on a command line, so never give that step the token (a later artifact upload of the workspace would carry it out). Specs that call `npx wp-env run cli` need changing first, and specs that need licence keys or SaaS secrets stay hosted (rule 3). Details: [WP-TESTING.md](WP-TESTING.md#25-e2e-and-wordpress-integration-tests).
 - **Caching works with no extra setup:** npm, Maven/Gradle, PyPI and apt use local mirrors automatically. `actions/cache`, `setup-node` and `setup-gradle` caches are served from local disk when GitHub authorizes them. Use **lockfile-based cache keys**, and **save caches only from `main`** (pattern below), so uploads over home internet stay rare. Details: [CACHING.md](CACHING.md).
 
 ### Cache pattern: restore everywhere, save only on main

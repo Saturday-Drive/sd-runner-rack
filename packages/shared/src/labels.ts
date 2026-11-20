@@ -68,6 +68,71 @@ export function rackLabelFor(ramGib: number): string {
   return memoryTier(ramGib) === "standard" ? RACK_LABEL : RACK_LABEL_SMALL;
 }
 
+/**
+ * Per-flavor RAM floor (Nico, 2026-11-21; HARDWARE "Low-memory machines"):
+ * the lowest RAM class (ramTierGb, the `ram-<n>gb` label) a machine must be
+ * in to offer that flavor at all. wp-e2e (Chrome + Cypress + Xvfb + MariaDB +
+ * a PHP server, a ~5 GB image) needs the 8 GB class. A flavor not listed has
+ * no floor beyond the machine tier (memoryTier) itself.
+ *
+ * GitHub matches `runs-on` labels exactly, so "8 GB or more" can't be a job
+ * label: a machine below the floor simply never carries `img-wp-e2e`. Every
+ * place that decides which flavors a machine offers asks here: deriveLabels
+ * (broker labels), the broker's /jit (labels minted) and /capacity (what
+ * pick-runner is told), the agent (what it pulls, and the live-RAM check on
+ * every JIT), `sdrr enroll` (what it pre-pulls; `update` pulls no image) and `sdrr doctor`.
+ *
+ * Boundary: the class uses ramTierGb's rounding, so an "8 GB" laptop that
+ * reports 7.1 GiB is in the 8 GB class (from 6.7 GiB), while 6.6 GiB is in
+ * the 4 GB class and refused. A Map, not an object, so a label like
+ * `img-constructor` can never look up an inherited property.
+ */
+export const FLAVOR_MIN_RAM_CLASS_GB: ReadonlyMap<string, number> = new Map<Flavor, number>([["wp-e2e", 8]]);
+
+/** The flavor an `img-<flavor>` label names (any text after the prefix), or null for any other label. */
+export function labelFlavor(label: string): string | null {
+  return label.startsWith("img-") ? label.slice(4) : null;
+}
+
+/**
+ * Why a machine with this much RAM (GiB, as the OS reports it) may not offer
+ * `flavor`, or null if it may. Fails closed: a RAM value that isn't a finite
+ * number is in no class, so a flavor with a floor is refused.
+ */
+export function flavorRamProblem(flavor: string, ramGib: number): string | null {
+  const min = FLAVOR_MIN_RAM_CLASS_GB.get(flavor);
+  if (min === undefined) return null;
+  const cls = Number.isFinite(ramGib) ? ramTierGb(ramGib) : 0;
+  if (cls >= min) return null;
+  return `the ${flavor} flavor (img-${flavor}) needs the ${min} GB RAM class; this machine (${ramGib} GiB) is in the ${cls} GB class`;
+}
+
+/** May a machine with this much RAM offer `flavor`? */
+export function flavorAllowed(flavor: string, ramGib: number): boolean {
+  return flavorRamProblem(flavor, ramGib) === null;
+}
+
+/** The image map without every flavor this RAM may not offer (so it is never pulled). */
+export function imagesFor<T extends Partial<Record<Flavor, string>>>(images: T, ramGib: number): T {
+  return Object.fromEntries(Object.entries(images).filter(([f]) => flavorAllowed(f, ramGib))) as T;
+}
+
+/** One problem per `img-*` label this RAM may not carry ([] = all fine). */
+export function labelRamProblems(labels: readonly string[], ramGib: number): string[] {
+  const out: string[] = [];
+  for (const l of labels) {
+    const f = labelFlavor(l);
+    const p = f === null ? null : flavorRamProblem(f, ramGib);
+    if (p) out.push(p);
+  }
+  return out;
+}
+
+/** The labels without any `img-*` label this RAM may not carry (order kept). */
+export function labelsAllowedFor(labels: readonly string[], ramGib: number): string[] {
+  return labels.filter((l) => { const f = labelFlavor(l); return f === null || flavorAllowed(f, ramGib); });
+}
+
 /** The full, ordered label set for a machine. */
 export function deriveLabels(f: HardwareFacts): string[] {
   const rackLabel = rackLabelFor(f.ram_gib);
@@ -75,9 +140,10 @@ export function deriveLabels(f: HardwareFacts): string[] {
   const labels: string[] = [...rack, f.arch, `cpus-${f.cpus}`, `ram-${ramTierGb(f.ram_gib)}gb`];
   if (f.arch === "x64" && f.x64_level) labels.push(`x64-${f.x64_level}`);
   if (f.ssd) labels.push("ssd");
-  // base is the default image: no label. Others only when present, in FLAVORS order.
+  // base is the default image: no label. Others only when present and allowed
+  // by their RAM floor (FLAVOR_MIN_RAM_CLASS_GB), in FLAVORS order.
   for (const fl of FLAVORS) {
-    if (fl !== "base" && f.flavors.includes(fl)) labels.push(`img-${fl}`);
+    if (fl !== "base" && f.flavors.includes(fl) && flavorAllowed(fl, f.ram_gib)) labels.push(`img-${fl}`);
   }
   return labels;
 }

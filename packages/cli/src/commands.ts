@@ -25,7 +25,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ADMIN_TEAM, NET_USER, OUTDATED_FIX, PATHS, deriveLabels, type AgentStatus, type HardwareFacts, type MachineSummary } from "@sdrr/shared";
+import { ADMIN_TEAM, NET_USER, OUTDATED_FIX, PATHS, deriveLabels, imagesFor, type AgentStatus, type HardwareFacts, type MachineSummary } from "@sdrr/shared";
 import { printable, type RulesetSpec } from "@sdrr/isolation";
 import {
   AGENT_UNIT, BrokerClient, CONFIG_FILE, Docker, ENROLL_PHASES, EnrollRefused, INSTALL_STEPS, KEY_PATH, NET_UNIT, agentCodeStep, agentStep, applyPlan,
@@ -225,7 +225,8 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
   const input: InstallInput = {
     // The nft step replaces dropForeignForward with forward.ts's decision (true here is only the fail-closed placeholder).
     runtime: c.runtime, spec: rulesetSpec(c, true), local: built.value.local, rackJson: built.value.rack.text,
-    images: Object.values(c.images).filter((x): x is string => typeof x === "string"),
+    // A flavor below its RAM floor (wp-e2e: the 8 GB class) is never pre-pulled here (shared imagesFor).
+    images: Object.values(imagesFor(c.images, report.facts.ram_gib)).filter((x): x is string => typeof x === "string"),
     probeSource: m.probeSource, agentSource: m.agentSource, nodeBin: m.nodeBin,
   };
   const deps: EnrollDeps = {

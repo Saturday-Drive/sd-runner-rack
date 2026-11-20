@@ -80,6 +80,15 @@ labels_json="$(printf '%s' "${PICK_LABELS-}" | jq -ce --arg re "$LABEL_RE" '
 	then . else error("bad") end' 2>/dev/null)" \
 	|| die "labels must be a JSON array of 1-32 unique lowercase labels ([a-z0-9-]) that includes \"self-hosted\" and exactly one of \"sd-rack\" or \"sd-rack-small\""
 
+# The flavor RAM floor (packages/shared/src/labels.ts FLAVOR_MIN_RAM_CLASS_GB):
+# img-wp-e2e only exists on machines in the 8 GB RAM class or above, so a set
+# that also asks for sd-rack-small or a smaller ram-<n>gb class can never be
+# matched by any rack machine: a caller error, fixed in the workflow. (The
+# broker's /capacity enforces the floor itself; this only says it early.)
+printf '%s' "$labels_json" | jq -e 'index("img-wp-e2e") == null
+	or ([.[] | select(. == "sd-rack-small" or . == "ram-1gb" or . == "ram-2gb" or . == "ram-4gb")] | length) == 0' >/dev/null 2>&1 \
+	|| die "img-wp-e2e (browser E2E) runs only on machines in the 8 GB RAM class or above: drop sd-rack-small and any ram-1gb/ram-2gb/ram-4gb label (docs/USING-THE-RACK.md)"
+
 # Fallback: a JSON string or a non-empty array of GitHub-hosted labels, none of
 # them one of the rack labels.
 fallback_json="$(printf '%s' "${PICK_FALLBACK-}" | jq -ce --arg re "$HOSTED_RE" --argjson rack "$labels_json" '
