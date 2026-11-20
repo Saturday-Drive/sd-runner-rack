@@ -14,7 +14,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { callerProblems, EVENT_GUARD, parseYaml, rackWorkflowProblems } from "./check-rack-workflow.ts";
+import { callerProblems, EVENT_GUARD, expressionProblems, parseYaml, rackWorkflowProblems } from "./check-rack-workflow.ts";
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const TEMPLATE = readFileSync(join(DIR, "rack-unit.yml"), "utf8");
@@ -34,7 +34,7 @@ function refused(text: string, want: RegExp, why: string): void {
 }
 
 const RACK_IF = `    if: ${EVENT_GUARD}\n    runs-on: \${{ fromJSON(needs.pick.outputs.runner) }}`;
-const RACK_PERMS = "    permissions:\n      contents: read\n    timeout-minutes: ${{ inputs.timeout-minutes }}";
+const RACK_PERMS = "    permissions:\n      contents: read\n    timeout-minutes: 30";
 const PICK_PERMS = "    permissions:\n      id-token: write\n";
 const CHECKOUT_WITH = "        with:\n          persist-credentials: false\n";
 const COMPOSER_ENV = "          COMPOSER_AUTH: '{\"github-oauth\":{\"github.com\":\"${{ github.token }}\"}}'\n";
@@ -117,8 +117,52 @@ test("negative cases: each 2.2 rule refuses a mutated copy", () => {
     ["not a reusable workflow", mutate(TEMPLATE, "  workflow_call:\n", "  push:\n"), /no on: workflow_call/],
     // injection
     ["expression inside a run body", mutate(TEMPLATE, "run: bash -c \"$TEST_COMMAND\"", "run: ${{ inputs.test-command }}"), /expression inside a run: body/],
+    // limits
+    ["rack job timeout from an input", mutate(TEMPLATE, "    timeout-minutes: 30 #", "    timeout-minutes: ${{ inputs.minutes }} #"), /timeout-minutes must be a literal 1-60/],
+    ["rack job timeout too long", mutate(TEMPLATE, "    timeout-minutes: 30 #", "    timeout-minutes: 4320 #"), /timeout-minutes must be a literal 1-60/],
+    ["job-level defaults on the rack job", mutate(TEMPLATE, "    strategy:\n", "    defaults:\n      run:\n        shell: sh\n    strategy:\n"), /job-level defaults/],
+    ["an extra step in the pick job", mutate(TEMPLATE, "          secrets-json: ${{ toJSON(secrets) }}\n", "          secrets-json: ${{ toJSON(secrets) }}\n      - run: echo hi\n"), /exactly one step/],
+    ["pick-runner at another 40-char SHA", mutate(TEMPLATE, "pick-runner@84b6c8cbbb46142a1c7ee1ff69d1a29cbc034a7c", "pick-runner@" + "0".repeat(40)), /pick-runner must be pinned to 84b6c8c/],
   ];
   for (const [why, text, want] of cases) refused(text, want, why);
+});
+
+// Bypasses the security review proved against the first version of the
+// checker (each passed as "ok" then). Every one must now be refused.
+test("negative cases: review bypasses (escapes, case, whole contexts) are refused", () => {
+  const env = (line: string) => mutate(TEMPLATE, "          XDEBUG_MODE: \"off\"\n", `          XDEBUG_MODE: "off"\n${line}\n`);
+  const cases: Array<[string, string, RegExp]> = [
+    // A \x / \u escape would hide a word from a reader that doesn't decode it.
+    ["\\x73ecrets in a double-quoted value", env('          LIC: "${{ \\x73ecrets.LICENSE }}"'), /not parsed \(refused\).*escape/],
+    ["\\u0073ecrets", env('          LIC: "${{ \\u0073ecrets.LICENSE }}"'), /not parsed \(refused\).*escape/],
+    ["escaped key hides services", mutate(TEMPLATE, "    strategy:\n", '    "servic\\x65s":\n      db:\n        image: mysql\n    strategy:\n'), /not parsed \(refused\)/],
+    ["escaped env key at top level", mutate(TEMPLATE, "\npermissions: {}\n", '\npermissions: {}\n"\\x65nv": { COMPOSER_AUTH: x }\n'), /not parsed \(refused\)/],
+    ["escaped run body", mutate(TEMPLATE, "run: bash -c \"$TEST_COMMAND\"", 'run: "\\x24{{ inputs.test-command }}"'), /not parsed \(refused\)/],
+    // Context names are case-insensitive in GitHub expressions.
+    ["Secrets (capitalised)", env("          LIC: ${{ Secrets.LICENSE }}"), /references the secrets context/],
+    ["VARS (upper case)", env("          X: ${{ VARS.X }}"), /references vars/],
+    ["GitHub.Token (mixed case)", env("          T: ${{ GitHub.Token }}"), /GitHub token outside/],
+    // The whole github context includes the token.
+    ["toJSON(github)", env("          G: ${{ toJSON(github) }}"), /uses github other than/],
+    ["github['token']", env("          T: ${{ github['token'] }}"), /uses github other than/],
+    ["github[format(...)]", env("          T: ${{ github[format('{0}', 'token')] }}"), /uses github other than/],
+    ["an unlisted context (job.services)", env("          X: ${{ toJSON(jobs) }}"), /references the jobs context/],
+    ["secrets in an if: without ${{ }}, capitalised", mutate(TEMPLATE, "        if: needs.pick.outputs.source == 'rack'", "        if: needs.pick.outputs.source == 'rack' && SECRETS.X != ''"), /references the secrets context/],
+  ];
+  for (const [why, text, want] of cases) refused(text, want, why);
+});
+
+test("expressionProblems: the allowlist", () => {
+  assert.deepEqual(expressionProblems(" fromJSON(needs.pick.outputs.runner) "), []);
+  assert.deepEqual(expressionProblems(EVENT_GUARD), []);
+  assert.deepEqual(expressionProblems("matrix.php"), []);
+  assert.deepEqual(expressionProblems("'secrets vars github' == inputs.x"), [], "string literals name no context");
+  assert.deepEqual(expressionProblems("toJSON(secrets)", { secretsOk: true }), []);
+  assert.deepEqual(expressionProblems("github.token", { tokenOk: true }), []);
+  assert.notDeepEqual(expressionProblems("github.token"), []);
+  assert.notDeepEqual(expressionProblems("github.event.pull_request.title"), [], "only the listed github properties");
+  assert.notDeepEqual(expressionProblems("github.repository_owner"), [], "a longer property name is not .repository");
+  assert.notDeepEqual(expressionProblems("github.event_name.x"), []);
 });
 
 test("unparseable or unusual YAML is refused, not misread", () => {
@@ -160,6 +204,11 @@ test("caller check: the example passes, and its rules refuse mutations", () => {
     ["no hosted job", CALLER.slice(0, CALLER.indexOf("  hosted-php:")), /no hosted-only job/],
     ["hosted job moved to the rack", mutate(CALLER, "runs-on: ubuntu-latest-m", "runs-on: [self-hosted, sd-rack, linux, x64, img-php]"), /no hosted-only job/],
     ["pull_request_target", mutate(CALLER, "  pull_request:\n", "  pull_request_target:\n"), /pull_request_target is forbidden/],
+    // with: values reach the rack job's env: no token, variable or secret.
+    ["token in with:", mutate(CALLER, "      test-command: vendor/bin/phpunit\n", "      test-command: \"T=${{ github.token }} vendor/bin/phpunit\"\n"), /references the github context/],
+    ["vars in with:", mutate(CALLER, "      test-command: vendor/bin/phpunit\n", "      test-command: ${{ vars.CMD }}\n"), /references vars/],
+    ["secrets in with:", mutate(CALLER, "      test-command: vendor/bin/phpunit\n", "      test-command: ${{ secrets.CMD }}\n"), /references the secrets context/],
+    ["escaped secrets key", mutate(CALLER, "      # secrets: never here\n", "    \"s\\x65crets\": inherit\n"), /not parsed \(refused\)/],
   ];
   for (const [why, text, want] of cases) {
     const problems = callerProblems(text);

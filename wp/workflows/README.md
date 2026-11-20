@@ -7,7 +7,7 @@ Rollout step 5 of [WP-TESTING.md](../../docs/WP-TESTING.md#4-rollout), prepared 
 | `rack-unit.yml` | The reusable rack workflow (`on: workflow_call`): hosted `pick` job, then one rack job per PHP version, no coverage, no secrets ([WP-TESTING.md 2.2](../../docs/WP-TESTING.md#22-no-secrets-on-the-rack-rule-3)) |
 | `example-caller.yml` | A plugin repo's `unit.yml`: the advisory rack lane plus the required hosted one-version job |
 | `CODEOWNERS.example` | The lines for nf-workflows' `.github/CODEOWNERS` |
-| `check-rack-workflow.ts` | Refuses a rack workflow (or a caller, with `--caller`) that breaks a 2.2 rule. Tests: `node --test wp/workflows/check-rack-workflow.test.ts` (part of `npm test`) |
+| `check-rack-workflow.ts` | Refuses a rack workflow (or a caller, with `--caller`) that breaks a 2.2 rule it checks. A guardrail for review, not the boundary: CODEOWNERS review and pick-runner's runtime secrets guard are. Tests: `node --test wp/workflows/check-rack-workflow.test.ts` (part of `npm test`) |
 
 ## In nf-workflows, in this order
 
@@ -25,4 +25,6 @@ Rollout step 5 of [WP-TESTING.md](../../docs/WP-TESTING.md#4-rollout), prepared 
 - Forks, `pull_request_target` and `workflow_run` never reach the rack: both jobs skip. The hosted required job covers them.
 - On the rack the job takes PHP from the image (`/opt/php/<ver>/bin`, checked against `/opt/php/versions`); on hosted fallback it uses `setup-php`. A version the image doesn't ship fails the job.
 - Composer gets the job's own `GITHUB_TOKEN` on the `composer install` step only. That step also runs the repo's Composer scripts and plugins with the token in their environment; it can only read this repo and ends with the job. Pass `composer-flags: --no-scripts --no-plugins` if the suite doesn't need them.
+- The rack job's timeout is fixed at 30 minutes, not an input; the checker allows a literal of at most 60.
+- **Bumping pick-runner** means changing `PICK_SHA` in `check-rack-workflow.ts` and the pin in `rack-unit.yml` in one reviewed PR here, then copying the file to nf-workflows again. The checker refuses any other SHA, because pick-runner carries the secrets guard.
 - Not built yet: restoring the hosted lane's Composer cache (2.4 item 3; needs the hosted lane's exact key) and splitting across processes (pass a paratest command as `test-command`).

@@ -4,15 +4,16 @@
 # A TEMPLATE kept in sd-runner-rack for review. It goes live only when an
 # engineer copies it to Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml
 # (see wp/workflows/README.md for the order: branch protection and CODEOWNERS
-# on nf-workflows first). Every rule below is checked by
-# wp/workflows/check-rack-workflow.ts; run it on the copy too:
+# on nf-workflows first). wp/workflows/check-rack-workflow.ts checks the rules
+# below; it is a guardrail for review, not the boundary (CODEOWNERS review on
+# nf-workflows and pick-runner's runtime secrets guard are). Run it on the copy:
 #   node wp/workflows/check-rack-workflow.ts path/to/rack-unit.yml
 #
 # Generic for any WordPress plugin, theme or site whose PHP unit suite needs
 # no database (Brain Monkey / Mockery style). The caller picks the PHP
 # versions; the rack's php flavor ships 8.0-8.5 side by side.
 #
-# The rules (WP-TESTING 2.2, THREAT-MODEL rule 3), all enforced by the checker:
+# The rules (WP-TESTING 2.2, THREAT-MODEL rule 3), each checked by the checker:
 #   - permissions: {} here; `contents: read` on the rack job; `id-token: write`
 #     only on the hosted pick job (pick-runner asks the broker with an OIDC
 #     token). The caller's job must grant at least those two, since a called
@@ -59,11 +60,6 @@ on:
         type: string
         required: false
         default: '"ubuntu-latest"'
-      timeout-minutes:
-        description: Timeout of each rack job.
-        type: number
-        required: false
-        default: 20
 
 permissions: {}
 
@@ -96,7 +92,7 @@ jobs:
     runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     permissions:
       contents: read
-    timeout-minutes: ${{ inputs.timeout-minutes }}
+    timeout-minutes: 30 # fixed: a rack job holds a team machine (the checker allows 1-60)
     strategy:
       fail-fast: false
       matrix:

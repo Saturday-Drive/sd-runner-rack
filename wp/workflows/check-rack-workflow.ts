@@ -1,7 +1,10 @@
 /**
  * Checks a rack workflow (rack-unit.yml, docs/WP-TESTING.md 2.2) before it is
- * copied into nf-workflows, and the copy after. Refuses a file that breaks any
- * 2.2 rule; prints one line per problem and exits 1.
+ * copied into nf-workflows, and the copy after. Refuses a file that breaks a
+ * 2.2 rule it knows; prints one line per problem and exits 1. A guardrail for
+ * review, not the boundary: CODEOWNERS review on nf-workflows and pick-runner's
+ * runtime secrets guard are. What it reads, it reads strictly: anything outside
+ * its YAML subset or expression allowlist is refused, not guessed at.
  *
  *   node wp/workflows/check-rack-workflow.ts <rack-workflow.yml>...
  *   node wp/workflows/check-rack-workflow.ts --caller <caller.yml>...
@@ -19,8 +22,12 @@
  *     the exact event guard as its job-level `if:` (so no always(),
  *     !cancelled(), forks, pull_request_target), no job-level `uses:`, no
  *     `secrets:`, no `container:` / `services:`;
- *   - no `secrets` context anywhere but that one input; no `secrets: inherit`;
- *     no `vars.*`; `github.token` only in COMPOSER_AUTH;
+ *   - expressions name only allowlisted contexts, case-insensitively: no
+ *     `secrets` anywhere but that one input, no `vars`, no whole `github`
+ *     (`toJSON(github)`, `github[…]`), `github.token` only in COMPOSER_AUTH;
+ *     no `secrets: inherit`;
+ *   - pick-runner pinned to exactly PICK_SHA, the pick job one step only;
+ *     the rack job a literal timeout of at most 60 minutes, no job defaults;
  *   - every `uses:` pinned to a full 40-char SHA (docker:// by digest), no
  *     local `./` action (it resolves against the caller's checkout);
  *   - every checkout `persist-credentials: false`, without a `token:`;
@@ -30,7 +37,8 @@
  *   - no `${{ }}` inside a run: body (values go through env:, no injection).
  *
  * For a calling workflow (`callerProblems`): a job that calls rack-unit.yml
- * passes no `secrets:` (above all not `inherit`), calls it from nf-workflows
+ * passes no `secrets:` (above all not `inherit`), no token, variable or
+ * secret in `with:` (only inputs/matrix expressions), calls it from nf-workflows
  * at `@main` (the ref the runner group is restricted to), and grants only
  * contents: read and id-token: write; and at least one job runs on a hosted
  * runner without the rack (the required check, WP-TESTING 2.1).
@@ -74,7 +82,12 @@ function unquote(s: string, no: number): string {
   if (s.startsWith('"')) {
     const m = /^"((?:[^"\\]|\\.)*)"$/.exec(s);
     if (!m) throw new Error(`line ${no}: bad double-quoted string`);
-    return m[1]!.replace(/\\(.)/g, (_, c: string) => (c === "n" ? "\n" : c === "t" ? "\t" : c));
+    // Only \" and \\ are read. Any other escape (\x73, \u0073, \s …) is
+    // refused: YAML decodes it to a letter, so a reader that didn't could be
+    // shown "x73ecrets" where GitHub sees "secrets".
+    const bad = /\\([^"\\])/.exec(m[1]!);
+    if (bad) throw new Error(`line ${no}: escape \\${bad[1]} in a double-quoted string is not supported`);
+    return m[1]!.replace(/\\(["\\])/g, "$1");
   }
   if (s.startsWith("'")) {
     const m = /^'((?:[^']|'')*)'$/.exec(s);
@@ -295,6 +308,53 @@ export const EVENT_GUARD =
   "github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)";
 
 export const PICK_ACTION = "Saturday-Drive/sd-runner-rack/actions/pick-runner";
+/**
+ * The one pick-runner commit a rack workflow may use: sd-runner-rack main at
+ * 84b6c8c (2026-11-20). pick-runner carries the secrets guard, so any other
+ * 40-char SHA (another branch, a fork-network commit with a no-op guard) is
+ * refused. Bumping it is a reviewed PR here, then one in nf-workflows.
+ */
+export const PICK_SHA = "84b6c8cbbb46142a1c7ee1ff69d1a29cbc034a7c";
+/** Most minutes a rack job may hold a team machine. */
+export const MAX_RACK_MINUTES = 60;
+
+/**
+ * Contexts an expression in a rack workflow may name, compared lower case
+ * (GitHub's context names are case-insensitive). Never secrets (except the
+ * pick step's toJSON(secrets)), never vars, never the whole github context.
+ */
+const ALLOWED_ROOTS = new Set(["inputs", "matrix", "needs", "steps", "strategy", "runner", "job", "env", "github", "true", "false", "null"]);
+/** The only github.* properties allowed (github.token only in COMPOSER_AUTH). */
+const GITHUB_PROPS = /^\.(event_name|repository|event\.pull_request\.head\.repo\.full_name|token)(?![\w.[-])/i;
+
+/** Problems with the context references in one expression ([] = fine). */
+export function expressionProblems(expr: string, opts: { secretsOk?: boolean; tokenOk?: boolean; roots?: Set<string> } = {}): string[] {
+  const out: string[] = [];
+  // String literals can't name a context; drop them first ('' is a quote).
+  const e = expr.replace(/'(?:[^']|'')*'/g, "''");
+  for (const m of e.matchAll(/(?<![\w.-])([A-Za-z_][\w-]*)/g)) {
+    const id = m[1]!;
+    const after = e.slice(m.index + id.length);
+    if (/^\s*\(/.test(after)) continue; // a function name
+    const low = id.toLowerCase();
+    if (low === "secrets") { if (!opts.secretsOk) out.push("references the secrets context"); continue; }
+    if (low === "vars") { out.push("references vars.* (variables can carry credentials into with:/env:)"); continue; }
+    if (!(opts.roots ?? ALLOWED_ROOTS).has(low)) { out.push(`references the ${id} context (not allowed here)`); continue; }
+    if (low === "github") {
+      const prop = GITHUB_PROPS.exec(after);
+      if (!prop) out.push("uses github other than .event_name / .repository / .event.pull_request.head.repo.full_name (toJSON(github) or github[...] include the token)");
+      else if (prop[1]!.toLowerCase() === "token" && !opts.tokenOk) out.push("uses the GitHub token outside the composer install step's COMPOSER_AUTH");
+    }
+  }
+  return out;
+}
+
+/** The ${{ }} expressions in a scalar; a job or step if: is one even without them. */
+function expressionsIn(s: string, isIf: boolean): string[] {
+  const out = [...s.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].map((m) => m[1]!);
+  if (isIf && out.length === 0) out.push(s);
+  return out;
+}
 const SHA40 = /^[0-9a-f]{40}$/;
 const CRED_NAME = /token|pat\b|passw|secret|key|auth|credential/i;
 
@@ -348,18 +408,23 @@ export function rackWorkflowProblems(text: string): string[] {
   if (pickJobs.length !== 1) p.push(`expected exactly one pick job using ${PICK_ACTION}, found ${pickJobs.length}`);
   const pickName = pickJobs.length === 1 ? pickJobs[0]![0] : null;
 
-  // Every `secrets` context use: only the pick step's secrets-json input.
+  // Every context an expression names (an allowlist, case-insensitive): the
+  // secrets context only in the pick step's secrets-json, the token only in
+  // COMPOSER_AUTH, never vars or the whole github context.
   for (const [path, s] of scalars(doc, "")) {
-    // A job or step if: is an expression even without ${{ }}.
-    const expr = /\$\{\{/.test(s) || /\.if$/.test(path);
-    if (expr && /\bsecrets\b/.test(s)) {
-      const allowed = pickName !== null && new RegExp(`^\\.jobs\\.${pickName}\\.steps\\[\\d+\\]\\.with\\.secrets-json$`).test(path) && s.trim() === "${{ toJSON(secrets) }}";
-      if (!allowed) p.push(`${path.replace(/^\./, "")}: references the secrets context (only the pick step's secrets-json: \${{ toJSON(secrets) }} may)`);
+    const where = path.replace(/^\./, "").replace(/#key$/, "");
+    if (path.endsWith("#key")) {
+      if (s.includes("${{")) p.push(`${where}: an expression in a key`);
+      continue;
     }
-    if (/\bvars\./.test(s)) p.push(`${path.replace(/^\./, "")}: references vars.* (variables can carry credentials into with:/env:)`);
-    if (/\bgithub\.token\b|\bGITHUB_TOKEN\b/.test(s) && !/\.env\.COMPOSER_AUTH$/.test(path) && !path.endsWith("#key")) {
-      p.push(`${path.replace(/^\./, "")}: uses the GitHub token outside the composer install step's COMPOSER_AUTH`);
+    const secretsOk = pickName !== null && path.startsWith(`.jobs.${pickName}.steps[`) && /\]\.with\.secrets-json$/.test(path) && s.trim() === "${{ toJSON(secrets) }}";
+    const tokenOk = /\.env\.COMPOSER_AUTH$/.test(path);
+    for (const e of expressionsIn(s, /\.if$/.test(path))) {
+      for (const x of expressionProblems(e, { secretsOk, tokenOk })) {
+        p.push(`${where}: ${x}${x.startsWith("references the secrets") ? " (only the pick step's secrets-json: ${{ toJSON(secrets) }} may)" : ""}`);
+      }
     }
+    if (/\bGITHUB_TOKEN\b/i.test(s) && !tokenOk) p.push(`${where}: names GITHUB_TOKEN (the token goes only into the composer install step's COMPOSER_AUTH)`);
   }
 
   for (const [name, job] of jobs) {
@@ -374,8 +439,10 @@ export function rackWorkflowProblems(text: string): string[] {
       if (!(permsEqual(perms, { "id-token": "write" }) || permsEqual(perms, {}))) p.push(`job ${name} (pick): permissions must be exactly id-token: write (or {})`);
       const runsOn = list(job["runs-on"]).map((x) => String(x));
       if (runsOn.length === 0 || runsOn.some((l) => !/^(ubuntu|windows|macos)-[a-z0-9.-]+$/.test(l))) p.push(`job ${name} (pick): must run on a GitHub-hosted runner (ubuntu-*), got ${JSON.stringify(job["runs-on"])}`);
+      if (list(job["steps"]).length !== 1) p.push(`job ${name} (pick): must have exactly one step, the pick-runner step`);
       for (const s of list(job["steps"])) {
         if (isMap(s) && (str(s["uses"]) ?? "").startsWith(`${PICK_ACTION}@`)) {
+          if (str(s["uses"]) !== `${PICK_ACTION}@${PICK_SHA}`) p.push(`job ${name} (pick): pick-runner must be pinned to ${PICK_SHA} (the reviewed commit with the secrets guard)`);
           const w = isMap(s["with"]) ? s["with"] : {};
           if (str(w["secrets-json"])?.trim() !== "${{ toJSON(secrets) }}") p.push(`job ${name} (pick): secrets-json must be exactly \${{ toJSON(secrets) }}`);
         }
@@ -397,6 +464,9 @@ export function rackWorkflowProblems(text: string): string[] {
       }
       if (job["container"] !== undefined || job["services"] !== undefined) p.push(`job ${name}: container:/services: need Docker, not supported on the rack`);
       if (job["continue-on-error"] !== undefined) p.push(`job ${name}: continue-on-error hides a failed rack job`);
+      if (job["defaults"] !== undefined) p.push(`job ${name}: job-level defaults: not allowed (they change every step unseen)`);
+      const minutes = str(job["timeout-minutes"]);
+      if (minutes === null || !/^[1-9]\d*$/.test(minutes) || Number(minutes) > MAX_RACK_MINUTES) p.push(`job ${name}: timeout-minutes must be a literal 1-${MAX_RACK_MINUTES} (a rack job holds a team machine)`);
     }
 
     // Steps of every job.
@@ -431,7 +501,8 @@ export function rackWorkflowProblems(text: string): string[] {
 // ---------------------------------------------------------------- a calling workflow
 
 /** The workflow ref callers use: the one the runner group is restricted to. */
-export const RACK_WORKFLOW_REF = "Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@main";
+const CALLER_WITH_ROOTS = new Set(["inputs", "matrix", "true", "false", "null"]);
+export const RACK_WORKFLOW_REF ="Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@main";
 
 /** Problems in a repo's workflow that calls rack-unit.yml ([] = compliant). */
 export function callerProblems(text: string): string[] {
@@ -449,6 +520,17 @@ export function callerProblems(text: string): string[] {
       rackCalls++;
       if (uses !== RACK_WORKFLOW_REF) p.push(`job ${name}: calls ${uses}; use exactly ${RACK_WORKFLOW_REF} (the runner group's restricted ref)`);
       if (job["secrets"] !== undefined) p.push(`job ${name}: passes secrets to the rack workflow (secrets: ${String(str(job["secrets"]) ?? "…")}); pass none`);
+      // with: values reach the rack job's env: only inputs/matrix expressions,
+      // so no token, variable or secret rides along. Other keys (if:, name:)
+      // get the rack workflow's allowlist.
+      for (const [path, s] of scalars(job, `jobs.${name}`)) {
+        if (path.endsWith("#key")) continue;
+        const inWith = path.startsWith(`jobs.${name}.with.`);
+        for (const e of expressionsIn(s, /\.if$/.test(path))) {
+          for (const x of expressionProblems(e, inWith ? { roots: CALLER_WITH_ROOTS } : {})) p.push(`${path}: ${x}`);
+        }
+        if (/\bGITHUB_TOKEN\b/i.test(s)) p.push(`${path}: names GITHUB_TOKEN`);
+      }
       const perms = job["permissions"];
       const ok = isMap(perms) && entries(perms).every(([k, v]) => (k === "contents" && v === "read") || (k === "id-token" && v === "write"));
       if (!ok) p.push(`job ${name}: permissions must be only contents: read and id-token: write`);

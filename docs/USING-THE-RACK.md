@@ -22,7 +22,7 @@ A repo's workflows decide what runs on teammates' machines, so the repo must fol
   ```
 - [ ] **No `pull_request_target` or `workflow_run` workflow checks out PR code** on any runner.
 - [ ] The jobs meant for the rack follow section 3 below: no secrets, no `id-token: write`, no deploys.
-- [ ] A WordPress repo that calls nf-workflows' `rack-unit.yml` passes it no `secrets:` (never `secrets: inherit`), calls it at `@main`, and keeps a hosted-only job as its required check: `node wp/workflows/check-rack-workflow.ts --caller <its workflow>` checks all three ([`wp/workflows/`](../wp/workflows/README.md)).
+- [ ] A WordPress repo that calls nf-workflows' `rack-unit.yml` passes it no `secrets:` (never `secrets: inherit`), calls it at `@main`, and keeps a hosted-only job as its required check: `node wp/workflows/check-rack-workflow.ts --caller <its workflow>` checks these (a guardrail; the review is still needed) ([`wp/workflows/`](../wp/workflows/README.md)).
 - [ ] Recommended: CodeQL (which includes Actions workflow checks) and OpenSSF Scorecard are enabled.
 
 ## 2. Target the rack
