@@ -4,11 +4,16 @@
  * checks it on every change:
  *   - the broker can read it (rackExpectation): a broken file would make
  *     the Worker mint nothing;
- *   - while unpublished (rack_config_version 0) it holds nothing else;
+ *   - while unpublished (rack_config_version 0) it holds nothing else, the
+ *     broker reads it as "no rack config" (mints nothing) and enroll stops;
  *   - once published, the agent accepts it as a whole (the same strict
- *     validator the agent and enroll run) and its min_agent_version isn't
+ *     validator the agent and enroll run), its min_agent_version isn't
  *     newer than the agent in this commit (or no machine could ever be
- *     current).
+ *     current), and it passes the publish step's own checks
+ *     (config/publish-rack.ts), so a hand-edited file can't skip them: a
+ *     public https broker URL, a broker deployable from this commit (no
+ *     wrangler.toml placeholders), and settings in step with
+ *     images/flavors.json and the mirror catalog.
  */
 
 import { test } from "node:test";
@@ -18,6 +23,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compareVersions, rackExpectation } from "@sdrr/shared";
 import { buildAgentConfig } from "@sdrr/agent";
+import { parseFlavorContract } from "@sdrr/mirrors";
+import { wranglerPlaceholders } from "../broker/src/config-check.ts";
+import { FILES, brokerUrlProblems, draftProblems } from "./publish-rack.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const text = readFileSync(join(here, "rack.json"), "utf8");
@@ -34,9 +42,23 @@ test("config/rack.json: unpublished holds nothing else; published passes the age
     assert.deepEqual(Object.keys(raw).filter((k) => k !== "$comment"), ["rack_config_version"]);
     const r = await buildAgentConfig(text, { slots: 1, lan: { hosts: [], names: [] } });
     assert.ok(!r.ok && /isn't published yet/.test(r.error), "enroll stops on it");
+    const b = await rackExpectation(raw);
+    assert.ok(b.ok && b.value === null, "the broker reads it as no rack config: it mints nothing");
     return;
   }
   const r = await buildAgentConfig(text, { slots: 1, lan: { hosts: [], names: [] } });
   assert.ok(r.ok, r.ok ? "" : r.error);
   assert.ok(compareVersions(String(raw.min_agent_version), agentVersion) <= 0, `min_agent_version ${String(raw.min_agent_version)} is newer than this commit's agent ${agentVersion}`);
+});
+
+test("config/rack.json: published only with a real broker (public https URL, wrangler.toml filled in) and in step with the images and mirrors", () => {
+  if (raw.rack_config_version === 0) {
+    // Not published: nothing to check here, and nothing may claim otherwise.
+    assert.ok(!("broker_url" in raw));
+    return;
+  }
+  assert.deepEqual(brokerUrlProblems(String(raw.broker_url)), [], "broker_url");
+  assert.deepEqual(wranglerPlaceholders(readFileSync(FILES.wrangler, "utf8")), [], "a published rack needs a deployable broker");
+  const flavors = parseFlavorContract(readFileSync(FILES.flavors, "utf8"));
+  assert.deepEqual(draftProblems(raw, { flavors, dockerfile: readFileSync(FILES.dockerfile, "utf8") }), []);
 });

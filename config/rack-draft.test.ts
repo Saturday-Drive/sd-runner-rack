@@ -1,0 +1,227 @@
+/**
+ * config/rack.draft.json and the publish step (config/publish-rack.ts).
+ *
+ * The draft holds every rack setting that can be decided before the broker
+ * exists; publishing turns it into config/rack.json in one admin command
+ * once the broker URL is known. These tests prove:
+ *   - the draft validates with the agent's own loader once a URL is added,
+ *     and agrees with images/flavors.json, the mirror catalog and the image;
+ *   - the publish step refuses bad broker URLs (http, IP literals,
+ *     localhost, .local and other reserved names, placeholders), a broker
+ *     that can't have been deployed (wrangler.toml placeholders), and a
+ *     draft that drifted (negative cases);
+ *   - its output validates and hashes the same on the agent and the broker
+ *     side, and is version current + 1;
+ *   - no machine or broker code reads the draft (rack.json stays the only
+ *     source of rack settings).
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, copyFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { rackConfigHash, rackExpectation } from "@sdrr/shared";
+import { buildAgentConfig } from "@sdrr/agent";
+import { parseFlavorContract } from "@sdrr/mirrors";
+import { DRAFT_FIELDS, FILES, brokerUrlProblems, draftProblems, main, publishRack } from "./publish-rack.ts";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const REPO = join(here, "..");
+const read = (f: string) => readFileSync(f, "utf8");
+const draftText = read(FILES.draft);
+const draft = JSON.parse(draftText) as Record<string, unknown>;
+const flavorsText = read(FILES.flavors);
+const dockerfileText = read(FILES.dockerfile);
+/** broker/wrangler.toml as the step 4.1 PR leaves it: every placeholder filled. */
+const wranglerFilled = read(FILES.wrangler).replace(/"REPLACE_WITH_[A-Z0-9_]+"/g, '"123456"');
+const UNPUBLISHED = '{ "rack_config_version": 0 }\n';
+const URL_OK = "https://rack-broker.saturday-drive.dev";
+const LOCAL = { slots: 1, lan: { hosts: [], names: [] } };
+
+const publish = (over: Partial<Parameters<typeof publishRack>[0]> = {}) => publishRack({
+  brokerUrl: URL_OK, draftText, currentText: UNPUBLISHED, flavorsText, dockerfileText, wranglerText: wranglerFilled, ...over,
+});
+
+test("draft: every field but broker_url and rack_config_version, and nothing a machine decides", () => {
+  assert.deepEqual(Object.keys(draft), [...DRAFT_FIELDS]);
+  for (const k of ["broker_url", "rack_config_version", "slots", "lan", "machine_id", "machine_public_key"]) assert.ok(!(k in draft), k);
+  assert.equal(draft.runtime, "gvisor", "v1 default until the M2 decision rule says otherwise; never runc");
+  assert.equal(draft.runner_deadline, null, "2.338.2 is the newest actions/runner release: no deadline yet");
+  assert.deepEqual((draft.network as { resolvers: string[] }).resolvers, ["9.9.9.9", "1.1.1.2"]);
+});
+
+test("draft: agrees with images/flavors.json (digests, runner), the mirror catalog and the base image", () => {
+  const flavors = parseFlavorContract(flavorsText);
+  assert.deepEqual(draftProblems(draft, { flavors, dockerfile: dockerfileText }), []);
+  for (const f of flavors.flavors) {
+    assert.match(f.digest ?? "", /^sha256:[0-9a-f]{64}$/, f.name);
+    assert.equal((draft.images as Record<string, string>)[f.name], `ghcr.io/saturday-drive/${f.image}@${f.digest}`);
+  }
+});
+
+test("draftProblems: drift from flavors.json, the catalog or the image is refused (negative cases)", () => {
+  const flavors = parseFlavorContract(flavorsText);
+  const o = { flavors, dockerfile: dockerfileText };
+  const cases: Array<[string, Record<string, unknown>, RegExp, typeof o?]> = [
+    ["an old digest", { ...draft, images: { ...(draft.images as object), base: `ghcr.io/saturday-drive/sdrr-base@sha256:${"0".repeat(64)}` } }, /images must be exactly/],
+    ["a flavor missing", { ...draft, images: { base: (draft.images as Record<string, string>).base } }, /images must be exactly/],
+    ["a tag, not a digest", { ...draft, images: { ...(draft.images as object), node: "ghcr.io/saturday-drive/sdrr-node:latest" } }, /images must be exactly/],
+    ["another runner", { ...draft, runner_version: "2.337.0" }, /runner_version must be 2\.338\.2/],
+    ["another subnet", { ...draft, network: { ...(draft.network as object), svc_subnet: "10.214.0.0/24" } }, /network\.svc_subnet/],
+    ["a mirror the catalog doesn't run", { ...draft, mirrors: [...(draft.mirrors as object[]), { name: "apt", ip: "10.213.21.12", ports: [{ proto: "tcp", port: 3142 }], upstreams: ["archive.ubuntu.com"] }] }, /mirrors must be exactly/],
+    ["a running mirror left out", { ...draft, mirrors: (draft.mirrors as object[]).slice(1) }, /mirrors must be exactly/],
+    ["an extra port", { ...draft, mirrors: (draft.mirrors as Array<Record<string, unknown>>).map((m) => (m.name === "npm" ? { ...m, ports: [...(m.ports as object[]), { proto: "tcp", port: 22 }] } : m)) }, /mirrors must be exactly/],
+    ["a Node the image doesn't have", { ...draft, probe_node: "/usr/local/bin/node" }, /probe_node/],
+    ["an unpinned flavor in flavors.json", draft, /without a digest/, { ...o, flavors: { ...flavors, flavors: flavors.flavors.map((f) => (f.name === "php" ? { ...f, digest: null } : f)) } }],
+  ];
+  for (const [name, rack, want, ctx] of cases) {
+    const p = draftProblems(rack, ctx ?? o);
+    assert.ok(p.some((x) => want.test(x)), `${name}: ${JSON.stringify(p)}`);
+  }
+});
+
+test("publish: the result validates with the agent's loader and the broker's reader, with one hash, version 0 -> 1", async () => {
+  const r = await publish();
+  assert.ok(r.ok, r.ok ? "" : r.error);
+  if (!r.ok) return;
+  assert.equal(r.value.version, 1);
+  const raw = JSON.parse(r.value.text) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(raw).slice(0, 4), ["$comment", "rack_config_version", "min_agent_version", "broker_url"]);
+  assert.equal(raw.broker_url, URL_OK);
+  // Every draft field carried over unchanged.
+  for (const k of DRAFT_FIELDS.filter((x) => x !== "$comment")) assert.deepEqual(raw[k], draft[k], k);
+  const agent = await buildAgentConfig(r.value.text, LOCAL);
+  assert.ok(agent.ok, agent.ok ? "" : agent.error);
+  const broker = await rackExpectation(raw);
+  assert.ok(broker.ok && broker.value);
+  if (!agent.ok || !broker.ok || !broker.value) return;
+  assert.equal(agent.value.rack.hash, broker.value.hash);
+  assert.equal(broker.value.hash, r.value.hash);
+  assert.equal(await rackConfigHash(JSON.parse(r.value.text)), r.value.hash, "the shared hash function, once more");
+  assert.equal(agent.value.rack.version, 1);
+  assert.equal(agent.value.config.runtime, "gvisor");
+  // Published again from a published file: version + 1, a different hash.
+  const again = await publish({ currentText: r.value.text });
+  assert.ok(again.ok && again.value.version === 2 && again.value.hash !== r.value.hash);
+});
+
+test("publish: bad broker URLs are refused (negative cases)", async () => {
+  const bad: Array<[string, RegExp]> = [
+    ["http://rack-broker.saturday-drive.dev", /must be https/],
+    ["https://10.0.0.5", /not an IP address/],
+    ["https://192.168.1.20", /not an IP address/],
+    ["https://8.8.8.8", /not an IP address/],
+    ["https://[::1]", /not an IP address/],
+    ["https://0x7f000001", /not an IP address/],
+    ["https://localhost", /two labels|reserved/],
+    ["https://broker.localhost", /\.localhost is a local or reserved name/],
+    ["https://s5.local", /\.local is a local or reserved name/],
+    ["https://broker.internal", /\.internal/],
+    ["https://broker.lan", /\.lan/],
+    ["https://broker.home.arpa", /\.home\.arpa|\.arpa/],
+    ["https://broker.test", /\.test/],
+    ["https://broker.example.org", /example domain/],
+    ["https://REPLACE_WITH_BROKER_HOST", /placeholder/],
+    ["https://<the broker's host>", /placeholder/],
+    ["https://your-broker.example.com", /placeholder/],
+    ["https://sdrr-broker.someone.workers.dev", /workers\.dev/],
+    ["https://rack-broker.saturday-drive.dev:8443", /port/],
+    ["https://rack-broker.saturday-drive.dev/api", /bare origin/],
+    ["https://rack-broker.saturday-drive.dev?x=1", /bare origin/],
+    ["https://user:pw@rack-broker.saturday-drive.dev", /credentials/],
+    ["https://Rack-Broker.Saturday-Drive.dev", /write it exactly as https:\/\/rack-broker\.saturday-drive\.dev/],
+    ["https://broker.123", /not a URL|top-level label/],
+    ["https://broker.c0m", /top-level label/],
+    ["https://-bad-.saturday-drive.dev", /invalid host name/],
+    ["rack-broker.saturday-drive.dev", /not a URL/],
+    ["", /not a URL/],
+  ];
+  for (const [url, want] of bad) {
+    const p = brokerUrlProblems(url);
+    assert.ok(p.some((x) => want.test(x)), `${url}: ${JSON.stringify(p)}`);
+    const r = await publish({ brokerUrl: url });
+    assert.ok(!r.ok, `${url} was published`);
+  }
+  for (const url of [URL_OK, `${URL_OK}/`, "https://sdrr-broker.saturdaydrive.com"]) assert.deepEqual(brokerUrlProblems(url), [], url);
+  // A trailing slash is accepted but written the agent's way (no slash).
+  const slash = await publish({ brokerUrl: `${URL_OK}/` });
+  assert.ok(slash.ok && (JSON.parse(slash.value.text) as { broker_url: string }).broker_url === URL_OK);
+});
+
+test("publish: refuses while wrangler.toml has placeholders, or a draft that drifted or holds what it mustn't (negative cases)", async () => {
+  const committedToml = read(FILES.wrangler);
+  const cases: Array<[string, Partial<Parameters<typeof publishRack>[0]>, RegExp]> = [
+    ["the committed wrangler.toml (broker not deployable)", { wranglerText: committedToml }, /wrangler\.toml still has placeholders/],
+    ["a broker_url in the draft", { draftText: JSON.stringify({ ...draft, broker_url: URL_OK }) }, /may not hold broker_url/],
+    ["a version in the draft", { draftText: JSON.stringify({ ...draft, rack_config_version: 5 }) }, /may not hold rack_config_version/],
+    ["a machine value in the draft", { draftText: JSON.stringify({ ...draft, slots: 2 }) }, /may not hold slots/],
+    ["a field missing", { draftText: JSON.stringify({ ...draft, limits: undefined }) }, /lacks limits/],
+    ["plain runc", { draftText: JSON.stringify({ ...draft, runtime: "runc" }) }, /agent refuses.*runtime/],
+    ["another resolver (rule 4)", { draftText: JSON.stringify({ ...draft, network: { ...(draft.network as object), resolvers: ["8.8.8.8"] } }) }, /agent refuses.*resolvers/],
+    ["drift from flavors.json", { draftText: JSON.stringify({ ...draft, runner_version: "2.337.0" }) }, /runner_version must be/],
+    ["broken draft JSON", { draftText: "{" }, /rack\.draft\.json: invalid JSON/],
+    ["broken rack.json", { currentText: "nope" }, /rack\.json: invalid JSON/],
+    ["rack.json without a version", { currentText: "{}" }, /no valid rack_config_version/],
+  ];
+  for (const [name, over, want] of cases) {
+    const r = await publish(over);
+    assert.ok(!r.ok && want.test(r.error), `${name}: ${r.ok ? "published" : r.error}`);
+  }
+});
+
+test("publish CLI: writes nothing on a refusal (exit 1), usage is exit 2; on the committed tree it refuses (no broker yet)", () => {
+  const run = (...a: string[]) => spawnSync(process.execPath, [join(here, "publish-rack.ts"), ...a], { encoding: "utf8", cwd: REPO });
+  const before = read(FILES.rack);
+  for (const url of ["http://x.saturday-drive.dev", "https://127.0.0.1", "https://s5.local", "https://REPLACE_WITH_BROKER"]) {
+    const r = run("--broker-url", url);
+    assert.equal(r.status, 1, `${url}: ${r.stderr}`);
+    assert.match(r.stderr, /refused: .*Nothing was written/s);
+  }
+  // A good URL, but the committed wrangler.toml still has placeholders: refused too.
+  const r = run("--broker-url", URL_OK);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /wrangler\.toml still has placeholders/);
+  assert.equal(run().status, 2);
+  assert.equal(run("--broker-url").status, 2);
+  assert.equal(run("--broker-url", URL_OK, "--frob").status, 2);
+  assert.equal(read(FILES.rack), before, "config/rack.json untouched");
+});
+
+test("publish CLI: on a deployable tree it writes version 1 and prints the hash both sides compute", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sdrr-publish-"));
+  try {
+    const files = { ...FILES, rack: join(dir, "rack.json"), wrangler: join(dir, "wrangler.toml") };
+    copyFileSync(FILES.rack, files.rack);
+    writeFileSync(files.wrangler, wranglerFilled);
+    const out: string[] = [], err: string[] = [];
+    const io = { out: (s: string) => { out.push(s); }, err: (s: string) => { err.push(s); } };
+    assert.equal(await main(["--broker-url", URL_OK, "--dry-run"], io, files), 0, err.join(""));
+    assert.equal(read(files.rack), read(FILES.rack), "--dry-run writes nothing");
+    assert.equal(await main([`--broker-url=${URL_OK}`], io, files), 0, err.join(""));
+    const text = read(files.rack);
+    assert.equal(text, out[0], "the dry run printed exactly what was then written");
+    const hash = (await rackExpectation(JSON.parse(text))).ok ? await rackConfigHash(JSON.parse(text)) : "";
+    assert.match(err.join(""), new RegExp(`rack_config_version 1\\.[\\s\\S]*rack config hash ${hash}`));
+    assert.match(err.join(""), /group_id is still null/, "says the rack stays paused until the group id lands");
+    const agent = await buildAgentConfig(text, LOCAL);
+    assert.ok(agent.ok && agent.value.rack.hash === hash);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("one rack configuration: nothing but the publish step reads the draft", () => {
+  const hits: string[] = [];
+  const walk = (d: string) => {
+    for (const e of readdirSync(d)) {
+      if (e === "node_modules" || e === ".git" || e === ".claude") continue;
+      const p = join(d, e);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (/\.(ts|sh|json|toml|yml)$/.test(e) && read(p).includes("rack.draft.json")) hits.push(relative(REPO, p));
+    }
+  };
+  for (const d of ["packages", "broker", "test", "images", "actions", ".github"]) walk(join(REPO, d));
+  for (const f of ["setup.sh"]) if (read(join(REPO, f)).includes("rack.draft.json")) hits.push(f);
+  assert.deepEqual(hits, [], "the agent, CLI, broker, images and setup.sh never read config/rack.draft.json");
+});
