@@ -27,7 +27,7 @@ const SCRIPT = join(CLAUDE, "scripts", "session-context.sh");
 function run(script: string, env: Record<string, string> = {}, args: string[] = []): { out: string; msg: string | undefined; status: number | null } {
   const r = spawnSync("bash", [script, ...args], {
     encoding: "utf8", timeout: 20_000,
-    env: { ...process.env, SDRR_SESSION_NO_GH: "1", SDRR_SESSION_ROLE: "dev", ...env },
+    env: { ...process.env, SDRR_SESSION_NO_GH: "1", SDRR_SESSION_NO_FETCH: "1", SDRR_SESSION_ROLE: "dev", ...env },
   });
   const j = JSON.parse(r.stdout) as { systemMessage?: string; hookSpecificOutput: { hookEventName: string; additionalContext: string } };
   assert.equal(j.hookSpecificOutput.hookEventName, "SessionStart");
@@ -150,4 +150,100 @@ test("session-context: the JSON survives quotes, backslashes, tabs and control c
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------- pull before anything (Nico, 2026-11-21)
+
+/** git in a throwaway repo, with a fixed test identity (never the person's config or signing). */
+function git(cwd: string, ...args: string[]): string {
+  const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", ...args],
+    { cwd, encoding: "utf8" });
+  assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+/**
+ * A local "origin" (bare repo), a teammate's clone that pushes to it, and the
+ * session's clone with the hook at .claude/scripts/. No network: origin is a path.
+ */
+function clones(): { root: string; other: string; session: string; script: string } {
+  const root = mkdtempSync(join(tmpdir(), "sdrr-pull-"));
+  const origin = join(root, "origin-repo");
+  git(root, "init", "--bare", "-q", origin);
+  const other = join(root, "other");
+  git(root, "clone", "-q", origin, other);
+  writeFileSync(join(other, "README.md"), "one\n");
+  git(other, "add", "README.md");
+  git(other, "commit", "-q", "-m", "one");
+  git(other, "push", "-q", "origin", "HEAD:main");
+  const session = join(root, "session");
+  git(root, "clone", "-q", origin, session);
+  mkdirSync(join(session, ".claude", "scripts"), { recursive: true });
+  const script = join(session, ".claude", "scripts", "session-context.sh");
+  copyFileSync(SCRIPT, script);
+  return { root, other, session, script };
+}
+const pushFrom = (other: string, n: number) => {
+  for (let i = 0; i < n; i++) { writeFileSync(join(other, `f${i}.txt`), `${i}\n`); git(other, "add", "."); git(other, "commit", "-q", "-m", `c${i}`); }
+  git(other, "push", "-q", "origin", "HEAD:main");
+};
+const FETCH = { SDRR_SESSION_NO_FETCH: "" };
+
+test("pull first: a clone behind origin is fetched and reported, and the PERSON is told to pull (dev clone too); the working tree is never changed", () => {
+  const c = clones();
+  try {
+    pushFrom(c.other, 2); // a teammate merged two commits after this clone was made
+    const before = git(c.session, "rev-parse", "HEAD");
+    const { out, msg, status } = run(c.script, FETCH);
+    assert.equal(status, 0);
+    assert.match(out, /- fetched origin just now\./);
+    assert.match(out, /\*\*2 commit\(s\) behind its upstream `origin\/main`: `git pull --ff-only` first\.\*\*/);
+    assert.match(out, /\*\*2 commit\(s\) behind `origin\/main`\*\*/);
+    assert.match(out, /Rule \(Nico, 2026-11-21\): before running any command, `git fetch --prune origin` and `git pull --ff-only`/);
+    assert.match(msg ?? "", /^sd-runner-rack: this clone is out of date \(2 commit\(s\) behind origin\/main, 2 commit\(s\) behind origin\/main\)\. Pull first: git pull --ff-only/);
+    assert.equal(git(c.session, "rev-parse", "HEAD"), before, "the hook only fetches: HEAD and files untouched");
+    assert.equal(git(c.session, "status", "--porcelain", "--untracked-files=no"), "");
+  } finally { rmSync(c.root, { recursive: true, force: true }); }
+});
+
+test("pull first: an up-to-date clone says so quietly (no message to the person in a dev clone), the rule still stated", () => {
+  const c = clones();
+  try {
+    const { out, msg } = run(c.script, FETCH);
+    assert.match(out, /- fetched origin just now\./);
+    assert.doesNotMatch(out, /behind/);
+    assert.match(out, /Rule \(Nico, 2026-11-21\)/);
+    assert.equal(msg, undefined);
+  } finally { rmSync(c.root, { recursive: true, force: true }); }
+});
+
+test("pull first: a feature branch behind origin/main, and one whose upstream was deleted (merged), are both flagged", () => {
+  const c = clones();
+  try {
+    git(c.session, "checkout", "-q", "-b", "feat/x");
+    git(c.session, "push", "-q", "-u", "origin", "feat/x");
+    pushFrom(c.other, 1);
+    const behind = run(c.script, FETCH);
+    assert.doesNotMatch(behind.out, /behind its upstream/, "its own upstream didn't move");
+    assert.match(behind.out, /\*\*1 commit\(s\) behind `origin\/main`\*\*/);
+    assert.match(behind.msg ?? "", /1 commit\(s\) behind origin\/main/);
+    // The PR was merged and its branch deleted on origin: fetch --prune notices.
+    git(c.other, "push", "-q", "origin", "--delete", "feat/x");
+    const gone = run(c.script, FETCH);
+    assert.match(gone.out, /\*\*its upstream branch is gone from origin\*\* \(merged and deleted\?\)/);
+    assert.match(gone.msg ?? "", /its branch was deleted on origin/);
+  } finally { rmSync(c.root, { recursive: true, force: true }); }
+});
+
+test("pull first: a fetch that fails (origin unreachable) is said, never silent, and the hook still succeeds; NO_FETCH skips it", () => {
+  const c = clones();
+  try {
+    git(c.session, "remote", "set-url", "origin", join(c.root, "nowhere"));
+    const { out, status } = run(c.script, FETCH);
+    assert.equal(status, 0);
+    assert.match(out, /\*\*couldn't fetch origin\*\* \(offline, or no access\): the state below may be old/);
+    const skipped = run(c.script);
+    assert.doesNotMatch(skipped.out, /fetched origin|couldn't fetch/);
+    assert.match(skipped.out, /Rule \(Nico, 2026-11-21\)/);
+  } finally { rmSync(c.root, { recursive: true, force: true }); }
 });

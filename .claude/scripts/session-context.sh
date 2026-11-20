@@ -11,6 +11,49 @@ NODE_CANDIDATES=() USE_CANDIDATES=""
 [ "${1:-}" = --candidates ] && { shift; NODE_CANDIDATES=("$@"); USE_CANDIDATES=1; }
 cd "$(dirname "$0")/../.." || exit 0
 
+# --- Pull before anything (Nico, 2026-11-21): PRs here are squash-merged
+# fast, and work done on a stale clone conflicted or targeted a deleted
+# branch. So: fetch (refs only, never the working tree), then say how far
+# behind this clone is. Bounded (5 s) and best-effort: offline is fine.
+# SDRR_SESSION_NO_FETCH=1 skips the fetch (tests against this repo: no network).
+FETCH_STATUS=skipped
+if [ -z "${SDRR_SESSION_NO_FETCH:-}" ] && git remote get-url origin >/dev/null 2>&1; then
+	if timeout 5 git fetch --quiet --prune origin </dev/null >/dev/null 2>&1; then FETCH_STATUS=ok; else FETCH_STATUS=failed; fi
+fi
+BEHIND_UP=$(git rev-list --count 'HEAD..@{u}' 2>/dev/null)
+BEHIND_MAIN=$(git rev-list --count HEAD..origin/main 2>/dev/null)
+# rev-parse prints the argument itself when it fails (a gone upstream): trust its exit status only.
+UPSTREAM=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || UPSTREAM=""
+UPSTREAM_GONE=""
+# A branch that tracked something now deleted on origin (merged and removed).
+if [ -z "$UPSTREAM" ] && [ -n "$(git config "branch.$(git rev-parse --abbrev-ref HEAD 2>/dev/null).merge" 2>/dev/null)" ]; then UPSTREAM_GONE=1; fi
+NEEDS_PULL=""
+{ [ "${BEHIND_UP:-0}" -gt 0 ] || [ "${BEHIND_MAIN:-0}" -gt 0 ] || [ -n "$UPSTREAM_GONE" ]; } 2>/dev/null && NEEDS_PULL=1
+
+# The git lines of the context: what fetch found, and the rule.
+pull_lines() {
+	case "$FETCH_STATUS" in
+		ok) echo "- fetched origin just now." ;;
+		failed) echo "- **couldn't fetch origin** (offline, or no access): the state below may be old. Fetch and pull before running anything." ;;
+	esac
+	[ "${BEHIND_UP:-0}" -gt 0 ] 2>/dev/null && echo "- **$BEHIND_UP commit(s) behind its upstream \`$UPSTREAM\`: \`git pull --ff-only\` first.**"
+	[ "${BEHIND_MAIN:-0}" -gt 0 ] 2>/dev/null && echo "- **$BEHIND_MAIN commit(s) behind \`origin/main\`** (see \`git log --oneline HEAD..origin/main\`): say what's new, and rebase or pull before working on it."
+	[ -n "$UPSTREAM_GONE" ] && echo "- **its upstream branch is gone from origin** (merged and deleted?): check \`gh pr list --state merged\` and start again from \`origin/main\`."
+	echo "- Rule (Nico, 2026-11-21): before running any command, \`git fetch --prune origin\` and \`git pull --ff-only\`, and say what's new on \`main\`."
+}
+
+# What the person is told when this clone is stale (systemMessage).
+pull_message() {
+	[ -n "$NEEDS_PULL" ] || return 0
+	local what=()
+	[ "${BEHIND_UP:-0}" -gt 0 ] 2>/dev/null && what+=("$BEHIND_UP commit(s) behind $UPSTREAM")
+	[ "${BEHIND_MAIN:-0}" -gt 0 ] 2>/dev/null && what+=("$BEHIND_MAIN commit(s) behind origin/main")
+	[ -n "$UPSTREAM_GONE" ] && what+=("its branch was deleted on origin")
+	local s="" w
+	for w in "${what[@]}"; do s="${s:+$s, }$w"; done
+	echo "sd-runner-rack: this clone is out of date ($s). Pull first: git pull --ff-only (on a feature branch, rebase it on origin/main). "
+}
+
 # Everything Claude gets as context (plain text; wrapped in JSON at the end).
 context_text() {
 echo "## sd-runner-rack session bootstrap"
@@ -41,11 +84,12 @@ echo "\`docs-consistency\`, \`bench-analyst\`, \`supply-chain-auditor\`, \`upstr
 echo "commands \`/join-rack\`, \`/leave-rack\`, \`/rack-review\`, \`/threat-check\`, \`/check-docs\`, \`/bench-status\`, \`/pin-check\`, \`/milestone\`, \`/s5-runbook\`, \`/s5-setup\`."
 echo
 
-# --- git state
+# --- git state (fetched first: see pull_state below)
 branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 ahead=$(git rev-list --count '@{u}..HEAD' 2>/dev/null)
 echo "### Git"
 echo "- branch \`${branch:-?}\`${ahead:+, $ahead commit(s) ahead of upstream}"
+pull_lines
 changes=$(git status --porcelain 2>/dev/null | head -12)
 if [ -n "$changes" ]; then
   echo "- uncommitted:"
@@ -151,9 +195,11 @@ json_str() {
 }
 
 ctx="$( { context_text; join_context; } | json_str )"
-if [ "$(machine_role)" = machine ]; then
-	msg="$(join_message | json_str)"
-	printf '{"systemMessage":%s,"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":%s}}\n' "$msg" "$ctx"
+# The person sees: "pull first" when the clone is stale (any clone), and on a
+# spare computer the /join-rack note.
+person="$(pull_message | tr -d '\n'; [ "$(machine_role)" = machine ] && join_message)"
+if [ -n "$person" ]; then
+	printf '{"systemMessage":%s,"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":%s}}\n' "$(printf '%s' "$person" | json_str)" "$ctx"
 else
 	printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":%s}}\n' "$ctx"
 fi
