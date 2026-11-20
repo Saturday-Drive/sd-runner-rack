@@ -111,7 +111,8 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 /**
  * Everything that makes a draft (or the rack fields of a published
  * rack.json) disagree with this commit ([] = it agrees):
- *   - images: exactly each flavor's registry/image@digest from images/flavors.json;
+ *   - images: exactly each PINNED flavor's registry/image@digest from
+ *     images/flavors.json (a flavor with a null digest stays out: not runnable);
  *   - runner_version: flavors.json's pinnedRunnerVersion (the runner inside the
  *     pinned images; runnerVersion may already be newer while the digest-pins
  *     PR is pending, and the rack keeps reporting what it really runs);
@@ -124,9 +125,19 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
  */
 export function draftProblems(rack: Record<string, unknown>, o: { flavors: FlavorContract; dockerfile: string }): string[] {
   const p: string[] = [];
-  const want = Object.fromEntries(o.flavors.flavors.map((f) => [f.name, f.digest ? `${o.flavors.registry}/${f.image}@${f.digest}` : null]));
-  if (Object.values(want).some((v) => v === null)) p.push("images/flavors.json has a flavor without a digest: pin it first");
-  if (JSON.stringify(rack.images) !== JSON.stringify(want)) p.push(`images must be exactly ${JSON.stringify(want)} (images/flavors.json)`);
+  // Only pinned flavors run. A flavor whose digest is still null (a new one,
+  // never published and verified, like wp until its first pin PR) must stay
+  // OUT of the rack's images, so no machine pulls or advertises it: the agent
+  // refuses a job for a flavor it has no image for (fail closed). base is the
+  // default image of every job, so it must always be pinned.
+  const pinned = o.flavors.flavors.filter((f) => f.digest);
+  const want = Object.fromEntries(pinned.map((f) => [f.name, `${o.flavors.registry}/${f.image}@${f.digest}`]));
+  if (!pinned.some((f) => f.name === "base")) p.push("images/flavors.json has no digest for base, the default image: pin it first");
+  const images = isObj(rack.images) ? rack.images : {};
+  for (const f of o.flavors.flavors.filter((x) => !x.digest)) {
+    if (f.name in images) p.push(`images.${f.name}: images/flavors.json has no digest for ${f.name} yet, so the rack can't run it (pin it by reviewed PR first: MANUAL-CHECKLIST 6.3)`);
+  }
+  if (JSON.stringify(rack.images) !== JSON.stringify(want)) p.push(`images must be exactly ${JSON.stringify(want)} (images/flavors.json, pinned flavors only)`);
   if (rack.runner_version !== o.flavors.pinnedRunnerVersion) p.push(`runner_version must be ${o.flavors.pinnedRunnerVersion} (images/flavors.json pinnedRunnerVersion: the runner in the pinned images)`);
   const net = { job_subnet: DEFAULT_NETWORK.jobSubnet, svc_subnet: DEFAULT_NETWORK.serviceSubnet, dns_cache_ip: DEFAULT_NETWORK.dnsIp };
   const n = isObj(rack.network) ? rack.network : {};

@@ -43,7 +43,7 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 
 ## Each job's container
 
-- Created from a **rack image flavor** (`base`, `node`, `php`, `android`; see [CACHING.md](CACHING.md#2-toolchains-baked-into-images-)). These build on GitHub's official `ghcr.io/actions/actions-runner`, are built and signed by this repo's CI, are pinned by digest, and are rebuilt weekly.
+- Created from a **rack image flavor** (`base`, `node`, `php`, `wp`, `android`; see [CACHING.md](CACHING.md#2-toolchains-baked-into-images-)). These build on GitHub's official `ghcr.io/actions/actions-runner`, are built and signed by this repo's CI, are pinned by digest, and are rebuilt weekly.
 - `--rm`, `--cap-drop ALL`, `--security-opt no-new-privileges`, the default seccomp and AppArmor profiles, a non-root user, a read-only root filesystem, and `--pids-limit`, `--memory` and `--cpus` limits.
 - **Job scratch space on the SSD, never in RAM.** The runner's `_work` directory (checkout, `node_modules`, build outputs) and `/tmp` live on a **fresh scratch volume** created for this one job under `/var/lib/sdrr/scratch/<job>`, and **deleted with the container**. A RAM-backed tmpfs would be just as clean, but a 1 GB+ `node_modules` or a multi-GB Gradle build would run an 8 GB machine out of memory.
   - Isolation is the same as tmpfs: a new empty volume per job, deleted after.

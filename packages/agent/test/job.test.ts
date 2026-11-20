@@ -154,6 +154,15 @@ test("broker errors, impossible flavors and missing images never start a contain
   for (const s of [down, two, php]) assert.ok(![...s.host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")));
 }));
 
+test("img-wp: refused while the rack has no wp image (its digest isn't pinned yet), never falls back to another image", () => withTmp(async (dir) => {
+  assert.equal(flavorFor(["img-wp"]), "wp");
+  // The images wanted here are base and node only (setup), like a rack whose draft has no wp.
+  const wp = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-wp"] }) });
+  const r = await runOneJob(wp.d, CONFIG, 0);
+  assert.ok(r.kind === "refused" && /img-wp, but that image isn't ready here/.test(r.problems[0]!), JSON.stringify(r));
+  assert.ok(![...wp.host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "no job container started");
+}));
+
 test("img-node labels run the node image", () => withTmp(async (dir) => {
   const { d, host } = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-node"] }) });
   assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");

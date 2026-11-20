@@ -58,7 +58,7 @@ const mirrorV = objectWithOptional({
 }, ["flag", "enabled"]);
 
 const imagesV: Validator<Partial<Record<Flavor, string>> & { base: string }> = (v, path) => {
-  const r = objectWithOptional({ base: digestRef, node: digestRef, php: digestRef }, ["node", "php"])(v, path);
+  const r = objectWithOptional({ base: digestRef, node: digestRef, php: digestRef, wp: digestRef }, ["node", "php", "wp"])(v, path);
   return r as Result<Partial<Record<Flavor, string>> & { base: string }>;
 };
 

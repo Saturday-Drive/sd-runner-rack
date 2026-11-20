@@ -22,7 +22,7 @@ TypeScript (strict, ESM) run directly by Node 22.18+ (type stripping: erasable s
 | `packages/mirrors` | Warm-start layers: flavors contract, mirror catalog, sdrr-svc network plan, mirror configs and container args, cache purge, the (off) GitHub cache mirror | `packages/mirrors/README.md` |
 | `packages/scanner` | `sdrr scan` (ported from deviceRack); `guards.ts` refuses without a person | `packages/scanner/src/guards.ts` |
 | `broker/` | Cloudflare Worker + D1 + R2 + 5-min cron. The only holder of the GitHub App key | `broker/README.md` |
-| `images/` | Job image flavors (`flavors.Dockerfile`, `flavors.json`), verified toolchain fetch (`fetch-toolchains.sh`, pinned keys in `images/keys/`), runner pin bumps (`update-runner.sh`), the digest-pins PR writer (`open-pin-pr.sh`; the rewrite is `config/bump-pins.ts`), mirror images (`images/mirrors/`) | `.github/workflows/images.yml` |
+| `images/` | Job image flavors (`flavors.Dockerfile`, `flavors.json`; `wp` = WordPress integration tests: pins `images/wp/versions.txt` checked by `images/wp-pins.sh`, job helpers `images/wp/wp-db`, `wp-test-setup`, `wp-tests-config`, build-time `images/wp/bake-db.sh`), verified toolchain fetch (`fetch-toolchains.sh`, pinned keys in `images/keys/`), runner pin bumps (`update-runner.sh`), the digest-pins PR writer (`open-pin-pr.sh`; the rewrite is `config/bump-pins.ts`), mirror images (`images/mirrors/`) | `.github/workflows/images.yml` |
 | `config/` | `rack.json` (the one rack configuration; version 0 = unpublished), `rack.draft.json` (every setting but `broker_url`; read only by `publish-rack.ts`, the one-step admin publish), `runner-group.json` (what the watchdog enforces; `group_id: null` = paused), and their tests | `config/rack.test.ts`, `config/rack-draft.test.ts` |
 | `setup.sh` | Per-machine guided setup in bash (Node is verified/installed here, then the CLI). Root runs a root-owned copy of the code, never the working tree | `test-setup.sh` |
 | `test/e2e` | CLI + both agent processes + the real broker in-process, fake GitHub and fake machine | `test/e2e/rack.test.ts` |
@@ -52,6 +52,7 @@ TypeScript (strict, ESM) run directly by Node 22.18+ (type stripping: erasable s
 | Broker never edits the runner group | allowlist in `broker/src/github.ts`; `broker/src/watchdog.ts` stops minting on drift or staleness | `broker/test/github.test.ts`, `broker/test/watchdog-store.test.ts`; `broker/test/helpers/fake-github.ts` flags any group write |
 | No secrets in logs / JIT never on disk | `packages/agent/src/redact.ts`, `packages/agent/src/spool.ts`; server-side redaction in `broker/src/logs.ts` | `packages/agent/test/broker-spool.test.ts`, `packages/agent/test/split.test.ts`, `broker/test/capacity-logs.test.ts` |
 | Pinned downloads, remove undoes enroll | pins in `packages/agent/src/install/pins.ts`; steps + undo actions in `packages/agent/src/install/steps.ts` and `manifest.ts`; `setup.sh` Node via gpgv + SHA-256 from `images/flavors.Dockerfile`; `images/fetch-toolchains.sh` | `packages/agent/test/install.test.ts` (byte-for-byte clean after remove), `packages/agent/test/pins.test.ts`, `test-setup.sh`, `images/test-fetch-toolchains.sh` |
+| wp flavor: MariaDB socket only, never tmpfs, never root; WordPress pinned by our SHA-256; a null-digest flavor never runs | `images/wp/mariadb.cnf`, `images/wp/wp-db`, `images/wp-pins.sh`; `draftProblems` in `config/publish-rack.ts`, `currentPins` in `config/bump-pins.ts`, `flavorImage` | `images/test-wp-db.sh`, `images/test-wp-test-setup.sh`, `images/test-wp-pins.sh`, `packages/mirrors/test/wp-flavor.test.ts`, `config/rack-draft.test.ts`, `config/bump-pins.test.ts`; built image: `images/test-flavors-runtime.sh`, `images/test-wp-smoke.sh` |
 | Mirrors (C1–C9) | `packages/mirrors/src/` (catalog, configs, container, purge); mirror ports in the ruleset | `packages/mirrors/test/` |
 | Locked net user, socket perms, unit hardening | `packages/agent/src/account.ts`, `packages/agent/src/ipc.ts`, unit text in `packages/agent/src/install/steps.ts` | `packages/agent/test/split.test.ts` |
 
@@ -65,7 +66,7 @@ Tests prove the code against fakes. Each 🔶 in the docs still needs its MANUAL
 | One workspace | `npm test -w @sdrr/agent` (or `@sdrr/shared`, `@sdrr/cli`, `@sdrr/isolation`, `@sdrr/mirrors`, `@sdrr/scanner`, `@sdrr/broker`) |
 | Config + e2e | `node --test config/*.test.ts` · `node --test test/e2e/*.test.ts` |
 | setup.sh | `bash test-setup.sh` (temp root, fake commands, throwaway key; no root, no network) |
-| Images (offline) | `bash images/test-check-lib.sh`, `bash images/test-fetch-toolchains.sh`, `bash images/test-update-runner.sh`, `bash images/test-open-pin-pr.sh`, `bash images/test-php-setup.sh`; `images/test-flavors-runtime.sh` needs built images (CI `images.yml`) |
+| Images (offline) | `bash images/test-check-lib.sh`, `bash images/test-fetch-toolchains.sh`, `bash images/test-update-runner.sh`, `bash images/test-open-pin-pr.sh`, `bash images/test-php-setup.sh`, `bash images/test-wp-pins.sh`, `bash images/test-wp-db.sh`, `bash images/test-wp-test-setup.sh`; `images/test-flavors-runtime.sh` and `images/test-wp-smoke.sh` need built images (CI `images.yml`) |
 | Bench | `node --test bench/tests/*.test.ts`, `bash bench/setup/test-install-runtimes.sh` |
 | WP rack workflow | `node --test wp/workflows/check-rack-workflow.test.ts` (in `npm test`), `node wp/workflows/check-rack-workflow.ts wp/workflows/rack-unit.yml` |
 | Kit + docs | `node --test .claude/tests/*.test.ts`, `node .claude/scripts/check-docs.ts` |
@@ -92,6 +93,8 @@ Never root, never the network, never the real Docker in tests: every package has
 | `setup.sh` | `test-setup.sh`; INSTALL; MANUAL-CHECKLIST step 8 and `/s5-setup` |
 | A mirror | `packages/mirrors/src/catalog.ts`, `configs.ts`, `network.ts`, mirror ports in the ruleset; CACHING (source), NETWORK-ISOLATION `sdrr-svc` |
 | Agent version / behaviour machines must have | `packages/agent/package.json` version, `min_agent_version` in `config/rack.json` |
+| A new image flavor | `FLAVORS` in `packages/shared/src/constants.ts`, `imagesV` in `packages/agent/src/config.ts`, `images/flavors.json` (digest `null` until a person's first pin PR), images.yml build loop and publish matrix + output, `PUBLISHED_IMAGES` in `config/bump-pins.ts`, `images/test-flavors-runtime.sh`, MANUAL-CHECKLIST 6.2/6.3; CACHING, SANDBOX, USING-THE-RACK flavor lists |
+| A WordPress version (`images/wp/versions.txt`) | only via `bash images/wp-pins.sh pin`; the hand-written list in `images/test-flavors-runtime.sh` (`packages/mirrors/test/wp-flavor.test.ts`), WP-TESTING 2.5, CACHING flavor table |
 | `wp/workflows/rack-unit.yml` or a 2.2 rule | `check-rack-workflow.ts` and a negative case in its test; WP-TESTING 2.2 and rollout step 5; `wp/workflows/README.md`; the copy in nf-workflows (a reviewed PR there) |
 
 After any code change: run the area's tests, then `/rack-review` before a commit or PR.

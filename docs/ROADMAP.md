@@ -17,7 +17,7 @@
 | M5 Caching | Image flavors built and signed in CI, with automatic rebuild PRs on each `actions/runner` release; package mirrors; GitHub cache mirror spike, then build | Second-run times measured on a pilot repo; the caching rules C1–C9 checked by tests | Built, tested in CI; images not yet published, the GitHub cache mirror is off behind a flag. Manual: [checklist](MANUAL-CHECKLIST.md) steps 6, 10–11 |
 | M6 Pilot | 2–3 teammates, 1–2 repos, hosted fallback pattern | Two weeks of use, then a security review | Not started: [checklist](MANUAL-CHECKLIST.md#127-pilot-repos-nf-four-and-ninja-forms) 12.7 first |
 
-**Next workload: WordPress tests (design; nothing built).** Ninja Forms core and add-ons first, built to fit any WP plugin, theme or site: a secret-free PR lane on the rack (no coverage, split PHPUnit, a multi-version `php` flavor) and the full matrix with coverage on hosted runners. Design and rollout: [WP-TESTING.md](WP-TESTING.md).
+**Next workload: WordPress tests (design; the `php` and `wp` flavors, `pick-runner` and the `rack-unit.yml` template are built, tested against fakes and in CI).** Ninja Forms core and add-ons first, built to fit any WP plugin, theme or site: a secret-free PR lane on the rack (no coverage, split PHPUnit, a multi-version `php` flavor) and the full matrix with coverage on hosted runners. Design and rollout: [WP-TESTING.md](WP-TESTING.md).
 
 ## v1.1
 - **macOS and Windows hosts** through the rack VM (Lima / Hyper-V), still running Linux jobs
@@ -40,7 +40,7 @@
 - **Broker: option A, our own JIT broker, on Cloudflare Workers + D1** (2026-11-19). D1 holds the machines table, nonces and audit log; R2 holds the 14-day runner logs; a cron trigger runs the 5-minute watchdog. Option B is out because it's built on GitHub's Go module, and the project is TypeScript and bash only. See [ARCHITECTURE.md](ARCHITECTURE.md#broker-implementation-two-options).
 - **TypeScript on Node 22.18+, bash for host scripts, no Python.** Node runs the `.ts` files directly (type stripping), so there's no build step; `tsc` only type-checks. Node 20 reached end of life in April 2026.
 - **The runtime is a setting, not a fork in the code.** The agent supports gVisor and Kata; M2 picks the default.
-- **First image flavors: `base`, `node`, `php`.** They cover the M2 workloads. `android` comes later.
+- **First image flavors: `base`, `node`, `php`.** They cover the M2 workloads. `wp` (WordPress integration tests) is built, its digest not yet pinned; `android` comes later.
 - **Pilot repos: `Saturday-Drive/nf-four` and `Saturday-Drive/ninja-forms`**, listed in `config/runner-group.json`.
 
 ## Open decisions

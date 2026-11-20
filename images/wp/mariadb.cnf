@@ -1,0 +1,28 @@
+# MariaDB settings for WordPress integration tests in a rack job
+# (docs/WP-TESTING.md 2.5). Installed read-only at /opt/wp/mariadb.cnf;
+# wp-db passes it as --defaults-file, so no other option file is read.
+# wp-db adds the per-job paths on the command line (datadir, socket, pid and
+# error log, all under the job's SSD scratch, never tmpfs).
+#
+# The data is thrown away with the job, so durability is traded for speed:
+# no doublewrite buffer, the redo log flushed once a second, no binary log.
+# Nothing here listens on a network: the job reaches the server only through
+# its own socket file.
+[mysqld]
+skip-networking
+skip-name-resolve
+skip-log-bin
+# No accounts or passwords: the only way in is the socket in the job's own
+# scratch directory (mode 0700, job uid), and every process in the job
+# container is that same uid anyway. Nothing to leak, nothing to guess.
+skip-grant-tables
+innodb_flush_log_at_trx_commit = 2
+innodb_doublewrite = OFF
+# Must match the baked databases (images/wp/bake-db.sh uses this same file).
+innodb_log_file_size = 16M
+innodb_buffer_pool_size = 128M
+performance_schema = OFF
+local_infile = OFF
+character-set-server = utf8mb4
+collation-server = utf8mb4_unicode_ci
+max_allowed_packet = 64M

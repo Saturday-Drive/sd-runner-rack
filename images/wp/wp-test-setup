@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# wp-test-setup: get one baked WordPress version ready for WP_UnitTestCase
+# tests inside a rack job, with no Docker, no network and no installer run
+# (docs/WP-TESTING.md 2.5, docs/USING-THE-RACK.md). Installed in the wp
+# flavor as /usr/local/bin/wp-test-setup; tested by images/test-wp-test-setup.sh.
+#
+#   wp-test-setup <version | latest | previous | minimum> [--multisite] [--no-native-aio]
+#   wp-test-setup versions      the baked versions, "<role> <version>" per line
+#   wp-test-setup stop          stop the database (wp-db stop)
+#
+# In order, failing at the first problem:
+#   1. resolves the version against /opt/wp/versions (a version the image
+#      doesn't bake fails: there is no download fallback);
+#   2. refuses a work dir on tmpfs/ramfs (default /tmp/sdrr-wp, the job's SSD
+#      scratch; SDRR_WP_DIR moves it) and one that is already set up;
+#   3. copies that version's WordPress to <dir>/core (writable, so uploads and
+#      the like work; the image's copy stays read-only and pristine);
+#   4. starts the database (wp-db start) from the version's pre-installed
+#      datadir, made at image build time by the test library's own
+#      install.php (images/wp/bake-db.sh), instead of running the installer;
+#   5. prints the environment to use, as `export` lines (eval them), and
+#      appends it to $GITHUB_ENV when that is set, for later workflow steps:
+#        WP_TESTS_DIR     /opt/wp/<version>/tests (read-only; its
+#                         wp-tests-config.php points at the socket)
+#        WP_CORE_DIR      <dir>/core
+#        WP_TESTS_SKIP_INSTALL=1   the database is already installed;
+#                         with --multisite instead WP_MULTISITE=1, and the
+#                         bootstrap installs the network itself (offline)
+#        SDRR_WP_DB_SOCKET, WP_VERSION
+set -euo pipefail
+shopt -s inherit_errexit
+
+ROOT="${SDRR_WP_ROOT:-/opt/wp}"
+WP_DB="${SDRR_WP_DB:-wp-db}"
+DIR="${SDRR_WP_DIR:-/tmp/sdrr-wp}"
+
+die() { printf 'wp-test-setup: %s\n' "$*" >&2; exit 1; }
+
+resolve() { # <name> -> the baked version
+	local want="$1" role v
+	[ -f "$ROOT/versions" ] || die "no $ROOT/versions: this isn't the wp image flavor"
+	while read -r role v _; do
+		if [ "$want" = "$role" ] || [ "$want" = "$v" ]; then echo "$v"; return 0; fi
+	done < "$ROOT/versions"
+	die "WordPress '$want' isn't baked into this image (it has: $(awk '{printf "%s%s (%s)", sep, $2, $1; sep=", "}' "$ROOT/versions"))"
+}
+
+setup() {
+	local v="$1" multisite="$2" aio="$3" t0 env
+	[ "$(id -u)" != 0 ] || die "refusing to run as root: the job user runs the tests"
+	[[ "$DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "SDRR_WP_DIR '$DIR' must be absolute and use only A-Z a-z 0-9 . _ - /"
+	v="$(resolve "$v")"
+	local src="$ROOT/$v"
+	for f in "$src/core/wp-includes/version.php" "$src/tests/includes/bootstrap.php" "$src/tests/wp-tests-config.php" "$src/db.tar.zst"; do
+		[ -f "$f" ] || die "the image's WordPress $v is incomplete: no $f"
+	done
+	"$WP_DB" check-dir "$DIR"
+	[ ! -e "$DIR/core" ] || die "$DIR is already set up (WordPress $(cat "$DIR/version" 2>/dev/null || echo '?')): one version per work dir; use another SDRR_WP_DIR"
+	t0="$(date +%s%N)"
+	mkdir -p "$DIR"; chmod 0700 "$DIR"
+	"$WP_DB" check-dir "$DIR"
+	cp -R --preserve=mode,timestamps "$src/core" "$DIR/core"
+	chmod -R u+w "$DIR/core"
+	echo "$v" > "$DIR/version"
+	local dbargs=(start --dir "$DIR/db" --restore "$src/db.tar.zst")
+	[ "$aio" = 1 ] || dbargs+=(--no-native-aio)
+	"$WP_DB" "${dbargs[@]}"
+	env=(
+		"WP_TESTS_DIR=$src/tests"
+		"WP_CORE_DIR=$DIR/core"
+		"SDRR_WP_DB_SOCKET=$DIR/db/mysqld.sock"
+		"WP_VERSION=$v"
+	)
+	if [ "$multisite" = 1 ]; then env+=("WP_MULTISITE=1"); else env+=("WP_TESTS_SKIP_INSTALL=1"); fi
+	for kv in "${env[@]}"; do printf "export %s='%s'\n" "${kv%%=*}" "${kv#*=}"; done
+	if [ -n "${GITHUB_ENV:-}" ]; then printf '%s\n' "${env[@]}" >> "$GITHUB_ENV"; fi
+	echo "wp-test-setup: WordPress $v ready in $(( ($(date +%s%N) - t0) / 1000000 )) ms (core $DIR/core, tests $src/tests)" >&2
+}
+
+main() {
+	local cmd="${1:-}"; shift || true
+	case "$cmd" in
+		"" | -h | --help) die "usage: wp-test-setup <version|latest|previous|minimum> [--multisite] [--no-native-aio] | versions | stop" ;;
+		versions) [ "$#" = 0 ] || die "usage: versions"; awk '{print $1, $2}' "$ROOT/versions" ;;
+		stop) [ "$#" = 0 ] || die "usage: stop"; "$WP_DB" stop --dir "$DIR/db" ;;
+		*)
+			# `eval "$(wp-test-setup ...)"` would run an empty string, and
+			# carry on, if this failed: on any failure stdout ends with
+			# `false`, so the eval fails too (and stops a `set -e` step).
+			trap 'rc=$?; [ "$rc" = 0 ] || printf "false\n"' EXIT
+			local multisite=0 aio=1
+			while [ "$#" -gt 0 ]; do
+				case "$1" in
+					--multisite) multisite=1 ;;
+					--no-native-aio) aio=0 ;;
+					*) die "unknown option $1" ;;
+				esac
+				shift
+			done
+			setup "$cmd" "$multisite" "$aio" ;;
+	esac
+}
+
+main "$@"
