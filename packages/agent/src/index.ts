@@ -8,6 +8,7 @@
  *                 deadline) -> JIT -> fresh hardened container -> spool -> wipe
  *   checks.ts     re-apply + verify nft rules; run the self-test container
  *   enroll.ts     the enrollment flow (install, full self-test, key, device flow)
+ *   attended.ts   rule 6 for an attended Claude Code session (process-table checks)
  *   ops.ts        status / pause / resume / isolate --test / cache purge / remove
  *   install/      the install steps, their manifest of undo actions, apply/remove
  *   broker.ts     signed, validated broker client
@@ -28,6 +29,7 @@
  */
 
 export * from "./agent.ts";
+export * from "./attended.ts";
 export * from "./broker.ts";
 export * from "./checks.ts";
 export * from "./config.ts";

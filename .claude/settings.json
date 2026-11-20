@@ -75,7 +75,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.ts bash",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.sh bash",
             "timeout": 10
           }
         ]
@@ -85,7 +85,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.ts write",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.sh write",
             "timeout": 10
           }
         ]
@@ -96,7 +96,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.ts stop",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.sh stop",
             "timeout": 15
           }
         ]
@@ -108,7 +108,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.ts post",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/sdrr-guard.sh post",
             "timeout": 30
           }
         ]

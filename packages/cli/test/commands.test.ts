@@ -16,6 +16,7 @@ import { isolatedIO } from "../../agent/test/fakehost.ts";
 import { seedAccounts, withTmp } from "../../agent/test/helpers.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
 import { canRead } from "../src/machine.ts";
+import { planHash } from "../src/commands.ts";
 import { PERSON, TEST_STEPS_WITH_NFT, fakeMachine, rackSettings, scriptedWeb, type FakeMachineOptions } from "./machine.ts";
 import { DOCKER_FORWARD_DROP, nftChains } from "../../agent/test/fakehost.ts";
 import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
@@ -139,6 +140,91 @@ test("enroll: rule 6 refusals exit 3 before doctor, the plan or any network call
     assert.deepEqual(sys.ran, [], "doctor didn't even run");
     assert.ok(!existsSync(join(root, "etc")), "nothing installed");
   }
+}));
+
+// An attended Claude Code session on this machine (THREAT-MODEL rule 6): no TTY in
+// Claude's shell, a `claude` ancestor with a terminal and no bypass flag.
+const CLAUDE_TTY = 34816;
+const ATTENDED = {
+  ...PERSON, stdinIsTTY: false, stdoutIsTTY: false,
+  ancestors: [{ pid: 20, comm: "bash", ttyNr: 0, argv: ["/bin/bash"] }, { pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude"] }],
+};
+
+test("enroll --claude: the plan first (nothing changed), then enrolls only with --plan-ok of exactly that plan", () => withTmp(async (root) => {
+  seed(root);
+  // Step 1: no --plan-ok: the plan and its hash, then stop (exit 3) before anything is installed or sent.
+  let web = scriptedWeb();
+  const first = await run(["enroll", "--claude"], root, { fetch: web.fetch, enrollProbes: ATTENDED });
+  assert.equal(first.code, EXIT.refused, first.err);
+  assert.match(first.out, /1\. Create the locked system user sdrr-agent/, "the real plan is printed");
+  const m = first.out.match(/approve:\n {2}\.\/setup\.sh install --claude --plan-ok ([0-9a-f]{12})\n/);
+  assert.ok(m, first.out);
+  assert.deepEqual(first.m.asked, [], "no terminal question (there is no terminal)");
+  assert.deepEqual(web.seen, [], "nothing sent anywhere");
+  assert.ok(!existsSync(join(root, MANIFEST)), "nothing installed");
+  // The hash is of the printed plan text.
+  const planText = first.out.slice(first.out.indexOf("This sets up the machine"), first.out.indexOf("Nothing was changed by enroll"));
+  assert.equal(planHash(planText), m![1]!);
+  // A wrong (or stale) hash: stops again, says so (negative case).
+  web = scriptedWeb();
+  const stale = await run(["enroll", "--claude", "--plan-ok", "0123456789ab"], root, { fetch: web.fetch, enrollProbes: ATTENDED });
+  assert.equal(stale.code, EXIT.refused);
+  assert.match(stale.out, /The plan changed since --plan-ok 0123456789ab was approved/);
+  assert.deepEqual(web.seen, []);
+  // Step 2: the approved hash: enrolls.
+  web = scriptedWeb();
+  const r = await run(["enroll", "--claude", "--plan-ok", m![1]!], root, { fetch: web.fetch, enrollProbes: ATTENDED });
+  assert.equal(r.code, EXIT.ok, r.err);
+  assert.match(r.out, new RegExp(`Confirmed in Claude Code: you approved exactly this plan \\(--plan-ok ${m![1]!}\\)`));
+  assert.deepEqual(r.m.asked, []);
+  assert.match(r.out, /Code: {2}WDJB-MJHT/, "the device code is printed for Claude to relay");
+  assert.match(r.out, /waiting for a runner-rack-admins approval/);
+}));
+
+test("enroll --plan-ok: only with --claude, only a 12-hex hash (usage errors, negative cases)", () => withTmp(async (root) => {
+  for (const args of [["enroll", "--plan-ok", "0123456789ab"], ["enroll", "--claude", "--plan-ok", "yes"], ["enroll", "--claude", "--plan-ok", "0123456789AB"]]) {
+    const r = await run(args, root, { enrollProbes: ATTENDED });
+    assert.equal(r.code, EXIT.usage, args.join(" "));
+    assert.ok(!existsSync(join(root, "etc")));
+  }
+}));
+
+test("enroll --claude: refused without an attended Claude Code session, and still in CI or not root (negative cases)", () => withTmp(async (root) => {
+  const cases: Array<[Partial<FakeMachineOptions>, RegExp]> = [
+    // The flag alone, from a plain script with no Claude Code above it.
+    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 20, comm: "bash", ttyNr: 0, argv: ["bash"] }] } }, /not started from a Claude Code session/],
+    [{ enrollProbes: { ...ATTENDED, ancestors: undefined } }, /not started from a Claude Code session/],
+    // Headless: no terminal, or -p, or a bypass mode.
+    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: 0, argv: ["claude"] }] } }, /has no terminal/],
+    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude", "-p", "enroll"] }] } }, /started with -p/],
+    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude", "--dangerously-skip-permissions"] }] } }, /dangerously-skip-permissions/],
+    [{ enrollProbes: { ...ATTENDED, env: { CI: "true" } } }, /CI is set/],
+    [{ enrollProbes: { ...ATTENDED, uid: 1000 } }, /not running as root/],
+  ];
+  for (const [over, want] of cases) {
+    const web = scriptedWeb();
+    const sys = s5Like();
+    const r = await run(["enroll", "--claude"], root, { fetch: web.fetch, ...over }, sys);
+    assert.equal(r.code, EXIT.refused, `${JSON.stringify(over)}: ${r.err}`);
+    assert.match(r.err, want);
+    assert.deepEqual(web.seen, [], "nothing sent anywhere");
+    assert.deepEqual(sys.ran, [], "doctor didn't even run");
+    assert.ok(!existsSync(join(root, "etc")), "nothing installed");
+  }
+  // Claude Code's shell without --claude: the terminal rule refuses, and says how.
+  const r = await run(["enroll"], root, { enrollProbes: ATTENDED });
+  assert.equal(r.code, EXIT.refused);
+  assert.match(r.err, /not running in a terminal[\s\S]*--claude/);
+}));
+
+test("update --claude: the same attended check (negative case: no Claude Code above it)", () => withTmp(async (root) => {
+  const r = await run(["update", "--claude"], root, { enrollProbes: { ...ATTENDED, ancestors: [] } });
+  assert.equal(r.code, EXIT.refused, r.err);
+  assert.match(r.err, /not started from a Claude Code session/);
+  // Without --claude, Claude Code's shell (no TTY) is refused by the terminal rule, even with Claude Code above it.
+  const t = await run(["update"], root, { enrollProbes: ATTENDED });
+  assert.equal(t.code, EXIT.refused, t.err);
+  assert.match(t.err, /not running in a terminal/);
 }));
 
 test("enroll: there is no --yes (usage error, exit 2); unknown flags too", () => withTmp(async (root) => {

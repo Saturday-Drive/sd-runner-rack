@@ -8,7 +8,7 @@
     ".": "./src/index.ts"
   },
   "bin": {
-    "sdrr": "./src/index.ts"
+    "sdrr": "./bin/sdrr.mjs"
   },
   "scripts": {
     "test": "node --test \"test/**/*.test.ts\"",
