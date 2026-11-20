@@ -19,7 +19,7 @@ The project's guard hook needs Node.js 22.18+ **with TypeScript support**. Ubunt
 ## 1. Look at the machine (read-only, no prompt needed)
 Run these and summarise in a short table (requirement, what this machine has, OK/not):
 - `cat /etc/os-release`, `uname -m`, `nproc`, `free -g`, `df -h /`, `lsblk -d -o NAME,ROTA,SIZE,MODEL`, `systemd-detect-virt`, `ip -br link` (wired vs Wi-Fi: interface names only, never addresses), `echo "${DISPLAY:-}${WAYLAND_DISPLAY:-}"` (a desktop: can sudo open a password window?), `command -v node && node --version`.
-- Compare with `docs/HARDWARE.md` "Hard requirements" (read it now): **v1 needs Ubuntu 24.04 or 26.04 LTS on x86_64**, 60 GB free, 4 GB RAM minimum (8+ recommended), an SSD, wired Ethernet recommended. Other OS: stop and explain the options in HARDWARE.md (install Ubuntu; macOS/Windows hosts come in v1.1).
+- Compare with `docs/HARDWARE.md` "Hard requirements" (read it now): **v1 needs Ubuntu 24.04 or 26.04 LTS on x86_64**, 60 GB free, 4 GB RAM for a standard machine (8+ recommended; from 3.0 GiB up to the 4 GB class it joins as a low-memory `sd-rack-small` machine with one small slot, see HARDWARE "Low-memory machines"; below 3 GiB it can't join), an SSD, wired Ethernet recommended. Other OS: stop and explain the options in HARDWARE.md (install Ubuntu; macOS/Windows hosts come in v1.1).
 - `git status --short` and `git log -1 --oneline` (a clean clone of `main`; setup refuses local changes) and `git rev-parse --abbrev-ref HEAD`.
 - `./setup.sh status`: the `Rack readiness:` line says whether a rack admin has published the rack yet, and (if Node is there) the machine's state.
 - `ls /usr/local/sbin/sdrr-setup` (exists = already enrolled: go to the `status` checks below instead of joining).
