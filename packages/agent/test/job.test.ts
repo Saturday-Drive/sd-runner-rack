@@ -9,7 +9,7 @@ import type { Status } from "../src/state.ts";
 import { containerArgsProblems, rackDaemonConfig } from "@sdrr/isolation";
 import { Docker } from "../src/docker.ts";
 import { ImageManager } from "../src/images.ts";
-import { flavorFor, runOneJob, type JobConfig, type JobDeps } from "../src/job.ts";
+import { flavorFor, labelledFlavors, runOneJob, type JobConfig, type JobDeps } from "../src/job.ts";
 import { newRegistry } from "../src/registry.ts";
 import { listSpool } from "../src/spool.ts";
 import { spec } from "../../isolation/test/fixtures.ts";
@@ -148,7 +148,8 @@ test("broker errors, impossible flavors and missing images never start a contain
   assert.equal(busy.host.containers.size, 1, "only the self-test container ever ran");
   const two = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-node", "img-php"] }) });
   const r2 = await runOneJob(two.d, CONFIG, 0);
-  assert.ok(r2.kind === "refused" && /several image flavors/.test(r2.problems[0]!));
+  // node + php is one chain: php serves it, but php isn't ready here.
+  assert.ok(r2.kind === "refused" && /img-php, but that image isn't ready here/.test(r2.problems[0]!), JSON.stringify(r2));
   const php = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-php"] }) });
   const r3 = await runOneJob(php.d, CONFIG, 0);
   assert.ok(r3.kind === "refused" && /img-php/.test(r3.problems[0]!));
@@ -166,7 +167,7 @@ test("img-wp: refused while the rack has no wp image (its digest isn't pinned ye
 
 test("img-wp-e2e: refused while the rack has no wp-e2e image (its digest isn't pinned yet), never falls back to wp or base", () => withTmp(async (dir) => {
   assert.equal(flavorFor(["img-wp-e2e"]), "wp-e2e");
-  assert.ok("error" in (flavorFor(["img-wp", "img-wp-e2e"]) as object), "two flavors at once are refused");
+  assert.equal(flavorFor(["img-wp", "img-wp-e2e"]), "wp-e2e", "wp-e2e contains wp");
   const e2e = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-wp-e2e"] }) });
   const r = await runOneJob(e2e.d, CONFIG, 0);
   assert.ok(r.kind === "refused" && /img-wp-e2e, but that image isn't ready here/.test(r.problems[0]!), JSON.stringify(r));
@@ -698,3 +699,68 @@ test("#25: the DNS cache not running stops jobs before the self-test and before 
   const ok = await setup(dir, {}, { ensureMirrors: async () => [] });
   assert.equal((await runOneJob(ok.d, CONFIG, 0)).kind, "done");
 }));
+
+// ---------------------------------------------------------------- the flavor chain (several img-* labels on one runner)
+
+const PHP_IMAGE = `ghcr.io/saturday-drive/sdrr-php@sha256:${"d".repeat(64)}`;
+const WP_IMAGE = `ghcr.io/saturday-drive/sdrr-wp@sha256:${"a".repeat(64)}`;
+const E2E_IMAGE_C = `ghcr.io/saturday-drive/sdrr-wp-e2e@sha256:${"e".repeat(64)}`;
+const CHAIN_IMAGES = { base: BASE_IMAGE, node: NODE_IMAGE, php: PHP_IMAGE, wp: WP_IMAGE, "wp-e2e": E2E_IMAGE_C } as const;
+
+/** A job setup whose ImageManager wants every chain image; only those in `present` become ready. */
+async function chainSetup(dir: string, present: string[], labels: string[]) {
+  const host = fakeHost({ presentImages: [...present, ...MIRROR_IMAGES] });
+  const images = new ImageManager(new Docker(host.exec), quietLog());
+  images.want({ ...CHAIN_IMAGES });
+  // Pulls of images not in `present` fail in the fake (digest never appears): not ready.
+  await images.refresh();
+  return await setup(dir, { presentImages: [...present, ...MIRROR_IMAGES] }, { images, jit: async () => ({ ...JIT, labels: [...JIT.labels, ...labels] }) });
+}
+const jobImage = (host: { containers: Map<string, string[]> }) =>
+  [...host.containers].filter(([n]) => !n.startsWith("sdrr-job-st-")).map(([, a]) => Object.values(CHAIN_IMAGES).find((i) => a.includes(i)));
+
+test("several chain flavors on one runner: the richest ready image runs (it contains every lower flavor)", () => withTmp(async (dir) => {
+  const all = Object.values(CHAIN_IMAGES);
+  const cases: Array<[string[], string, number]> = [
+    [["img-node", "img-php"], PHP_IMAGE, 7.1],
+    [["img-php", "img-wp"], WP_IMAGE, 7.1],
+    [["img-wp", "img-php", "img-node"], WP_IMAGE, 7.1], // order doesn't matter
+    [["img-node", "img-php", "img-wp", "img-wp-e2e"], E2E_IMAGE_C, 7.1], // 8 GB class: what deriveLabels gives with all five ready
+    [["img-node", "img-php", "img-wp"], WP_IMAGE, 3.5], // below the wp-e2e floor deriveLabels never adds img-wp-e2e: the richest is wp
+  ];
+  for (const [labels, want, ramGib] of cases) {
+    const s = await chainSetup(dir, all, labels);
+    const r = await runOneJob(s.d, { ...CONFIG, ramGib }, 0);
+    assert.equal(r.kind, "done", `${labels}: ${JSON.stringify(r)}`);
+    assert.deepEqual(jobImage(s.host), [want], `${labels}`);
+  }
+}));
+
+test("chain flavors fail closed: richest not ready, a lower labelled flavor not ready, unknown or off-chain flavors", () => withTmp(async (dir) => {
+  const cases: Array<[string[], string[], RegExp]> = [
+    // The richest (wp) isn't ready: never falls back to php, which is.
+    [[BASE_IMAGE, NODE_IMAGE, PHP_IMAGE], ["img-php", "img-wp"], /img-wp, but that image isn't ready here/],
+    // The richest is ready but a lower labelled one (node) isn't: the broker and the machine disagree.
+    [[BASE_IMAGE, PHP_IMAGE, WP_IMAGE], ["img-node", "img-php", "img-wp"], /runner labels ask for img-node, but that image isn't ready here \(the broker labels from the last heartbeat\)/],
+    [[BASE_IMAGE, NODE_IMAGE, WP_IMAGE], ["img-php", "img-wp"], /runner labels ask for img-php, but that image isn't ready/],
+    // A flavor that isn't on the chain (a future android image, or anything unknown): refused, whatever else is labelled.
+    [Object.values(CHAIN_IMAGES), ["img-android"], /img-android is not a rack image flavor/],
+    [Object.values(CHAIN_IMAGES), ["img-wp", "img-android"], /img-android is not a rack image flavor/],
+    [Object.values(CHAIN_IMAGES), ["img-constructor"], /img-constructor is not a rack image flavor/],
+  ];
+  for (const [present, labels, re] of cases) {
+    const s = await chainSetup(dir, present, labels);
+    const r = await runOneJob(s.d, CONFIG, 0);
+    assert.ok(r.kind === "refused" && re.test(r.problems[0]!), `${labels}: ${JSON.stringify(r)}`);
+    assert.deepEqual(jobImage(s.host), [], `${labels}: no job container started`);
+  }
+}));
+
+test("flavorFor: the richest labelled chain flavor; base with none; labelledFlavors drops duplicates", () => {
+  assert.equal(flavorFor(["self-hosted", "sd-rack", "linux"]), "base");
+  assert.equal(flavorFor(["img-node", "img-php"]), "php");
+  assert.equal(flavorFor(["img-php", "img-php", "img-node"]), "php");
+  assert.equal(flavorFor(["img-node", "img-php", "img-wp", "img-wp-e2e"]), "wp-e2e");
+  assert.ok("error" in (flavorFor(["img-php", "img-bogus"]) as object));
+  assert.deepEqual(labelledFlavors(["linux", "img-php", "img-node", "img-php"]), ["php", "node"]);
+});
