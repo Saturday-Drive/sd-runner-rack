@@ -167,6 +167,10 @@ test("e2e stages: snapshots come only through empty named-context stages; npm ci
   assert.match(runs, /npm ci --ignore-scripts --omit=dev --omit=optional --omit=peer --no-audit --no-fund/);
   assert.doesNotMatch(runs, /npm (i|install)\b/, "never npm install (it can rewrite the lock)");
   assert.match(runs, /NPM_CONFIG_REGISTRY=https:\/\/registry\.npmjs\.org\//);
+  // No npm setting from anywhere but the build: no snapshot .npmrc, empty user and global configs.
+  assert.match(runs, /test ! -e \/build\/toolkit\/\.npmrc;/);
+  assert.match(runs, /NPM_CONFIG_USERCONFIG=\/build\/home\/user\.npmrc NPM_CONFIG_GLOBALCONFIG=\/build\/home\/global\.npmrc/);
+  assert.match(runs, /: > \/build\/home\/user\.npmrc; : > \/build\/home\/global\.npmrc;/);
   assert.match(runs, /rm -f \/build\/toolkit\/templates\/github-workflow\.yml/);
   assert.match(runs, /test ! -e node_modules\/\.bin\/node/);
   assert.ok(t.some((x) => x.op === "COPY" && x.args === "wp-e2e/toolkit.package-lock.json /build/toolkit/package-lock.json"), "the lock goes in as package-lock.json");

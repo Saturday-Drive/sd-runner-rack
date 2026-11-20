@@ -40,7 +40,7 @@ smoke() {
 			ln -s "$SDRR_WP_E2E_TOOLKIT/node_modules" node_modules
 			for b in $BROWSERS; do
 				echo "== cypress run --browser $b"
-				npx --no-install cypress run --browser "$b" --env THEME="$THEME" 2>&1 | tail -n 25
+				npx --no-install cypress run --browser "$b" --env THEME="$THEME" 2>&1
 				echo "rc=${PIPESTATUS[0]}"
 			done
 			wp-e2e-setup stop' 2>&1

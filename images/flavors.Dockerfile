@@ -448,8 +448,14 @@ COPY wp-e2e/toolkit.package-lock.json /build/toolkit/package-lock.json
 RUN set -eux; \
     test -f /build/toolkit/package.json; test -f /build/data/README.md; \
     rm -f /build/toolkit/templates/github-workflow.yml; \
+    # npm settings come only from here: no .npmrc from the snapshot (a future
+    # sync could bring one: scoped registries, `include=`, proxies), and empty
+    # user and global configs.
+    test ! -e /build/toolkit/.npmrc; \
+    install -d /build/home; : > /build/home/user.npmrc; : > /build/home/global.npmrc; \
     cd /build/toolkit; \
-    HOME=/build/home NPM_CONFIG_REGISTRY=https://registry.npmjs.org/ CYPRESS_INSTALL_BINARY=0 \
+    HOME=/build/home NPM_CONFIG_USERCONFIG=/build/home/user.npmrc NPM_CONFIG_GLOBALCONFIG=/build/home/global.npmrc \
+      NPM_CONFIG_REGISTRY=https://registry.npmjs.org/ CYPRESS_INSTALL_BINARY=0 \
       npm ci --ignore-scripts --omit=dev --omit=optional --omit=peer --no-audit --no-fund; \
     rm -rf /build/home; \
     # wp-env's WordPress Playground runtime (@php-wasm, @wp-playground; about

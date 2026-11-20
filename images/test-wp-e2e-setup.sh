@@ -100,7 +100,7 @@ export PATH='$T/php/8.3/bin:$PATH'"
 [ "$(cat "$GE")" = "$(printf 'WP_CORE_DIR=%s\nSDRR_WP_DB_SOCKET=%s\nWP_VERSION=9.9.9\nSDRR_WP_E2E_URL=http://127.0.0.1:8888\nSDRR_WP_E2E_PHP=8.3\nSDRR_WP_PLUGINS_DIR=%s\nWP_CLI_CONFIG_PATH=%s\nSDRR_WP_CLI_PREFIX=env ' "$W1/core" "$W1/db/mysqld.sock" "$W1/core/wp-content/plugins/" "$W1/wp-cli.yml")" ] && ok || bad "setup: GITHUB_ENV: $(cat "$GE")"
 [ "$(cat "$GP")" = "$T/php/8.3/bin" ] && ok || bad "setup: GITHUB_PATH: $(cat "$GP")"
 grep -qF "wp-test-setup: WordPress 9.9.9 ready" "$T/err" && ok || bad "setup: wp-test-setup didn't run: $(cat "$T/err")"
-grep -qF -- "--external-url http://127.0.0.1:8888" "$T/err" && grep -qF -- "--wp-cli-prefix 'env '" "$T/err" && ok || bad "setup: no toolkit command line: $(cat "$T/err")"
+grep -qF -- "--external-url http://127.0.0.1:8888" "$T/err" && grep -qF -- "--wp-cli-prefix 'env '" "$T/err" && grep -qF "toolkit: env -u GITHUB_TOKEN -u CYPRESS_GITHUB_TOKEN node" "$T/err" && ok || bad "setup: no toolkit command line: $(cat "$T/err")"
 # The server: the chosen PHP, 127.0.0.1 only, the router, 4 workers, still running.
 grep -qxF "php8.3 workers=4 wpcli_cfg= -S 127.0.0.1:8888 -t $W1/core $ROUTER" "$FAKE_LOG" && ok || bad "server command: $(grep -- -S "$FAKE_LOG")"
 kill -0 "$(cat "$W1/server.pid")" 2>/dev/null && ok || bad "setup: server not running"

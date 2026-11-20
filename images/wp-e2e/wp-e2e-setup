@@ -21,7 +21,7 @@
 #   3. writes <dir>/core/wp-config.php (the socket, the test install's
 #      wptests_ tables, WP_HOME/WP_SITEURL = the URL, debug log on, fresh
 #      random salts, automatic updates off and WP_HTTP_BLOCK_EXTERNAL: a test
-#      site makes no outbound HTTP) and <dir>/wp-cli.yml (path + url);
+#      site's HTTP API makes no outbound request) and <dir>/wp-cli.yml (path + url);
 #   4. activates the theme (default twentytwentyfive) and /%postname%/
 #      permalinks with wp-cli on the chosen PHP;
 #   5. starts PHP's built-in web server as the job user, on 127.0.0.1:<port>
@@ -46,8 +46,8 @@
 #
 # Test hooks (images/test-wp-e2e-setup.sh): SDRR_WP_TEST_SETUP, SDRR_WP_DB,
 # SDRR_PHP_ROOT, SDRR_WP_CLI, SDRR_WP_E2E_ROUTER, SDRR_CURL. Test seams, not
-# a boundary: a job controls its own environment anyway. The root, address
-# and tmpfs refusals don't read them.
+# a boundary: a job controls its own environment anyway. The root and address
+# refusals don't read them; the tmpfs refusal runs $SDRR_WP_DB (wp-db) check-dir.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -105,7 +105,9 @@ write_config() { # <core> <socket> <url>
 		printf "define( 'WP_HOME', '%s' );\ndefine( 'WP_SITEURL', '%s' );\n" "$url" "$url"
 		# The toolkit's wp-env settings (wp/e2e/toolkit/config/.wp-env.json).
 		printf "define( 'WP_DEBUG', true );\ndefine( 'WP_DEBUG_LOG', true );\ndefine( 'WP_DEBUG_DISPLAY', false );\ndefine( 'SCRIPT_DEBUG', true );\n"
-		# A test site: no update checks, no outbound HTTP (localhost is still allowed).
+		# A test site: no update checks, and WordPress's HTTP API makes no outbound
+		# request (localhost is still allowed). Raw curl in a plugin isn't covered:
+		# the job's network rules are the control.
 		printf "define( 'AUTOMATIC_UPDATER_DISABLED', true );\ndefine( 'WP_AUTO_UPDATE_CORE', false );\ndefine( 'WP_HTTP_BLOCK_EXTERNAL', true );\n"
 		printf "\$table_prefix = 'wptests_';\n"
 		printf "if ( ! defined( 'ABSPATH' ) ) {\n\tdefine( 'ABSPATH', __DIR__ . '/' );\n}\nrequire_once ABSPATH . 'wp-settings.php';\n"
@@ -183,7 +185,7 @@ setup() {
 	if [ -n "${GITHUB_PATH:-}" ]; then printf '%s\n' "$PHP_ROOT/$php/bin" >> "$GITHUB_PATH"; fi
 	{
 		echo "wp-e2e-setup: WordPress $WP_VERSION on PHP $php at $url (admin / password) in $(( ($(date +%s%N) - t0) / 1000000 )) ms"
-		echo "wp-e2e-setup: toolkit: node \"\$SDRR_WP_E2E_TOOLKIT/bin/cli.js\" setup --non-interactive --skip-wp-env --external-url $url --wp-user admin --wp-password password --wp-cli-prefix 'env ' --plugins-path $WP_CORE_DIR/wp-content/plugins/"
+		echo "wp-e2e-setup: toolkit: env -u GITHUB_TOKEN -u CYPRESS_GITHUB_TOKEN node \"\$SDRR_WP_E2E_TOOLKIT/bin/cli.js\" setup --non-interactive --skip-wp-env --external-url $url --wp-user admin --wp-password password --wp-cli-prefix 'env ' --plugins-path $WP_CORE_DIR/wp-content/plugins/"
 	} >&2
 }
 
