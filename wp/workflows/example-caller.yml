@@ -1,0 +1,58 @@
+# Example: a plugin repo's .github/workflows/unit.yml with both lanes
+# (docs/WP-TESTING.md 2.1). A TEMPLATE for review; checked by
+#   node wp/workflows/check-rack-workflow.ts --caller wp/workflows/example-caller.yml
+#
+#   rack:   advisory. Calls nf-workflows' rack-unit.yml on the rack (or its
+#           hosted fallback). NEVER a required status check, and never given
+#           `secrets:` (no `secrets: inherit`): its pick job fails the run on
+#           purpose if any secret arrives.
+#   hosted: required. One PHP version with coverage, on a GitHub-hosted
+#           runner only, as today. This is the check branch protection
+#           requires; its name differs from every rack check.
+#
+# The rack call uses @main, not a SHA: the runner group is restricted to the
+# exact ref Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@refs/heads/main,
+# and nf-workflows' branch protection plus CODEOWNERS guard that branch.
+
+name: unit
+
+on:
+  pull_request:
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  rack:
+    name: rack (advisory)
+    uses: Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@main
+    # A called workflow can only lower these, so grant what rack-unit.yml's
+    # jobs ask for: id-token for its hosted pick job (to ask the broker),
+    # contents: read for the rack job. The rack job itself never gets id-token.
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      php-versions: '["8.0","8.1","8.2","8.3","8.4","8.5"]'
+      test-command: vendor/bin/phpunit
+      # secrets: never here
+
+  hosted-php:
+    name: hosted PHPUnit 8.3 (required)
+    runs-on: ubuntu-latest-m
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "8.3"
+          coverage: xdebug
+          tools: composer
+      - run: composer install --prefer-dist --no-interaction --no-progress
+      - run: vendor/bin/phpunit --coverage-clover coverage.xml

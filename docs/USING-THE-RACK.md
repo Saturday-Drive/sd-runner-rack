@@ -22,6 +22,7 @@ A repo's workflows decide what runs on teammates' machines, so the repo must fol
   ```
 - [ ] **No `pull_request_target` or `workflow_run` workflow checks out PR code** on any runner.
 - [ ] The jobs meant for the rack follow section 3 below: no secrets, no `id-token: write`, no deploys.
+- [ ] A WordPress repo that calls nf-workflows' `rack-unit.yml` passes it no `secrets:` (never `secrets: inherit`), calls it at `@main`, and keeps a hosted-only job as its required check: `node wp/workflows/check-rack-workflow.ts --caller <its workflow>` checks all three ([`wp/workflows/`](../wp/workflows/README.md)).
 - [ ] Recommended: CodeQL (which includes Actions workflow checks) and OpenSSF Scorecard are enabled.
 
 ## 2. Target the rack
@@ -92,7 +93,7 @@ Keep those jobs on `ubuntu-latest` or Blacksmith. Splitting a workflow is fine: 
 
 A tiny first job on a hosted runner asks the broker whether a matching rack runner is idle, then picks where the real job runs. It costs a few seconds of hosted time. The action is [`actions/pick-runner`](../actions/pick-runner/action.yml) in this repo: a composite action running two bash scripts (curl and jq, both on GitHub's Ubuntu images), so there's no build step and nothing to download.
 
-**Use it in a workflow that sees no secrets**: a reusable workflow such as `rack-unit.yml` ([WP-TESTING.md](WP-TESTING.md#22-no-secrets-on-the-rack-rule-3)), called without `secrets:`, or a repo with no secrets at all. Its secrets guard fails the run on purpose anywhere else, because in a plain workflow `toJSON(secrets)` holds every repo and org secret the repo can see. The example below is the job pair inside such a workflow:
+**Use it in a workflow that sees no secrets**: a reusable workflow such as `rack-unit.yml` ([WP-TESTING.md](WP-TESTING.md#22-no-secrets-on-the-rack-rule-3)), whose template is [`wp/workflows/rack-unit.yml`](../wp/workflows/rack-unit.yml), called without `secrets:`, or a repo with no secrets at all. Its secrets guard fails the run on purpose anywhere else, because in a plain workflow `toJSON(secrets)` holds every repo and org secret the repo can see. The example below is the job pair inside such a workflow:
 
 ```yaml
 jobs:

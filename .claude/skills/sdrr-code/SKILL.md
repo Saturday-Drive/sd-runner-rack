@@ -27,6 +27,7 @@ TypeScript (strict, ESM) run directly by Node 22.18+ (type stripping: erasable s
 | `setup.sh` | Per-machine guided setup in bash (Node is verified/installed here, then the CLI). Root runs a root-owned copy of the code, never the working tree | `test-setup.sh` |
 | `test/e2e` | CLI + both agent processes + the real broker in-process, fake GitHub and fake machine | `test/e2e/rack.test.ts` |
 | `bench/` | The M2 benchmark harness (separate from v1 code; `sdrr-bench` skill) | `bench/bench.ts` |
+| `wp/workflows` | Templates for nf-workflows (WP-TESTING rollout step 5, never run here): the reusable rack workflow `rack-unit.yml`, an example caller, `CODEOWNERS.example`, and `check-rack-workflow.ts`, which refuses a workflow breaking a WP-TESTING 2.2 rule (minimal strict YAML subset parser, no dependency) | `wp/workflows/README.md` |
 
 ## Trust boundaries (don't blur them)
 
@@ -66,6 +67,7 @@ Tests prove the code against fakes. Each 🔶 in the docs still needs its MANUAL
 | setup.sh | `bash test-setup.sh` (temp root, fake commands, throwaway key; no root, no network) |
 | Images (offline) | `bash images/test-check-lib.sh`, `bash images/test-fetch-toolchains.sh`, `bash images/test-update-runner.sh`, `bash images/test-php-setup.sh`; `images/test-flavors-runtime.sh` needs built images (CI `images.yml`) |
 | Bench | `node --test bench/tests/*.test.ts`, `bash bench/setup/test-install-runtimes.sh` |
+| WP rack workflow | `node --test wp/workflows/check-rack-workflow.test.ts` (in `npm test`), `node wp/workflows/check-rack-workflow.ts wp/workflows/rack-unit.yml` |
 | Kit + docs | `node --test .claude/tests/*.test.ts`, `node .claude/scripts/check-docs.ts` |
 
 Never root, never the network, never the real Docker in tests: every package has fakes (`packages/agent/test/fakehost.ts`, `packages/cli/test/machine.ts`, `broker/test/helpers/`). `packages/isolation/test/packet.test.ts` needs unprivileged user namespaces and skips without them. A fix gets a test that fails without it; a guard gets a negative case.
@@ -90,5 +92,6 @@ Never root, never the network, never the real Docker in tests: every package has
 | `setup.sh` | `test-setup.sh`; INSTALL; MANUAL-CHECKLIST step 8 and `/s5-setup` |
 | A mirror | `packages/mirrors/src/catalog.ts`, `configs.ts`, `network.ts`, mirror ports in the ruleset; CACHING (source), NETWORK-ISOLATION `sdrr-svc` |
 | Agent version / behaviour machines must have | `packages/agent/package.json` version, `min_agent_version` in `config/rack.json` |
+| `wp/workflows/rack-unit.yml` or a 2.2 rule | `check-rack-workflow.ts` and a negative case in its test; WP-TESTING 2.2 and rollout step 5; `wp/workflows/README.md`; the copy in nf-workflows (a reviewed PR there) |
 
 After any code change: run the area's tests, then `/rack-review` before a commit or PR.
