@@ -9,7 +9,7 @@ import { OIDC_ISSUER } from "../src/oidc.ts";
 import { LogRejected, MAX_DECOMPRESSED_BYTES, processLog, redact } from "../src/logs.ts";
 import { isAcceptableMachineKey } from "@sdrr/shared";
 import { WebhookAlerter } from "../src/alerts.ts";
-import { World, mintJwt } from "./helpers/world.ts";
+import { FACTS, World, mintJwt } from "./helpers/world.ts";
 
 const oidc = async (w: World, over: Record<string, unknown> = {}) => await mintJwt({ alg: "RS256", kid: "k1" }, {
   iss: OIDC_ISSUER, aud: "sdrr-broker", repository_owner_id: "4242", exp: Math.floor(w.nowMs / 1000) + 300, iat: Math.floor(w.nowMs / 1000) - 5,
@@ -31,6 +31,23 @@ test("capacity: counts idle online rack runners with every requested label; 0 wh
   const v = capacityResponse(await r.json());
   assert.ok(v.ok && v.value.idle === 1);
   assert.equal(((await (await get("self-hosted,img-php")).json()) as { idle: number }).idle, 0);
+});
+
+test("capacity: an img-wp-e2e request counts only runners of machines in the 8 GB class or above", async () => {
+  const w = await World.create();
+  const tok = await oidc(w);
+  const idle = async (labels: string) => ((await (await w.req("GET", `/capacity?labels=${labels}`, { headers: { authorization: `Bearer ${tok}` } })).json()) as { idle: number }).idle;
+  await w.tick();
+  const below = await w.enroll("tok-member", { ...FACTS, ram_gib: 6.6 });
+  const at = await w.enroll("tok-bob", { ...FACTS, ram_gib: 7.1 });
+  const e2e = ["self-hosted", "sd-rack", "linux", "x64", "img-wp-e2e"];
+  // Runners as an older broker could have minted them: the below-floor machine's one carries img-wp-e2e.
+  w.gh.addRunner({ name: `sdrr-${below.id}-0-1`, status: "online", busy: false, labels: e2e });
+  w.gh.addRunner({ name: "sdrr-zzzzzzzzzz-0-1", status: "online", busy: false, labels: e2e }); // no such machine
+  assert.equal(await idle("self-hosted,sd-rack,img-wp-e2e"), 0, "a below-floor machine's (or unknown machine's) runner is never rack capacity for E2E");
+  assert.equal(await idle("self-hosted,sd-rack"), 2, "other requests count them as before");
+  w.gh.addRunner({ name: `sdrr-${at.id}-0-1`, status: "online", busy: false, labels: e2e });
+  assert.equal(await idle("self-hosted,sd-rack,img-wp-e2e"), 1, "the 8 GB class machine counts");
 });
 
 test("capacity: refuses self-hosted jobs, other orgs and repos, bad labels, no token", async () => {

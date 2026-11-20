@@ -33,7 +33,7 @@ import {
   parseJson, parseRunnerName, randomBase64Url, revokeRequest, runnerName, runnerGroupConfigured, utf8, verifyRequest,
   HEADERS, type ApproveResponse, type Bytes, type CapacityResponse, type EnrollFinishResponse, type EnrollStartResponse,
   type HardwareFacts, type HeartbeatResponse, type JitResponse, type LogsResponse, type MachinesResponse,
-  type RevokeResponse, type RunnerGroupConfig, type Validator, isAcceptableMachineKey, slotsFor,
+  type RevokeResponse, type RunnerGroupConfig, type Validator, isAcceptableMachineKey, slotsFor, FLAVOR_MIN_RAM_CLASS_GB, flavorAllowed, labelFlavor, labelsAllowedFor,
   OUTDATED_FIX, rackExpectation, rackStanding, type ClientIdResponse, type MachineSummary, type RackExpectation,
 } from "@sdrr/shared";
 import { BodyTooLarge, bearer, clientKey, decoder, fail, json, readBody } from "./http.ts";
@@ -420,9 +420,14 @@ export class Broker {
     const n = await this.d.store.nextRunnerN(machine.id);
     const name = runnerName(machine.id, r.slot, n);
     if (!(await this.d.store.reserveSlot(name, machine.id, r.slot, iso(now)))) stop(409, "slot_busy", "another JIT request for this slot won");
+    // The flavor RAM floor (shared labels.ts FLAVOR_MIN_RAM_CLASS_GB), applied
+    // again to what is minted: deriveLabels already leaves img-wp-e2e out below
+    // the 8 GB class, but a row stored by an older broker could still carry it.
+    // Decided from the RAM recorded at enrollment, never from the heartbeat.
+    const labels = labelsAllowedFor(machine.labels, machine.facts.ram_gib);
     let created: { runnerId: number; encodedJitConfig: string };
     try {
-      created = await this.d.github.generateJitConfig(name, (cfg as RunnerGroupConfig & { group_id: number }).group_id, machine.labels);
+      created = await this.d.github.generateJitConfig(name, (cfg as RunnerGroupConfig & { group_id: number }).group_id, labels);
     } catch {
       await this.d.store.dropReservation(name);
       return stop(502, "github_error", "GitHub didn't create the JIT config");
@@ -441,7 +446,7 @@ export class Broker {
     }
 
     await this.audit(iso(now), "jit.mint", `machine:${machine.id}`, machine.id, { runner: name, slot: r.slot, runner_id: created.runnerId });
-    const out: JitResponse = { runner_name: name, labels: machine.labels, encoded_jit_config: created.encodedJitConfig, expires_at: iso(after(now, LIMITS.jitTtlMs)) };
+    const out: JitResponse = { runner_name: name, labels, encoded_jit_config: created.encodedJitConfig, expires_at: iso(after(now, LIMITS.jitTtlMs)) };
     return json(201, out);
   }
 
@@ -575,8 +580,24 @@ export class Broker {
     let idle = 0;
     if (runnerGroupConfigured(this.d.config) && mintingAllowed(await this.watchdogVerdict(), now.getTime()).allowed) {
       const want = labels!.map((l) => l.toLowerCase());
-      idle = (await this.d.github.listRunners()).filter((r) => isRackRunnerName(r.name) && r.status === "online" && !r.busy
-        && want.every((l) => r.labels.map((x) => x.toLowerCase()).includes(l))).length;
+      const matching = (await this.d.github.listRunners()).filter((r) => isRackRunnerName(r.name) && r.status === "online" && !r.busy
+        && want.every((l) => r.labels.map((x) => x.toLowerCase()).includes(l)));
+      // A flavor with a RAM floor (img-wp-e2e: the 8 GB class): a runner counts
+      // only if its machine, by the RAM recorded at enrollment, meets the floor.
+      // A runner minted with the label before the floor existed, on a machine
+      // below it, must never route a job to the rack. Unknown machine: not
+      // counted (fail closed: pick-runner then picks the hosted fallback).
+      const floored = want.map(labelFlavor).filter((f): f is string => f !== null && FLAVOR_MIN_RAM_CLASS_GB.has(f));
+      if (floored.length) {
+        const ram = new Map<string, number>();
+        for (const r of matching) {
+          const id = parseRunnerName(r.name)!.machineId;
+          if (!ram.has(id)) ram.set(id, (await this.d.store.getMachine(id))?.facts.ram_gib ?? Number.NaN);
+          if (floored.every((f) => flavorAllowed(f, ram.get(id)!))) idle++;
+        }
+      } else {
+        idle = matching.length;
+      }
     }
     const out: CapacityResponse = { labels: labels!, idle };
     return json(200, out);

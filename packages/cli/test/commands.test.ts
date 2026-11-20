@@ -17,8 +17,8 @@ import { seedAccounts, withTmp } from "../../agent/test/helpers.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
 import { canRead } from "../src/machine.ts";
 import { planHash } from "../src/commands.ts";
-import { PERSON, TEST_STEPS_WITH_NFT, fakeMachine, rackSettings, scriptedWeb, type FakeMachineOptions } from "./machine.ts";
-import { DOCKER_FORWARD_DROP, nftChains } from "../../agent/test/fakehost.ts";
+import { PERSON, TEST_STEPS, TEST_STEPS_WITH_NFT, fakeMachine, rackSettings, scriptedWeb, type FakeMachineOptions } from "./machine.ts";
+import { BASE_IMAGE, DOCKER_FORWARD_DROP, nftChains } from "../../agent/test/fakehost.ts";
 import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
 import { s5Like, wslDev } from "./helpers.ts";
 
@@ -123,6 +123,23 @@ test("enroll: doctor, plan, confirm, install, full self-test, key, device flow, 
   assert.equal(web.seen.at(-1)!.headers["authorization"], "Bearer gho_scripted_user_token");
   for (const f of ["etc/sd-runner-rack/agent.json", MANIFEST, KEY]) assert.ok(!readFileSync(join(root, f), "utf8").includes("gho_scripted_user_token"), f);
 }));
+
+test("enroll: the wp-e2e image is pre-pulled only from the 8 GB RAM class (6.6 GiB: never; 7.1 GiB: yes)", async () => {
+  const E2E_IMAGE = `ghcr.io/saturday-drive/sdrr-wp-e2e@sha256:${"e".repeat(64)}`;
+  const settings = rackSettings({ images: { base: BASE_IMAGE, "wp-e2e": E2E_IMAGE } });
+  for (const [kb, pulled] of [[6920000, false], [7445232, true]] as const) {
+    await withTmp(async (root) => {
+      seed(root);
+      const sys = s5Like({ files: { "/proc/meminfo": `MemTotal:        ${kb} kB\n` } });
+      // The test engine step doesn't pull; this step records what the real one (steps.ts) would pull: input.images.
+      let pulls: string[] = [];
+      const capture = { id: "capture", title: "Record the images the engine step pulls", apply: async (_c: unknown, input: { images: string[] }) => { pulls = [...input.images]; return []; } };
+      const r = await run(["enroll"], root, { fetch: scriptedWeb().fetch, rackSettings: () => settings, steps: [...TEST_STEPS, capture] }, sys);
+      assert.equal(r.code, EXIT.ok, r.err);
+      assert.ok(pulls.includes(BASE_IMAGE), `${kb} kB: base pulled (${pulls.join(" ")})`);
+      assert.equal(pulls.includes(E2E_IMAGE), pulled, `${kb} kB: wp-e2e ${pulled ? "" : "not "}pulled (${pulls.join(" ")})`);    });
+  }
+});
 
 test("enroll: rule 6 refusals exit 3 before doctor, the plan or any network call (negative cases)", () => withTmp(async (root) => {
   const cases: Array<[Partial<FakeMachineOptions>, RegExp]> = [

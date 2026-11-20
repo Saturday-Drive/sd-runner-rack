@@ -458,6 +458,22 @@ node packages/cli/bin/sdrr.mjs doctor; echo "exit $?"
 
 **Proves:** the tier on a real host, including that gVisor's own memory stays inside the job's cap (HARDWARE "Low-memory machines" 🔶). The tests only use fakes.
 
+### 7.10 Browser E2E RAM floor
+
+*New: PR `v1-e2e-ram-floor` (Nico, 2026-11-21: E2E only on machines in the 8 GB class). Tested against fakes only.* Run it once `sdrr-wp-e2e` is pinned (6.3) and in `config/rack.json`, with the broker deployed (4.4) and every machine updated to this agent first: a runner minted earlier keeps its labels until it is used up.
+
+**Where:** s5 (7.1 GiB, the 8 GB class) and one machine below it: the low-memory machine from 7.9, or any 4 GB class machine (about 3.4–6.6 GiB).
+
+```bash
+node packages/cli/bin/sdrr.mjs doctor | grep -A1 'Browser E2E'
+```
+
+- [ ] **Expect on s5:** `ok`, `7.1 GiB is in the 8 GB class: this machine can take E2E jobs`. **Below the floor:** `warn`, `no E2E jobs here: the wp-e2e flavor (img-wp-e2e) needs the 8 GB RAM class; this machine (3.2 GiB) is in the 2 GB class ...`.
+- [ ] After enroll and approval on both: the agent log of the below-floor machine (`journalctl -u sdrr-agent`) says `image wp-e2e: not pulled here: ...`; `docker --host unix:///run/sdrr/docker.sock images` (as root) has no `sdrr-wp-e2e` there, and has it on s5; `sdrr rack` lists `img-wp-e2e` for s5 only.
+- [ ] A workflow using `pick-runner` with `[self-hosted, sd-rack, linux, x64, img-wp-e2e]`, while only the below-floor machine is idle, gets `source=hosted`; with s5 idle, `source=rack`, and the job runs on s5. With `sd-rack-small` and `img-wp-e2e` together, `pick-runner` fails the job with the "8 GB RAM class" error.
+
+**Proves:** the floor on real machines (HARDWARE "Browser E2E needs the 8 GB class" 🔶).
+
 ## Step 8: `./setup.sh` on s5
 
 *From: m4 §5, §9c; m3 §6 (enrollment row); PR #8 (setup.sh, the two agent processes, one rack configuration).*

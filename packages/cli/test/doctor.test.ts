@@ -78,6 +78,23 @@ test("4 GB machine: allowed but warned (one slot, tight); 16 GB: two slots", asy
   assert.match(byId(sixteen).ram!.detail, /two job slots/);
 });
 
+test("E2E (img-wp-e2e): doctor says whether this machine can take E2E jobs, at the 8 GB class boundary, and why not", async () => {
+  const at = async (kb: number) => await runDoctor(s5Like({ files: { "/proc/meminfo": `MemTotal:        ${kb} kB\n` } }), { bench: false });
+  for (const [kb, gib, cls] of [[6920000, "6.6", 4], [3392836, "3.2", 2]] as const) {
+    const r = await at(kb);
+    const e2e = byId(r).e2e!;
+    assert.equal(e2e.status, "warn", `${gib} GiB`);
+    assert.match(e2e.detail, new RegExp(`no E2E jobs here: .*needs the 8 GB RAM class; this machine \\(${gib.replace(".", "\\.")} GiB\\) is in the ${cls} GB class`));
+    assert.match(e2e.fix!, /8 GB RAM class/);
+    assert.equal(r.ready, true, "never blocks enrollment by itself");
+  }
+  for (const kb of [7025500, 7445232, 16300000]) {
+    const e2e = byId(await at(kb)).e2e!;
+    assert.equal(e2e.status, "ok", `${kb} kB`);
+    assert.match(e2e.detail, /can take E2E jobs/);
+  }
+});
+
 test("OS: other Ubuntu versions and other distros fail; an LTS past its support date fails", async () => {
   const jammy = await runDoctor(s5Like({ files: { "/etc/os-release": 'ID=ubuntu\nVERSION_ID="22.04"\nPRETTY_NAME="Ubuntu 22.04.5 LTS"\n' } }), { bench: false });
   assert.equal(byId(jammy).os!.status, "fail");

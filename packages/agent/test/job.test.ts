@@ -14,7 +14,7 @@ import { newRegistry } from "../src/registry.ts";
 import { listSpool } from "../src/spool.ts";
 import { spec } from "../../isolation/test/fixtures.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
-import { BASE_IMAGE, DOCKER_FORWARD_DROP, NODE_IMAGE, RACK_NETWORKS, fakeHost, isolatedIO, nftChains, rackNet, type HostKnobs } from "./fakehost.ts";
+import { BASE_IMAGE, DOCKER_FORWARD_DROP, MIRROR_IMAGES, NODE_IMAGE, RACK_NETWORKS, fakeHost, isolatedIO, nftChains, rackNet, type HostKnobs } from "./fakehost.ts";
 import { decideForwardDrop } from "../src/forward.ts";
 import { readFileSync } from "node:fs";
 import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
@@ -26,7 +26,7 @@ const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-7", labels: ["self-ho
 const CONFIG: JobConfig = {
   runtime: "gvisor", runnerDeadline: null, probeNode: "/usr/local/bin/node", dnsIp: "10.214.0.53",
   mirrors: spec().mirrors, resolvers: spec().resolvers, limits: { memory: "5.5g", cpus: "4", pids: 4096 },
-  diskFloorBytes: 10 * GIB, jobMaxMs: 3_600_000, spec: spec(), rackLabel: "sd-rack",
+  diskFloorBytes: 10 * GIB, jobMaxMs: 3_600_000, spec: spec(), rackLabel: "sd-rack", ramGib: 7.1,
 };
 
 /** The rack engine's daemon.json as enroll writes it, in the test dir. */
@@ -171,6 +171,30 @@ test("img-wp-e2e: refused while the rack has no wp-e2e image (its digest isn't p
   const r = await runOneJob(e2e.d, CONFIG, 0);
   assert.ok(r.kind === "refused" && /img-wp-e2e, but that image isn't ready here/.test(r.problems[0]!), JSON.stringify(r));
   assert.ok(![...e2e.host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "no job container started");
+}));
+
+test("img-wp-e2e: refused on LIVE RAM below the 8 GB class even with the image ready; runs from the class", () => withTmp(async (dir) => {
+  const E2E_IMAGE = `ghcr.io/saturday-drive/sdrr-wp-e2e@sha256:${"e".repeat(64)}`;
+  const withE2e = async () => {
+    const host = fakeHost({ presentImages: [BASE_IMAGE, NODE_IMAGE, E2E_IMAGE, ...MIRROR_IMAGES] });
+    const images = new ImageManager(new Docker(host.exec), quietLog());
+    images.want({ base: BASE_IMAGE, "wp-e2e": E2E_IMAGE });
+    await images.refresh();
+    assert.equal(images.ready("wp-e2e"), E2E_IMAGE, "the image is ready: only the RAM floor can refuse");
+    return await setup(dir, { presentImages: [BASE_IMAGE, NODE_IMAGE, E2E_IMAGE, ...MIRROR_IMAGES] }, { images, jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-wp-e2e"] }) });
+  };
+  for (const ramGib of [6.6, 5.9, Number.NaN]) {
+    const s = await withE2e();
+    const r = await runOneJob(s.d, { ...CONFIG, ramGib }, 0);
+    assert.ok(r.kind === "refused" && /img-wp-e2e\) needs the 8 GB RAM class.*no runner started/.test(r.problems[0]!), `${ramGib} GiB: ${JSON.stringify(r)}`);
+    assert.ok(![...s.host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "no job container started");
+  }
+  for (const ramGib of [6.7, 7.1, 15.6]) {
+    const s = await withE2e();
+    const r = await runOneJob(s.d, { ...CONFIG, ramGib }, 0);
+    assert.equal(r.kind, "done", `${ramGib} GiB: ${JSON.stringify(r)}`);
+    assert.ok([...s.host.containers.values()].some((a) => a.includes(E2E_IMAGE)), "the wp-e2e image ran");
+  }
 }));
 
 test("img-node labels run the node image", () => withTmp(async (dir) => {

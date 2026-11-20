@@ -20,7 +20,7 @@ import { readFileSync, statfsSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { printable } from "@sdrr/isolation";
 import { DEFAULT_NETWORK, mirrorCatalog } from "@sdrr/mirrors";
-import { IPC_SOCKET, MIN_RAM_GIB, NET_USER, PATHS, rackLabelFor, slotsFor, type AgentStatus, type AgentVersions, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "@sdrr/shared";
+import { IPC_SOCKET, MIN_RAM_GIB, NET_USER, PATHS, flavorRamProblem, imagesFor, rackLabelFor, slotsFor, type AgentStatus, type AgentVersions, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "@sdrr/shared";
 import { accountProblems, groupEntry } from "./account.ts";
 import { Agent, type AgentDeps } from "./agent.ts";
 import { checkRules } from "./checks.ts";
@@ -97,13 +97,19 @@ export function buildAgent(loaded: LoadedConfig, paths: AgentPaths, o: BuildOpti
   const log = o.log ?? ((m: string) => logSink.write(`${printable(m, 2000)}\n`));
   const docker = new Docker(exec);
   const net = o.net;
+  const memTotalGib = o.memTotalGib ?? totalmem() / 2 ** 30;
+  // RAM as `sdrr doctor` reported it at enrollment (MemTotal GiB, one decimal).
+  const ramGib = Math.round(memTotalGib * 10) / 10;
   const images = new ImageManager(docker, log);
-  images.want(c.images);
+  // A flavor below its RAM floor (wp-e2e: the 8 GB class) is never pulled,
+  // so it is never ready and never reported in the heartbeat's flavors.
+  const wanted = imagesFor(c.images, ramGib);
+  for (const f of Object.keys(c.images)) if (!(f in wanted)) log(`image ${f}: not pulled here: ${flavorRamProblem(f, ramGib)}`);
+  images.want(wanted);
   // Starts on the fail-closed side (drop); every preflight re-decides it
   // (job.ts, deps.forwardDrop below: the manifest AND the host's firewall).
   const spec = rulesetSpec(c, true);
   const gatewayIp = c.network.job_subnet.replace(/\.\d+\/\d+$/, ".1");
-  const memTotalGib = o.memTotalGib ?? totalmem() / 2 ** 30;
   const slots = slotCount(memTotalGib, c.slots, log);
   // No slot (below the RAM floor): no slot loop runs, so no /jit. The limits
   // are still sized for one slot so the self-test gets real values, never Infinity.
@@ -111,7 +117,7 @@ export function buildAgent(loaded: LoadedConfig, paths: AgentPaths, o: BuildOpti
   const config: JobConfig = {
     runtime: c.runtime, runnerDeadline: c.runner_deadline, probeNode: c.probe_node, dnsIp: c.network.dns_cache_ip,
     mirrors: spec.mirrors, resolvers: spec.resolvers, limits, diskFloorBytes: c.disk_floor_gib * 2 ** 30,
-    jobMaxMs: c.job_max_hours * 3_600_000, spec, rackLabel: rackLabelFor(Math.round(memTotalGib * 10) / 10),
+    jobMaxMs: c.job_max_hours * 3_600_000, spec, rackLabel: rackLabelFor(ramGib), ramGib,
   };
   // The quota watchdog restarts a mirror only with the rules loaded as the
   // last preflight applied them (config.spec, which every preflight updates).
