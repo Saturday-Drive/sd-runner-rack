@@ -1,0 +1,10 @@
+# Build context for images/mirrors/cache-mirror.Dockerfile (context = repo
+# root): everything is left out except the files its COPY lines name.
+# packages/mirrors/test/flavors-dockerfiles.test.ts keeps this list equal to them.
+*
+!images/fetch-toolchains.sh
+!images/keys/nodejs-release-keys.asc
+!images/keys/nodejs-release-keys.fingerprints
+!packages/mirrors/src/cache-mirror-server.ts
+!packages/mirrors/src/cache-mirror.ts
+!packages/mirrors/src/network.ts

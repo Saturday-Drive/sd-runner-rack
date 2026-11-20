@@ -181,14 +181,20 @@ test("catalog: every image images.yml publishes is pinned to a well-formed diges
     assert.ok(name in OUR_IMAGE_DIGESTS, `${m.name}: ${m.image.ref} has a published digest`);
     assert.equal(m.image.digest, OUR_IMAGE_DIGESTS[name]);
   }
-  for (const d of Object.values(OUR_IMAGE_DIGESTS)) assert.match(d, /^sha256:[0-9a-f]{64}$/);
-  assert.equal(new Set(Object.values(OUR_IMAGE_DIGESTS)).size, Object.keys(OUR_IMAGE_DIGESTS).length, "no digest pasted twice");
+  // Each pin is a well-formed digest, or null for an image published but not pinned yet (only the cache mirror).
+  const pinned = (Object.values(OUR_IMAGE_DIGESTS) as Array<string | null>).filter((d): d is string => d !== null);
+  for (const d of pinned) assert.match(d, /^sha256:[0-9a-f]{64}$/);
+  assert.deepEqual(Object.entries(OUR_IMAGE_DIGESTS).filter(([, d]) => d === null).map(([n]) => n), ["sdrr-cache-mirror"]);
+  assert.equal(new Set(pinned).size, pinned.length, "no digest pasted twice");
   // What the agent runs by default can run: pinned, enabled, quota enforced.
   for (const m of mirrorCatalog().filter((x) => x.enabledByDefault)) assert.equal(notRunnable(m), null, m.name);
   assert.deepEqual(mirrorCatalog().filter((x) => x.enabledByDefault).map((x) => x.name), ["dns", "npm", "pypi"]);
-  // The cache mirror isn't built yet: no digest, so it can't run even if enabled.
+  // The cache mirror is built and published but not pinned: it can't run even if enabled.
   assert.equal(all.cache!.image.digest, null);
+  assert.equal(all.cache!.image.dockerfile, "images/mirrors/cache-mirror.Dockerfile");
   assert.match(notRunnable({ ...all.cache!, disabledReason: undefined }, true) ?? "", /no pinned digest/);
+  // An unpinned image is never on by default (a null digest there would fail closed, but it's a catalog error).
+  for (const m of mirrorCatalog()) if (m.image.digest === null) assert.equal(m.enabledByDefault, false, m.name);
 });
 
 test("catalog: the digests are the ones images.yml publishes (one name per matrix entry)", () => {

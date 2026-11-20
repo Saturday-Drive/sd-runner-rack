@@ -333,6 +333,7 @@ test("images.yml: merging the digest-pins PR doesn't publish again (no pin-PR lo
   const inputs = [
     "images/flavors.Dockerfile", "images/fetch-toolchains.sh", "images/keys/nodejs.asc", "images/apt/ondrej-php.sources",
     "images/mirrors/unbound.Dockerfile", "images/mirrors/verdaccio.Dockerfile", "packages/mirrors/src/configs.ts", ".github/workflows/images.yml",
+    "images/mirrors/cache-mirror.Dockerfile", "images/mirrors/cache-mirror.Dockerfile.dockerignore", "packages/mirrors/src/cache-mirror-server.ts",
   ];
   for (const f of inputs) {
     assert.equal(pathsFilterMatches(push, [f]), true, `${f} must still publish`);

@@ -10,7 +10,7 @@
  *
  * `digests` reads the publish job's outputs (toJSON(needs.publish.outputs):
  * one key per image, `base`, `node`, `php`, `wp`, `unbound`, `verdaccio`,
- * `apt_cacher_ng`, each the signed index digest) and refuses, writing
+ * `apt_cacher_ng`, `cache_mirror`, each the signed index digest) and refuses, writing
  * nothing (exit 1), unless:
  *   - every image the publish job builds is there exactly once (a partial
  *     set means a matrix leg failed or lost its output: no pins move);
@@ -19,12 +19,13 @@
  *   - the run URL is a GitHub Actions run and the commit a 40-hex SHA (both
  *     go into the PR body);
  *   - the pin locations agree with each other today (each holds a pin, or
- *     for a flavor not yet pinned none anywhere; the
+ *     for an image not yet pinned none anywhere; the
  *     same images as the publish job).
- * A flavor whose digest is still null (new, never pinned: wp at first) is
- * never pinned here: its published digest is only listed in the PR body, and
- * its first pin is a person's reviewed PR (MANUAL-CHECKLIST 6.3). The bot
- * only moves pins that exist; it can't make a flavor runnable.
+ * An image whose digest is still null (new, never pinned: the wp flavor in
+ * flavors.json, the sdrr-cache-mirror line in catalog.ts) is never pinned
+ * here: its published digest is only listed in the PR body, and its first
+ * pin is a person's reviewed PR (MANUAL-CHECKLIST 6.3). The bot only moves
+ * pins that exist; it can't make a flavor or a mirror runnable.
  * When every digest already matches, and the pinned runner is the one the
  * Dockerfile builds, it changes nothing and says "no change" (exit 0).
  * Otherwise it rewrites, as exact text edits verified afterwards:
@@ -61,7 +62,7 @@ import { draftProblems, publishRack } from "./publish-rack.ts";
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 /** Every image images.yml's publish job builds, pushes and signs, in its matrix order. */
-export const PUBLISHED_IMAGES = ["sdrr-base", "sdrr-node", "sdrr-php", "sdrr-wp", "sdrr-unbound", "sdrr-apt-cacher-ng", "sdrr-verdaccio"] as const;
+export const PUBLISHED_IMAGES = ["sdrr-base", "sdrr-node", "sdrr-php", "sdrr-wp", "sdrr-unbound", "sdrr-apt-cacher-ng", "sdrr-verdaccio", "sdrr-cache-mirror"] as const;
 export type PublishedImage = (typeof PUBLISHED_IMAGES)[number];
 
 /** The publish job's output key for an image (job outputs are plain identifiers): sdrr-apt-cacher-ng -> apt_cacher_ng. */
@@ -80,7 +81,7 @@ export const INPUT_FILES = { dockerfile: "images/flavors.Dockerfile", wrangler: 
 
 export type PinTexts = Record<keyof typeof PIN_FILES, string>;
 export type Digests = Record<PublishedImage, string>;
-/** The current pins: null only for a flavor never pinned yet (a new flavor before its first, hand-made pin PR). */
+/** The current pins: null only for an image never pinned yet (a new flavor or mirror image before its first, hand-made pin PR). */
 export type Pins = Record<PublishedImage, string | null>;
 export interface Row { image: PublishedImage; from: string; to: string }
 export interface Plan {
@@ -99,7 +100,7 @@ const no = <T>(error: string): Result<T> => ({ ok: false, error });
 /**
  * The publish job's outputs, checked: exactly one well-formed, distinct
  * digest per published image. Anything else is refused (fail closed).
- * `unpinned` names the images with no pin yet (a new flavor): only those may
+ * `unpinned` names the images with no pin yet (a new flavor or mirror image): only those may
  * be missing (their publish leg may fail without blocking the others,
  * images.yml); the result then lacks them. Every pinned image must be there.
  */
@@ -125,19 +126,23 @@ export function parseDigests(text: string, unpinned: readonly PublishedImage[] =
   return { ok: true, value: out as Digests };
 }
 
-/** OUR_IMAGE_DIGESTS lines in catalog.ts: `"<name>": "sha256:<hex>",`. */
+/**
+ * OUR_IMAGE_DIGESTS lines in catalog.ts: `"<name>": "sha256:<hex>",`, or
+ * `"<name>": null,` for a mirror image published but not pinned yet.
+ */
 const CATALOG_BLOCK = /export const OUR_IMAGE_DIGESTS = Object\.freeze\(\{\n([\s\S]*?)\n\} as const\);/;
-const CATALOG_LINE = /^ {2}"(sdrr-[a-z-]+)": "(sha256:[0-9a-f]{64})",$/;
+const CATALOG_LINE = /^ {2}"(sdrr-[a-z-]+)": (?:"(sha256:[0-9a-f]{64})"|null),$/;
 
-/** The mirror image pins in catalog.ts's text, or why they can't be read. */
-export function catalogPins(text: string): Result<Record<string, string>> {
+/** The mirror image pins in catalog.ts's text (null: not pinned yet), or why they can't be read. */
+export function catalogPins(text: string): Result<Record<string, string | null>> {
   const block = CATALOG_BLOCK.exec(text);
   if (!block) return no("packages/mirrors/src/catalog.ts: no OUR_IMAGE_DIGESTS block in the expected shape");
-  const pins: Record<string, string> = {};
+  const pins: Record<string, string | null> = {};
   for (const line of block[1]!.split("\n")) {
     const m = CATALOG_LINE.exec(line);
     if (!m) return no(`packages/mirrors/src/catalog.ts: OUR_IMAGE_DIGESTS line not in the expected shape: ${JSON.stringify(line.slice(0, 120))}`);
-    pins[m[1]!] = m[2]!;
+    if (m[1]! in pins) return no(`packages/mirrors/src/catalog.ts: ${m[1]} appears twice in OUR_IMAGE_DIGESTS`);
+    pins[m[1]!] = m[2] ?? null;
   }
   return { ok: true, value: pins };
 }
@@ -158,10 +163,11 @@ function replaceOnce(text: string, from: string, to: string, where: string): Res
 
 /**
  * Every current pin, by image, from flavors.json and catalog.ts (they must
- * cover exactly the published images). A flavor may be unpinned (null): a
- * new flavor stays unrunnable until a person pins it by a reviewed PR
- * (MANUAL-CHECKLIST 6.3, "A new flavor's first pin"); the bot never makes a
- * flavor runnable, it only moves pins that exist. base must be pinned.
+ * cover exactly the published images). A flavor or a mirror image may be
+ * unpinned (null): it stays unrunnable until a person pins it by a reviewed
+ * PR (MANUAL-CHECKLIST 6.3, "A new flavor's first pin", "A new mirror
+ * image's first pin"); the bot never makes one runnable, it only moves pins
+ * that exist. base must be pinned.
  */
 function currentPins(flavors: FlavorContract, catalogText: string): Result<Pins> {
   const cat = catalogPins(catalogText);
@@ -280,7 +286,7 @@ export function prBody(plan: Plan, ctx: { runUrl: string; sha: string }): string
   ];
   if (plan.unpinned.length) {
     lines.push(
-      "Published and signed but **not pinned** (a new flavor: the bot never makes one runnable). Its first pin is a hand-made, reviewed PR after `cosign verify` (MANUAL-CHECKLIST 6.3, \"A new flavor's first pin\"):",
+      "Published and signed but **not pinned** (a new flavor or mirror image: the bot never makes one runnable). Its first pin is a hand-made, reviewed PR after `cosign verify` (MANUAL-CHECKLIST 6.3, \"A new flavor's first pin\" or \"A new mirror image's first pin\"):",
       "",
       ...plan.unpinned.map((u) => `- \`${u.image}@${u.digest}\``),
       "",
@@ -320,9 +326,12 @@ export async function main(argv: string[], io: { out: (s: string) => void; err: 
   try { digestsText = readFileSync(opt["--digests"], "utf8"); } catch { return refuse(`can't read ${opt["--digests"]}`); }
   const read = (p: string) => readFileSync(join(root, p), "utf8");
   const texts = Object.fromEntries(Object.entries(PIN_FILES).map(([k, p]) => [k, read(p)])) as PinTexts;
-  // Only a flavor with no pin today may lack a digest (its leg may fail alone).
+  // Only an image with no pin today (a flavor or a mirror) may lack a digest (its leg may fail alone).
   let unpinned: PublishedImage[];
   try { unpinned = parseFlavorContract(texts.flavors).flavors.filter((f) => f.digest === null).map((f) => f.image as PublishedImage); } catch (e) { return refuse((e as Error).message); }
+  const cat = catalogPins(texts.catalog);
+  if (!cat.ok) return refuse(cat.error);
+  unpinned.push(...Object.entries(cat.value).filter(([, d]) => d === null).map(([n]) => n as PublishedImage));
   if (unpinned.includes("sdrr-base")) return refuse("sdrr-base has no digest pinned: pin it by hand first (MANUAL-CHECKLIST 6.3)");
   const digests = parseDigests(digestsText, unpinned);
   if (!digests.ok) return refuse(digests.error);

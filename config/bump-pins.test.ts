@@ -12,7 +12,8 @@
  *     and a runner change without new digests is refused;
  *   - drifted or unexpected inputs are refused, and a refusal writes nothing;
  *   - the image list matches images.yml's publish matrix and its outputs;
- *   - a flavor with no digest yet (wp until its first, hand-made pin PR)
+ *   - an image with no digest yet (the wp flavor, the cache mirror image,
+ *     until its first, hand-made pin PR)
  *     stays unpinned and out of the draft: the bot lists its published
  *     digest in the PR body but never makes it runnable.
  */
@@ -52,7 +53,7 @@ function currentPins(texts: PinTexts = TEXTS): Pins {
   assert.ok(cat.ok);
   return { ...Object.fromEntries(f.flavors.map((x) => [x.image, x.digest])), ...(cat.ok ? cat.value : {}) } as Pins;
 }
-/** The images pinned today (in this commit: all but sdrr-wp). */
+/** The images pinned today (in this commit: all but sdrr-wp and sdrr-cache-mirror). */
 const PINNED = PUBLISHED_IMAGES.filter((i) => currentPins()[i] !== null);
 /** A publish run that rebuilt nothing pinned: the pinned digests, and some digest for each unpinned image. */
 function currentDigests(texts: PinTexts = TEXTS): Digests {
@@ -64,7 +65,7 @@ test("parseDigests: exactly one sha256 digest per published image", () => {
   const r = parseDigests(outputs(NEW));
   assert.ok(r.ok, r.ok ? "" : r.error);
   assert.deepEqual(r.ok && r.value, NEW);
-  assert.deepEqual(PUBLISHED_IMAGES.map(outputKey), ["base", "node", "php", "wp", "unbound", "apt_cacher_ng", "verdaccio"]);
+  assert.deepEqual(PUBLISHED_IMAGES.map(outputKey), ["base", "node", "php", "wp", "unbound", "apt_cacher_ng", "verdaccio", "cache_mirror"]);
 });
 
 test("parseDigests: malformed, partial, unknown and duplicate sets are refused (negative cases)", () => {
@@ -81,7 +82,7 @@ test("parseDigests: malformed, partial, unknown and duplicate sets are refused (
     ["a missing image (a failed leg)", JSON.stringify({ ...base, verdaccio: undefined }), /partial set, missing verdaccio/],
     ["an empty output (a lost leg)", JSON.stringify({ ...base, base: "" }), /partial set, missing base/],
     ["nothing at all", "{}", /partial set/],
-    ["an unknown image", JSON.stringify({ ...base, cache_mirror: fake(9) }), /unknown image "cache_mirror"/],
+    ["an unknown image", JSON.stringify({ ...base, reposilite: fake(9) }), /unknown image "reposilite"/],
     ["the image name instead of the key", JSON.stringify({ ...base, "sdrr-base": fake(9) }), /unknown image "sdrr-base"/],
     ["the same digest twice", JSON.stringify({ ...base, node: NEW["sdrr-base"] }), /same digest/],
   ];
@@ -137,16 +138,21 @@ test("planBump: every pin location moves together, and the result passes CI's ow
   if (!r.ok) return;
   const { texts, rows } = r.value;
   assert.equal(r.value.changed, true);
-  assert.deepEqual(rows.map((x) => x.image), PINNED, "every pinned image moves; the unpinned wp doesn't");
-  assert.deepEqual(r.value.unpinned, [{ image: "sdrr-wp", digest: NEW["sdrr-wp"] }]);
+  assert.deepEqual(rows.map((x) => x.image), PINNED, "every pinned image moves; the unpinned wp and cache mirror don't");
+  assert.deepEqual(r.value.unpinned, [{ image: "sdrr-wp", digest: NEW["sdrr-wp"] }, { image: "sdrr-cache-mirror", digest: NEW["sdrr-cache-mirror"] }]);
   const old = currentPins();
   for (const row of rows) assert.deepEqual([row.from, row.to], [old[row.image], NEW[row.image]]);
-  assert.deepEqual(currentPins(texts), { ...NEW, "sdrr-wp": null }, "flavors.json and catalog.ts; wp stays null");
+  assert.deepEqual(currentPins(texts), { ...NEW, "sdrr-wp": null, "sdrr-cache-mirror": null }, "flavors.json and catalog.ts; wp and the cache mirror stay null");
   const flavors = parseFlavorContract(texts.flavors);
   assert.deepEqual(draftProblems(JSON.parse(texts.draft), { flavors, dockerfile: INPUTS.dockerfile }), [], "the draft agrees (config/rack-draft.test.ts)");
   assert.deepEqual(checklistPins(texts.checklist), PINNED.map((i) => `${i}@${NEW[i]}`).sort(), "the 6.3 cosign loop");
   assert.ok(!("wp" in JSON.parse(texts.draft).images), "the draft still doesn't run wp");
-  for (const k of Object.keys(texts) as Array<keyof PinTexts>) assert.ok(!texts[k].includes(NEW["sdrr-wp"]), `wp's published digest written into ${k}`);
+  for (const k of Object.keys(texts) as Array<keyof PinTexts>) {
+    assert.ok(!texts[k].includes(NEW["sdrr-wp"]), `wp's published digest written into ${k}`);
+    assert.ok(!texts[k].includes(NEW["sdrr-cache-mirror"]), `the cache mirror's published digest written into ${k}`);
+  }
+  assert.ok(texts.catalog.includes(`  "sdrr-cache-mirror": null,
+`), "the cache mirror's catalog line stays null");
   for (const i of PINNED) {
     assert.ok(texts.checklist.includes(`| \`${i}\` | \`${NEW[i]}\` |`), `6.3 table row for ${i}`);
     for (const k of Object.keys(texts) as Array<keyof PinTexts>) assert.ok(!texts[k].includes(old[i]!), `${i}'s old digest left in ${k}`);
@@ -199,7 +205,11 @@ test("planBump: drifted or unexpected pin files are refused (negative cases)", a
     ["the draft disagrees", { draft: TEXTS.draft.replace(cur["sdrr-node"], fake(5)) }, /disagrees with images\/flavors\.json before the bump/],
     ["an unpinned flavor", { flavors: TEXTS.flavors.replace(`"digest": "${cur["sdrr-php"]}"`, '"digest": null') }, /disagrees|no digest pinned/],
     ["catalog.ts reshaped", { catalog: TEXTS.catalog.replace(`"sdrr-unbound": "${cur["sdrr-unbound"]}",`, `"sdrr-unbound": DIGEST_X,`) }, /expected shape/],
-    ["an extra mirror image pinned", { catalog: TEXTS.catalog.replace(`  "sdrr-unbound":`, `  "sdrr-cache-mirror": "${fake(6)}",\n  "sdrr-unbound":`) }, /aren't the ones the publish job builds/],
+    ["an extra mirror image pinned", { catalog: TEXTS.catalog.replace(`  "sdrr-unbound":`, `  "sdrr-reposilite": "${fake(6)}",\n  "sdrr-unbound":`) }, /aren't the ones the publish job builds/],
+    ["a published mirror image missing from the catalog", { catalog: TEXTS.catalog.replace(`  "sdrr-cache-mirror": null,\n`, "") }, /aren't the ones the publish job builds/],
+    ["a mirror image listed twice", { catalog: TEXTS.catalog.replace(`  "sdrr-cache-mirror": null,\n`, `  "sdrr-cache-mirror": null,\n  "sdrr-cache-mirror": "${fake(6)}",\n`) }, /appears twice/],
+    ["a null pin in another shape", { catalog: TEXTS.catalog.replace(`  "sdrr-cache-mirror": null,`, `  "sdrr-cache-mirror": undefined,`) }, /expected shape/],
+    ["a quoted null", { catalog: TEXTS.catalog.replace(`  "sdrr-cache-mirror": null,`, `  "sdrr-cache-mirror": "null",`) }, /expected shape/],
     ["the table row missing", { checklist: TEXTS.checklist.replace(`| \`sdrr-base\` | \`${cur["sdrr-base"]}\` |`, "") }, /digest table: expected/],
     ["broken flavors.json", { flavors: "{" }, /JSON|Unexpected|Expected/],
   ];
@@ -241,6 +251,8 @@ test("prBody: old -> new per image, the run URL, and the cosign step before merg
   const old = currentPins();
   for (const i of PINNED) assert.ok(body.includes(`| \`${i}\` | \`${old[i]}\` | \`${NEW[i]}\` |`), i);
   assert.ok(!body.includes("| `sdrr-wp` |"), "no pin row for the unpinned wp");
+  assert.ok(!body.includes("| `sdrr-cache-mirror` |"), "no pin row for the unpinned cache mirror");
+  assert.match(body, /- `sdrr-cache-mirror@sha256:[0-9a-f]{64}`/);
   assert.match(body, /\*\*not pinned\*\*[\s\S]*MANUAL-CHECKLIST 6\.3, "A new flavor's first pin"[\s\S]*- `sdrr-wp@sha256:[0-9a-f]{64}`/);
   assert.ok(body.includes(RUN_URL) && body.includes(SHA));
   assert.match(body, /Before merging:\*\* run the `cosign verify` loop in docs\/MANUAL-CHECKLIST\.md step 6\.3/);
@@ -276,8 +288,8 @@ test("planBump: a new flavor stays unpinned until a person pins it; base never m
   const r = await planBump(pinned, INPUTS, NEW);
   assert.ok(r.ok && r.value.changed, r.ok ? "" : r.error);
   if (!r.ok) return;
-  assert.deepEqual(r.value.rows.map((x) => x.image), [...PUBLISHED_IMAGES]);
-  assert.deepEqual(r.value.unpinned, []);
+  assert.deepEqual(r.value.rows.map((x) => x.image), PUBLISHED_IMAGES.filter((i) => i !== "sdrr-cache-mirror"));
+  assert.deepEqual(r.value.unpinned, [{ image: "sdrr-cache-mirror", digest: NEW["sdrr-cache-mirror"] }]);
   assert.equal((JSON.parse(r.value.texts.draft) as { images: Record<string, string> }).images.wp, `ghcr.io/saturday-drive/sdrr-wp@${NEW["sdrr-wp"]}`);
   // A half-done hand pin (flavors.json pinned, the draft not) is refused before anything moves.
   const half = await planBump({ ...pinned, draft: TEXTS.draft }, INPUTS, NEW);
@@ -285,6 +297,54 @@ test("planBump: a new flavor stays unpinned until a person pins it; base never m
   // The bot can't un-pin base, and a flavors.json without a base digest is refused.
   const noBase = await planBump({ ...TEXTS, flavors: TEXTS.flavors.replace(`"digest": "${cur["sdrr-base"]}"`, '"digest": null') }, INPUTS, NEW);
   assert.ok(!noBase.ok && /sdrr-base has no digest pinned/.test(noBase.error), noBase.ok ? "accepted" : noBase.error);
+});
+
+test("planBump: the unpinned cache mirror image stays null until a person pins it, then moves like the others (negative cases)", async () => {
+  // Only its "new" digest: nothing to move, no PR, and catalog.ts untouched.
+  const only = await planBump(TEXTS, INPUTS, { ...currentDigests(), "sdrr-cache-mirror": fake(13) });
+  assert.ok(only.ok && !only.value.changed, only.ok ? "changed" : only.error);
+  // A person pins it (catalog.ts, the 6.3 table and loop); the bot then moves it.
+  const cur = currentPins();
+  const d = fake(14);
+  const pinned: PinTexts = {
+    ...TEXTS,
+    catalog: TEXTS.catalog.replace(`  "sdrr-cache-mirror": null,`, `  "sdrr-cache-mirror": "${d}",`),
+    checklist: TEXTS.checklist
+      .replace(`| \`sdrr-verdaccio\` | \`${cur["sdrr-verdaccio"]}\` |`, `| \`sdrr-verdaccio\` | \`${cur["sdrr-verdaccio"]}\` |\n| \`sdrr-cache-mirror\` | \`${d}\` |`)
+      .replace(`  sdrr-verdaccio@${cur["sdrr-verdaccio"]} \\\n`, `  sdrr-verdaccio@${cur["sdrr-verdaccio"]} \\\n  sdrr-cache-mirror@${d} \\\n`),
+  };
+  assert.notEqual(pinned.catalog, TEXTS.catalog);
+  assert.notEqual(pinned.checklist, TEXTS.checklist, "the hand pin reached the 6.3 table and loop");
+  const r = await planBump(pinned, INPUTS, NEW);
+  assert.ok(r.ok && r.value.changed, r.ok ? "" : r.error);
+  if (!r.ok) return;
+  assert.ok(r.value.rows.some((x) => x.image === "sdrr-cache-mirror" && x.from === d && x.to === NEW["sdrr-cache-mirror"]));
+  assert.ok(r.value.texts.catalog.includes(`  "sdrr-cache-mirror": "${NEW["sdrr-cache-mirror"]}",`));
+  assert.ok(r.value.texts.checklist.includes(`  sdrr-cache-mirror@${NEW["sdrr-cache-mirror"]} \\\n`));
+  assert.ok(!r.value.unpinned.some((u) => u.image === "sdrr-cache-mirror"));
+  // A half-done hand pin (catalog.ts pinned, the 6.3 loop not) is refused before anything moves.
+  const half = await planBump({ ...pinned, checklist: TEXTS.checklist }, INPUTS, NEW);
+  assert.ok(!half.ok && /cosign loop doesn't name the current pins/.test(half.error), half.ok ? "accepted" : half.error);
+  // Once pinned, a missing cache_mirror output refuses the whole set (its leg must publish).
+  const { cache_mirror: _c, ...noCache } = JSON.parse(outputs(NEW)) as Record<string, string>;
+  const missing = parseDigests(JSON.stringify(noCache));
+  assert.ok(!missing.ok && /partial set, missing cache_mirror/.test(missing.error), missing.ok ? "accepted" : missing.error);
+});
+
+test("CLI: a publish run without a cache mirror digest still pins the others while it's unpinned, and writes no cache mirror pin", async () => {
+  const dir = tempRoot();
+  try {
+    const { cache_mirror: _c, ...noCache } = JSON.parse(outputs(NEW)) as Record<string, string>;
+    writeFileSync(join(dir, "digests.json"), JSON.stringify({ ...noCache, cache_mirror: "" }));
+    const out: string[] = [], err: string[] = [];
+    const io = { out: (s: string) => { out.push(s); }, err: (s: string) => { err.push(s); } };
+    const args = ["digests", "--digests", join(dir, "digests.json"), "--run-url", RUN_URL, "--sha", SHA, "--body", join(dir, "body.md")];
+    assert.equal(await main(args, io, dir), 0, err.join(""));
+    assert.deepEqual(out, ["changed\n"]);
+    assert.doesNotMatch(readFileSync(join(dir, "body.md"), "utf8"), /sdrr-cache-mirror/);
+    const cat = catalogPins(readFileSync(join(dir, PIN_FILES.catalog), "utf8"));
+    assert.ok(cat.ok && cat.value["sdrr-cache-mirror"] === null && cat.value["sdrr-verdaccio"] === NEW["sdrr-verdaccio"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("CLI: writes every pin file and the PR body, prints changed; then no change", async () => {
@@ -347,6 +407,14 @@ test("images.yml: the publish matrix builds exactly PUBLISHED_IMAGES, each leg s
   }
   assert.match(publish, /cosign sign --yes "\$\{IMAGE\}@\$\{DIGEST\}"\n\s+echo "\$\{KEY\}=\$\{DIGEST\}" >> "\$GITHUB_OUTPUT"/, "the output is set only after cosign sign succeeded");
   assert.match(wf, /DIGESTS: \$\{\{ toJSON\(needs\.publish\.outputs\) \}\}/);
+  // Every image not pinned yet has a leg that may fail alone (it can't hold back the pinned images).
+  const coe = /^ {4}continue-on-error: \$\{\{ (.+) \}\}$/m.exec(publish)?.[1] ?? "";
+  const mayFail = [...coe.matchAll(/matrix\.key == '([a-z_]+)'/g)].map((m) => m[1]!);
+  assert.equal(coe, mayFail.map((k) => `matrix.key == '${k}'`).join(" || "), "only plain key comparisons");
+  const unpinned = PUBLISHED_IMAGES.filter((i) => currentPins()[i] === null).map(outputKey);
+  assert.deepEqual(unpinned, ["wp", "cache_mirror"]);
+  for (const k of unpinned) assert.ok(mayFail.includes(k), `${k}: an unpinned image's leg must be continue-on-error`);
+  assert.ok(!mayFail.includes("base"), "base, every job's default, never fails alone");
 });
 
 test("end to end against fakes: the real bump's patch passes open-pin-pr.sh's value-only check and is pushed to the bot branch", async () => {
@@ -377,7 +445,11 @@ test("end to end against fakes: the real bump's patch passes open-pin-pr.sh's va
     writeFileSync(digests, outputs(NEW));
     assert.equal(await main(["digests", "--digests", digests, "--run-url", RUN_URL, "--sha", SHA, "--body", body], io, dir), 0);
     const patch = join(dir, "..", `${dir.split("/").pop()}.patch`);
-    writeFileSync(patch, git("diff", "--binary") + "\n");
+    // Untrimmed, like the workflow's `git diff --binary`: trimming would cut a
+    // hunk's trailing blank context line (" ") and corrupt the patch.
+    const diff = spawnSync("git", ["diff", "--binary"], { cwd: dir, encoding: "utf8", env: { ...process.env, ...GIT_ENV } });
+    assert.equal(diff.status, 0, diff.stderr);
+    writeFileSync(patch, diff.stdout);
     git("checkout", "-q", "--", ".");
     // A fake gh that accepts everything.
     mkdirSync(join(dir, "bin"));

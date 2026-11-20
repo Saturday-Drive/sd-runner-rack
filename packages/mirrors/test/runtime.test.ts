@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NETWORK } from "@sdrr/shared";
 import {
-  DEFAULT_NETWORK, PROXPI_IMAGE, mirrorCatalog, mirrorRunArgs, proxpiEnv, unboundConfig,
+  DEFAULT_NETWORK, PROXPI_IMAGE, cacheMirrorConfig, mirrorCatalog, mirrorRunArgs, proxpiEnv, unboundConfig,
   verdaccioConfig, type MirrorSpec, type NetworkPlan,
 } from "../src/index.ts";
 
@@ -33,6 +33,8 @@ const UNBOUND_LOCAL = "sdrr-unbound:dev";
 /** Ours (images/mirrors/verdaccio.Dockerfile): upstream, pinned, as uid 61024. */
 const VERDACCIO = "sdrr-verdaccio:dev";
 const PROXPI = `epicwink/proxpi@${PROXPI_IMAGE.digest}`;
+/** Ours (images/mirrors/cache-mirror.Dockerfile): the GitHub cache mirror, built from the repo root. */
+const CACHE_MIRROR = "sdrr-cache-mirror:dev";
 
 // A test-only plan on its own subnet, so it can't clash with a real sdrr-svc.
 const SUFFIX = `${process.pid}`;
@@ -64,8 +66,8 @@ after(() => {
 });
 
 /** mirrorRunArgs, with only the documented local substitutions. */
-function startMirror(m: MirrorSpec, configText: string, localImage: string, opts: { ip?: string; tag?: string } = {}): string {
-  ensureNet();
+function startMirror(m: MirrorSpec, configText: string, localImage: string, opts: { ip?: string; tag?: string; net?: string } = {}): string {
+  if (!opts.net) ensureNet();
   const tag = opts.tag ?? m.name;
   const cfg = join(dir, `${tag}.conf`);
   writeFileSync(cfg, configText, { mode: 0o644 });
@@ -76,7 +78,7 @@ function startMirror(m: MirrorSpec, configText: string, localImage: string, opts
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--runtime" || a === "--restart") { i++; continue; } // documented local substitutions
-    if (a === "--network") { out.push(a, NET_NAME); i++; continue; }
+    if (a === "--network") { out.push(a, opts.net ?? NET_NAME); i++; continue; }
     if (a === "--name") { out.push(a, name); i++; continue; }
     if (a.startsWith("type=volume,src=")) { out.push(a.replace(/src=[^,]+/, `src=${name}-data`)); continue; }
     if (a.includes("@sha256:")) { out.push(localImage); continue; }
@@ -336,6 +338,95 @@ test("proxpi: starts non-root on a read-only root and answers on its port", { sk
   assert.deepEqual(inspect.HostConfig.Dns, [...NETWORK.upstreamResolvers], "resolves only through the pinned public resolvers, never the host's");
   assert.equal(inspect.HostConfig.ReadonlyRootfs, true);
   assert.deepEqual(inspect.HostConfig.CapDrop, ["ALL"]);
+});
+
+/**
+ * The GitHub cache mirror's container, on its own plan (CACHE_NET) and its
+ * own throwaway `--internal` network spanning both of that plan's subnets
+ * (10.213.122.0/23): a client at 10.213.122.x stands in for a job on sdrr0
+ * (on the rack the host routes sdrr0 to sdrr-svc; here they share one
+ * bridge), one at 10.213.123.x for another mirror. GitHub can't be reached here, so an authorized download
+ * can't be shown for real (the unit tests do that against a fake GitHub);
+ * what this proves is the container: hardened, its own uid, listening on its
+ * sdrr-svc address only, answering jobs only, refusing a bad config.
+ */
+test("cache mirror: hardened as 61023, listens on its sdrr-svc address only, answers jobs only, refuses a bad config", { skip: !haveImage(CACHE_MIRROR) && "sdrr-cache-mirror:dev not built" }, () => {
+  const net = `sdrr-m5-cachenet-${SUFFIX}`;
+  docker(["network", "rm", net]);
+  const made = docker(["network", "create", "--internal", "--subnet", "10.213.122.0/23", net]);
+  assert.equal(made.status, 0, made.stderr);
+  try {
+    const cache = byName().cache!;
+    const CACHE_NET: NetworkPlan = { ...NET, jobSubnet: "10.213.122.0/24", serviceSubnet: "10.213.123.0/24", dnsIp: "10.213.123.53", ips: { ...NET.ips, dns: "10.213.123.53", cache: "10.213.123.13" } };
+    const config = cacheMirrorConfig({ ...cache, ip: CACHE_NET.ips.cache }, true, CACHE_NET);
+    const ip = CACHE_NET.ips.cache;
+    const name = startMirror(cache, config, CACHE_MIRROR, { net, ip });
+    const logs = () => { const l = docker(["logs", name]); return l.stdout + l.stderr; };
+    assert.ok(waitFor(() => logs().includes(`cache mirror listening on ${ip}:8088 (enabled`)), `never started:\n${logs()}`);
+
+    /** One request from a client container at `from` (bodyJs: a JS expression for the body): [status, body]. */
+    const TOKEN = "Bearer job-token-runtime-SECRET";
+    const call = (from: string, method: string, path: string, bodyJs = '""'): [number, string] => {
+      const code = `fetch(${JSON.stringify(`http://${ip}:8088${path}`)},{method:${JSON.stringify(method)},headers:{authorization:${JSON.stringify(TOKEN)},"content-type":"application/json"}${method === "GET" ? "" : `,body:${bodyJs}`}}).then(async r=>console.log("status="+r.status+" "+(await r.text()).slice(0,200)),e=>console.log("status=0 "+e))`;
+      const r = docker(["run", "--rm", "--pull", "never", "--network", net, "--ip", from, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "61000:61000", CACHE_MIRROR, "node", "-e", code], 90_000);
+      const m = /status=(\d+) ?([\s\S]*)/.exec(r.stdout);
+      return [Number(m?.[1] ?? -1), m?.[2]?.trim() ?? r.stdout + r.stderr];
+    };
+    const JOB = "10.213.122.50", OTHER_MIRROR = "10.213.123.60";
+    const lookup = "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL";
+
+    // A job: the lookup is forwarded, and with no route to GitHub it fails as 502 (never a local answer).
+    const [ls, lb] = call(JOB, "POST", lookup, JSON.stringify('{"key":"deps-1","version":"v1"}'));
+    assert.equal(ls, 502, lb);
+    assert.match(lb, /upstream failed/);
+    // A guessed grant, an unknown path, an oversized body.
+    assert.equal(call(JOB, "GET", `/sdrr-blob/${"0".repeat(32)}`)[0], 403);
+    assert.equal(call(JOB, "GET", "/anything")[0], 404);
+    assert.equal(call(JOB, "POST", lookup, '"x".repeat(1024 * 1024 + 1)')[0], 413);
+    // Anyone outside the job subnet (another mirror's address) is refused before anything else.
+    const [os, ob] = call(OTHER_MIRROR, "POST", lookup, JSON.stringify('{"key":"deps-1"}'));
+    assert.equal(os, 403, ob);
+    assert.match(ob, /not a rack job/);
+
+    // Hardened like every mirror (C7), as its own uid above the host account range.
+    const inspect = JSON.parse(docker(["inspect", name]).stdout)[0];
+    assert.equal(inspect.Config.User, "61023:61023");
+    assert.equal(inspect.HostConfig.ReadonlyRootfs, true);
+    assert.deepEqual(inspect.HostConfig.CapDrop, ["ALL"]);
+    assert.ok(inspect.HostConfig.SecurityOpt.includes("no-new-privileges"));
+    assert.deepEqual(inspect.HostConfig.Dns, [...NETWORK.upstreamResolvers], "resolves only through the pinned public resolvers");
+    assert.equal(inspect.HostConfig.PortBindings && Object.keys(inspect.HostConfig.PortBindings).length, 0);
+    const own = docker(["exec", name, "sh", "-c", [
+      "id -u", "stat -c %u /data", "touch /data/probe && echo writable && rm /data/probe",
+      "touch /opt/sdrr/cache-mirror/x 2>/dev/null || echo code-ro", "touch /x 2>/dev/null || echo root-ro",
+      "stat -c %u:%a /usr/local/bin/node", "ls /data",
+    ].join("; ")]);
+    assert.equal(own.stdout.trim(), "61023\n61023\nwritable\ncode-ro\nroot-ro\n0:755\nobjects\ntmp", own.stdout + own.stderr);
+    // Listening on its sdrr-svc address only: loopback inside its own namespace gets nothing.
+    const lo = docker(["exec", name, "node", "-e", `require("node:net").connect(8088,"127.0.0.1").on("connect",()=>{console.log("open");process.exit(0)}).on("error",e=>{console.log(e.code);process.exit(0)})`]);
+    assert.equal(lo.stdout.trim(), "ECONNREFUSED", lo.stdout + lo.stderr);
+    // Nothing stored from failed lookups, and no token or request in the log (C8).
+    assert.equal(docker(["exec", name, "sh", "-c", "find /data -type f | wc -l"]).stdout.trim(), "0");
+    assert.doesNotMatch(logs(), /SECRET|job-token|deps-1|sdrr-blob|10\.213\.122\.50/);
+
+    // A config that names another upstream: the process refuses to start (fail closed).
+    const bad = join(dir, "cache-bad.json");
+    writeFileSync(bad, config.replace("results-receiver.actions.githubusercontent.com", "evil.example"), { mode: 0o644 });
+    const refused = docker(["run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+      "--user", "61023:61023", "--tmpfs", "/data:rw,size=1m,uid=61023,gid=61023", "-v", `${bad}:/etc/sdrr/cache-mirror.json:ro`, CACHE_MIRROR]);
+    assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+    assert.match(refused.stderr, /config refused: resultsHost must be results-receiver\.actions\.githubusercontent\.com/);
+    // Positive control: the generated config starts in the same command line (and, with no such address here, fails only at listen).
+    const goodCfg = join(dir, "cache-good.json");
+    writeFileSync(goodCfg, config, { mode: 0o644 });
+    const good = docker(["run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+      "--user", "61023:61023", "--tmpfs", "/data:rw,size=1m,uid=61023,gid=61023", "-v", `${goodCfg}:/etc/sdrr/cache-mirror.json:ro`, CACHE_MIRROR]);
+    assert.equal(good.status, 1);
+    assert.match(good.stderr, /EADDRNOTAVAIL/, "the config passed; only the missing address stopped it");
+  } finally {
+    for (const c of started.filter((s) => s.includes("-cache-"))) docker(["rm", "-f", c]);
+    docker(["network", "rm", net]);
+  }
 });
 
 test("the default plan and the test plan agree on everything but addresses", () => {
