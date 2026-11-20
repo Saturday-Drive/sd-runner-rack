@@ -188,6 +188,7 @@ const FORBIDDEN_REASON: ReadonlyMap<string, string> = new Map([
   ["--use-api-socket", "hands the job the Docker API socket"],
   ["--cgroup-parent", "moves the job out of the engine's cgroup limits"],
   ["--oom-kill-disable", "lets a job exhaust host memory"],
+  ["--oom-score-adj", "would let a job outrank the agent and the DNS cache when the host runs out of memory"],
   ["--env-file", "env files could carry secrets or unchecked variables"],
   ["--volume", "mounts are checked only in the -v spelling jobContainerArgs uses"],
   ["--mount", "host mounts"], ["--tmpfs", "RAM-backed scratch (scratch must be on the SSD)"], ["--volumes-from", "another container's mounts"],

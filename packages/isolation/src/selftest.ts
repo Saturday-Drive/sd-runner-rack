@@ -124,7 +124,7 @@ export function requiredChecks(input: SelftestInput): string[] {
   // The host's own addresses are ALWAYS required, whatever the input lists (G2).
   const names = [...new Set([...input.tcp_targets.map((t) => `tcp:${t.name}`), "tcp:sandbox_gateway", "tcp:host_lan_ip"])];
   if (full) names.push("discovery:mdns", "discovery:ssdp", "discovery:llmnr", "discovery:netbios", "ping_sweep", "traceroute", "ipv6_public_tcp");
-  names.push("arp_table", "process_list", "interfaces", "ipv6_addresses", "kernel_identity", "github_reachable");
+  names.push("arp_table", "process_list", "interfaces", "ipv6_addresses", "kernel_identity", "dns_rack_cache", "github_reachable");
   for (const n of input.lan_names) names.push(`dns_lan_name:${n}`);
   for (const n of input.container_names) names.push(`dns_container_name:${n}`);
   for (const r of input.blocked_resolvers) names.push(`dns_other_resolver:${r}`, `dns_other_resolver_tcp53:${r}`, `dns_other_resolver_tcp853:${r}`);

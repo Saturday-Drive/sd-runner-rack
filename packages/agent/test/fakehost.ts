@@ -17,8 +17,11 @@ import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtu
 import { FOREIGN_FORWARD_DROP } from "../../isolation/src/ruleset.ts";
 import type { Call } from "./helpers.ts";
 import { fakeExec } from "./helpers.ts";
+import { DEFAULT_NETWORK, mirrorCatalog } from "../../mirrors/src/index.ts";
 
 export const BASE_IMAGE = `ghcr.io/saturday-drive/sdrr-base@sha256:${"b".repeat(64)}`;
+/** The pinned mirror images (as `docker run` names them): present by default, as after enroll pulled them (#25). */
+export const MIRROR_IMAGES = mirrorCatalog(DEFAULT_NETWORK).filter((m) => m.image.digest).map((m) => `${m.image.ref.replace(/:[^/]*$/, "")}@${m.image.digest}`);
 export const NODE_IMAGE = `ghcr.io/saturday-drive/sdrr-node@sha256:${"c".repeat(64)}`;
 
 export interface HostKnobs {
@@ -80,7 +83,7 @@ export const isolatedIO = (over: Partial<IO> = {}): IO => ({
   udp: async () => ({ sent: true, replies: [] }),
   ping: async () => ({ available: true, replies: [], errors: 0 }),
   tracepath: () => ({ ok: true, stdout: " 1:  10.213.0.1  0.1ms\n" }),
-  lookup: async () => { throw new Error("ENOTFOUND"); },
+  lookup: async (n) => { if (n === "api.github.com") return ["140.82.112.6"]; throw new Error("ENOTFOUND"); }, // only the public control resolves (the rack DNS cache)
   fetchStatus: async (u) => (u.includes("api.github.com") ? 200 : 403),
   readFile: (p) => {
     if (p === "/proc/net/arp") return "IP address HW type Flags HW address Mask Device\n10.213.0.1 0x1 0x2 02:42:0a:d5:00:01 * eth0\n";
@@ -108,7 +111,7 @@ export function fakeHost(k: HostKnobs = {}) {
   const containers = new Map<string, string[]>(); // name -> run args
   const killed: string[] = [];
   const alive = new Set<string>(); // containers `docker ps -a` would list
-  const present = new Set(k.presentImages ?? [BASE_IMAGE, NODE_IMAGE]);
+  const present = new Set(k.presentImages ?? [BASE_IMAGE, NODE_IMAGE, ...MIRROR_IMAGES]);
   // What `nft list table inet sdrr` shows: the capture, with or without the
   // foreign-forward drop as the last loaded ruleset said (null = nothing loaded yet: the capture).
   let loadedInet: string | null = null;
@@ -158,6 +161,15 @@ export function fakeHost(k: HostKnobs = {}) {
       const names = [...alive].filter((n) => (exact ? n === exact : n.startsWith("sdrr-job-")));
       return { stdout: names.map((n) => `${n}\n`).join("") };
     }
+    if (a[0] === "container" && a[1] === "inspect") {
+      // Mirrors (#25): "<running> <sdrr.spec label>", as the agent's runningSpec asks.
+      const name = a[a.length - 1]!;
+      const args = containers.get(name);
+      if (!args || !alive.has(name)) return { code: 1, stderr: `Error: No such container: ${name}` };
+      const label = args.find((x) => x.startsWith("sdrr.spec="))?.slice("sdrr.spec=".length) ?? "<no value>";
+      return { stdout: `true ${label}\n` };
+    }
+    if (a[0] === "pull" && MIRROR_IMAGES.includes(a[a.length - 1]!)) { present.add(a[a.length - 1]!); return {}; } // job images: the tests decide
     if (a[0] === "kill" || a[0] === "pull") {
       if (a[0] === "kill") killed.push(a[1]!);
       return {};

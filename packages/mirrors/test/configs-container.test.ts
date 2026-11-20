@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { DNS_OOM_SCORE_ADJ } from "../src/container.ts";
 import { BLOCKED_IPV4, NETWORK } from "@sdrr/shared";
 import {
   DEFAULT_NETWORK, ORG_NPM_SCOPE, PRIVATE_V6, SANDBOX_RUNTIMES, aptCacherNgConfig, cacheMirrorConfig, containerName,
@@ -186,4 +187,16 @@ test("purge: missing containers are fine, a failed wipe or start is reported", a
   assert.ok(bad.failed.every((f) => f.step.kind === "rm-volume"));
   const startFail = await runPurge(plan, async (a) => (a[0] === "run" ? { code: 125, stderr: "No such container (weird)" } : { code: 0, stderr: "" }));
   assert.equal(startFail.ok, false, "a failed start is never excused, whatever it says");
+});
+
+test("#25: only the DNS cache gets a negative OOM score (-500, like the agent and the rack engine); no other mirror does", () => {
+  for (const m of Object.values(byName())) {
+    const a = mirrorRunArgs(published(m), opts({ configHostPath: `/var/lib/sdrr/mirrors/${m.name}/conf` }));
+    const i = a.indexOf("--oom-score-adj");
+    if (m.name === "dns") {
+      assert.equal(a[i + 1], "-500");
+      assert.equal(DNS_OOM_SCORE_ADJ, -500);
+      assert.ok(i < a.indexOf(a.find((x) => x.includes("@sha256:"))!), "a flag, before the image");
+    } else assert.equal(i, -1, `${m.name} keeps the default score`);
+  }
 });

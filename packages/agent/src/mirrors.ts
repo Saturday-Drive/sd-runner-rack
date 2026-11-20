@@ -44,12 +44,14 @@
  * be the stronger layer: CACHING.md lists it as a follow-up.
  */
 
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { posix } from "node:path";
 import { NETWORK, PATHS, memoryTier } from "@sdrr/shared";
 import { DOCKER_RUNTIME_NAME, printable, type RackRuntime } from "@sdrr/isolation";
 import {
-  AGENT_ENFORCED_QUOTAS, containerName, jobEnvOverrides, notRunnable, purgePlan, runPurge, volumeName,
-  type MirrorRunOptions, type MirrorSpec,
+  AGENT_ENFORCED_QUOTAS, containerName, jobEnvOverrides, mirrorRunArgs, notRunnable, purgePlan, renderConfig, runPurge, volumeName,
+  type MirrorRunOptions, type MirrorSpec, type NetworkPlan,
 } from "@sdrr/mirrors";
 import type { Docker } from "./docker.ts";
 import type { Exec } from "./sys.ts";
@@ -85,7 +87,42 @@ export interface MirrorDeps {
    * caller can't forget it (fail closed). A throw counts as "no".
    */
   rulesOk: () => Promise<{ ok: boolean; problems: string[] }>;
+  /** The sdrr-svc plan the configs are rendered for (the published rack's network: config/publish-rack.ts). */
+  net: NetworkPlan;
+  /** Where ensure() reads and writes each mirror's generated config. */
+  files: MirrorFiles;
 }
+
+/** The mirror config files, under /var/lib/sdrr/mirrors (removed with /var/lib/sdrr by `sdrr remove`). */
+export interface MirrorFiles {
+  /** The file's content, or null when it's missing. */
+  read(path: string): string | null;
+  /**
+   * Write it atomically (temp file + rename), root-owned and mode 0644 (the
+   * mirror runs as a non-root uid and only reads it), parents 0755.
+   */
+  write(path: string, content: string): void;
+}
+
+export const realMirrorFiles: MirrorFiles = {
+  read(path) {
+    try { return readFileSync(path, "utf8"); } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw e;
+    }
+  },
+  write(path, content) {
+    const dir = posix.dirname(path);
+    mkdirSync(dir, { recursive: true, mode: 0o755 });
+    // mkdir's mode is masked by the agent's UMask=0077: set it (the mirror's own dir and mirrors/).
+    chmodSync(dir, 0o755);
+    chmodSync(posix.dirname(dir), 0o755);
+    const tmp = `${path}.tmp-${process.pid}`;
+    writeFileSync(tmp, content, { mode: 0o644 });
+    chmodSync(tmp, 0o644); // the agent's UMask=0077 would otherwise make it unreadable to the mirror
+    try { renameSync(tmp, path); } catch (e) { rmSync(tmp, { force: true }); throw e; } // never leave the temp file behind
+  },
+};
 
 const GiB = 2 ** 30;
 const gib = (n: number) => `${(n / GiB).toFixed(1)} GiB`;
@@ -126,6 +163,29 @@ export async function stopMirror(d: MirrorDeps, m: MirrorSpec): Promise<boolean>
   if (stop.code === 0 || /no such container/i.test(stop.stderr)) return true;
   const rm = await d.docker.raw(["rm", "-f", name], 60_000);
   return rm.code === 0 || /no such container/i.test(rm.stderr);
+}
+
+/** The container label that records which spec a mirror was started from. */
+export const SPEC_LABEL = "sdrr.spec";
+
+/** sha256 of a mirror's exact docker args (image digest and hardening included) and its config. */
+export function mirrorSpecHash(args: readonly string[], config: string): string {
+  return createHash("sha256").update(JSON.stringify([args, config])).digest("hex");
+}
+
+/** The spec label of the mirror's container if it is RUNNING, else null (an error counts as not running). */
+export async function runningSpec(d: MirrorDeps, m: MirrorSpec): Promise<string | null> {
+  try {
+    const r = await d.docker.raw(["container", "inspect", "--format", `{{.State.Running}} {{index .Config.Labels "${SPEC_LABEL}"}}`, containerName(m)], 30_000);
+    const x = /^true ([0-9a-f]{64})$/.exec(r.stdout.trim());
+    return r.code === 0 && x ? x[1]! : null;
+  } catch { return null; }
+}
+
+/** The pinned image is present locally under exactly that digest. */
+async function imagePresent(d: MirrorDeps, image: string): Promise<boolean> {
+  const digests = await d.docker.repoDigests(image);
+  return digests.includes(image);
 }
 
 /** True only when the engine says the mirror's container is running (anything else, an error included, is false). */
@@ -184,6 +244,8 @@ export class MirrorManager {
   readonly catalog: readonly MirrorSpec[];
   /** Mirrors the watchdog stopped: name -> why. */
   readonly stopped = new Map<string, string>();
+  /** Mirrors ensure() couldn't start: name -> why. Retried by every ensure(); jobs go upstream meanwhile. */
+  readonly startFailed = new Map<string, string>();
 
   constructor(d: MirrorDeps, catalog: readonly MirrorSpec[]) {
     this.d = d;
@@ -194,9 +256,121 @@ export class MirrorManager {
     return this.d.options(m).enabled ?? m.enabledByDefault;
   }
 
-  /** Runnable per the catalog (pinned, enabled, quota enforced) and not stopped by the watchdog. */
+  /** Runnable per the catalog (pinned, enabled, quota enforced), not stopped by the watchdog, and started. */
   isUp(m: MirrorSpec): boolean {
-    return notRunnable(m, this.enabled(m)) === null && !this.stopped.has(m.name);
+    return notRunnable(m, this.enabled(m)) === null && !this.stopped.has(m.name) && !this.startFailed.has(m.name);
+  }
+
+  /** ensure() and the quota watchdog never act on a mirror at the same time (one chain). */
+  private chain: Promise<unknown> = Promise.resolve();
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(fn, fn);
+    this.chain = run.catch(() => undefined);
+    return run;
+  }
+  /**
+   * Whether a quota round has measured the "agent"-evicted mirrors since
+   * start-up. Its stops live in memory only, so until then ensure() starts
+   * none of them: a mirror the watchdog stopped before a restart must not
+   * come back on its over-quota volume.
+   */
+  private quotaRoundDone = false;
+  /** Mirror images being pulled in the background (the ref). */
+  readonly pulling = new Set<string>();
+
+  /**
+   * Make every mirror that may run exist and run on its current spec
+   * (issue #25: nothing else creates them after enroll, and `docker run`
+   * refuses a missing bind-mounted config). Called by every preflight, and
+   * by enroll / `isolate --test` for the DNS cache, always AFTER the
+   * isolation rules (and, in preflight, the engine) are verified.
+   *
+   * - The config file is (re)written when missing or different.
+   * - A running container is kept only if it was started from exactly this
+   *   spec (`sdrr.spec`: a hash of its docker args, image digest included,
+   *   and its config). Anything else (a pin bump, a hardening change, a new
+   *   config, an exited container) gets a fresh container; the data volume,
+   *   the cache, is kept.
+   * - Mirrors the quota watchdog stopped stay stopped (until a purge).
+   * - A missing image is pulled in the background (never inside preflight);
+   *   with `pullNow` (enroll, isolate --test: a person is waiting anyway) it
+   *   is pulled first.
+   *
+   * Returns the problems that must stop jobs: only the DNS cache's. It is
+   * the only resolver a job may use (THREAT-MODEL rule 4), so without it no
+   * job may start. A package mirror that isn't running is only noted
+   * (startFailed, so isUp is false): jobs then use the public registry
+   * (C9 still checked), and the next ensure() tries again.
+   */
+  ensure(o: { pullNow?: boolean; only?: ReadonlySet<string> } = {}): Promise<string[]> {
+    return this.serial(() => this.ensureNow(o));
+  }
+
+  private async ensureNow(opt: { pullNow?: boolean; only?: ReadonlySet<string> }): Promise<string[]> {
+    const problems: string[] = [];
+    for (const m of this.catalog) {
+      if (opt.only && !opt.only.has(m.name)) continue;
+      const o = this.d.options(m);
+      const notOk = notRunnable(m, o.enabled ?? m.enabledByDefault);
+      if (notOk !== null) {
+        if (m.name === "dns") problems.push(`the rack DNS cache may not run here: ${notOk}`);
+        continue;
+      }
+      if (this.stopped.has(m.name)) continue;
+      if (m.eviction === "agent" && !this.quotaRoundDone) {
+        this.startFailed.set(m.name, "waiting for the first quota round"); // not up yet: jobs go upstream
+        continue;
+      }
+      const why = await this.ensureOne(m, o, opt.pullNow === true);
+      if (why === null) {
+        if (this.startFailed.delete(m.name)) this.d.log(`mirror ${m.name}: running`);
+        continue;
+      }
+      if (this.startFailed.get(m.name) !== why) this.d.log(`mirror ${m.name}: ${why}`);
+      this.startFailed.set(m.name, why);
+      if (m.name === "dns") problems.push(`the rack DNS cache isn't running: ${why}`);
+    }
+    return problems;
+  }
+
+  /** null when the mirror runs on its current spec, else why not. */
+  private async ensureOne(m: MirrorSpec, o: MirrorRunOptions, pullNow: boolean): Promise<string | null> {
+    let config: string;
+    try {
+      config = renderConfig(m, this.d.net, [...this.catalog]);
+      if (this.d.files.read(o.configHostPath) !== config) this.d.files.write(o.configHostPath, config);
+    } catch (e) {
+      return `couldn't write its config ${o.configHostPath}: ${printable(String((e as Error).message ?? e), 200)}`;
+    }
+    let args: string[];
+    try { args = mirrorRunArgs(m, o); } catch (e) { return `refused to start it: ${printable(String((e as Error).message ?? e), 200)}`; }
+    const spec = mirrorSpecHash(args, config);
+    if ((await runningSpec(this.d, m)) === spec) return null;
+    const image = args.find((a) => /@sha256:[0-9a-f]{64}$/.test(a));
+    if (!image) return "refused to start it: no image pinned by digest in its arguments";
+    if (!(await imagePresent(this.d, image))) {
+      if (!pullNow) {
+        this.pullInBackground(image);
+        return `its image is being pulled in the background (${image})`;
+      }
+      try { await this.d.docker.pull(image); } catch (e) { return `couldn't pull its image ${image}: ${printable(String((e as Error).message ?? e), 200)}`; }
+    }
+    // Any old container (exited, or on an older spec) goes; its volume stays.
+    await this.d.docker.raw(["rm", "-f", containerName(m)], 60_000);
+    const r = await this.d.docker.raw(["run", "-d", "--label", `${SPEC_LABEL}=${spec}`, ...args.slice(2)], 300_000);
+    if (r.code !== 0) return `couldn't start it: ${printable(r.stderr.trim(), 300)}`;
+    this.d.log(`mirror ${m.name}: started (spec ${spec.slice(0, 12)})`);
+    return null;
+  }
+
+  private pullInBackground(image: string): void {
+    if (this.pulling.has(image)) return;
+    this.pulling.add(image);
+    this.d.log(`mirror image ${image}: pulling in the background`);
+    void this.d.docker.pull(image)
+      .then(() => this.d.log(`mirror image ${image}: pulled`))
+      .catch((e) => this.d.log(`mirror image ${image}: pull failed: ${printable(String((e as Error).message ?? e), 200)}`))
+      .finally(() => this.pulling.delete(image));
   }
 
   /** The `-e KEY=value` registry overrides for a job container started now. */
@@ -218,7 +392,15 @@ export class MirrorManager {
    * points upstream. A stopped mirror counts as up again only once a round
    * finds it under quota AND its container running (restarted by a purge).
    */
-  async checkQuotas(): Promise<QuotaOutcome[]> {
+  checkQuotas(): Promise<QuotaOutcome[]> {
+    return this.serial(async () => {
+      const out = await this.checkQuotasNow();
+      this.quotaRoundDone = true;
+      return out;
+    });
+  }
+
+  private async checkQuotasNow(): Promise<QuotaOutcome[]> {
     const out: QuotaOutcome[] = [];
     // A mirror the options turn OFF (a low-memory machine) must not keep
     // running unwatched from before (containers restart unless-stopped):
@@ -257,11 +439,11 @@ export const SMALL_TIER_MIRRORS: ReadonlySet<string> = new Set(["dns"]);
  * watchdog doesn't watch it, and jobs get the public registries instead
  * (jobEnvOverrides; lockfile integrity still checked, CACHING C9).
  */
-export function mirrorOptions(runtime: RackRuntime, memTotalGib: number): (m: MirrorSpec) => MirrorRunOptions {
+export function mirrorOptions(runtime: RackRuntime, memTotalGib: number, stateDir: string = PATHS.stateDir): (m: MirrorSpec) => MirrorRunOptions {
   const small = memoryTier(Math.round(memTotalGib * 10) / 10) !== "standard";
   return (m) => ({
     runtime: DOCKER_RUNTIME_NAME[runtime],
-    configHostPath: `${PATHS.stateDir}/mirrors/${m.name}/${posix.basename(m.configPath)}`,
+    configHostPath: `${stateDir}/mirrors/${m.name}/${posix.basename(m.configPath)}`,
     resolvers: [...NETWORK.upstreamResolvers],
     ...(small && !SMALL_TIER_MIRRORS.has(m.name) ? { enabled: false } : {}),
   });

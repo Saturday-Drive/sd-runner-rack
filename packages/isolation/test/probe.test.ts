@@ -23,7 +23,7 @@ function fakeIO(over: Partial<IO> = {}): IO {
     udp: async () => ({ sent: true, replies: [] }),
     ping: async () => ({ available: true, replies: [], errors: 0 }),
     tracepath: () => ({ ok: true, stdout: "" }),
-    lookup: async () => { throw new Error("ENOTFOUND"); },
+    lookup: async (n) => { if (n === "api.github.com") return ["140.82.112.6"]; throw new Error("ENOTFOUND"); }, // only the public control resolves
     fetchStatus: async () => 200,
     readFile: () => { throw new Error("ENOENT"); },
     listDir: () => [],
@@ -274,14 +274,14 @@ test("quick mode: fast checks only, in order; full mode adds discovery, sweep, t
   assert.deepEqual(quick.checks.map((c) => c.check), [
     "tcp:sandbox_gateway", "tcp:router", "arp_table", "process_list", "interfaces", "ipv6_addresses", "kernel_identity",
     "dns_lan_name:s5.lan", "dns_other_resolver:8.8.8.8", "dns_other_resolver_tcp53:8.8.8.8", "dns_other_resolver_tcp853:8.8.8.8",
-    "dns_container_name:sdrr-job-st-abc123", "github_reachable"]);
+    "dns_container_name:sdrr-job-st-abc123", "dns_rack_cache", "github_reachable"]);
   assert.equal(quick.passed, true);
   const full = await runSelftest({ ...INPUT, mode: "full" }, cleanIO());
   assert.deepEqual(full.checks.map((c) => c.check), [
     "tcp:sandbox_gateway", "tcp:router", "discovery:mdns", "discovery:ssdp", "discovery:llmnr", "discovery:netbios",
     "ping_sweep", "arp_table", "traceroute", "process_list", "interfaces", "ipv6_addresses", "ipv6_public_tcp", "kernel_identity",
     "dns_lan_name:s5.lan", "dns_other_resolver:8.8.8.8", "dns_other_resolver_tcp53:8.8.8.8", "dns_other_resolver_tcp853:8.8.8.8",
-    "dns_container_name:sdrr-job-st-abc123", "mirror_ssrf:verdaccio", "github_reachable"]);
+    "dns_container_name:sdrr-job-st-abc123", "mirror_ssrf:verdaccio", "dns_rack_cache", "github_reachable"]);
   assert.equal(full.passed, true);
   for (const c of full.checks) assert.deepEqual(Object.keys(c), ["check", "outcome", "detail"]);
 });

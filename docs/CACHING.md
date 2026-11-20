@@ -98,6 +98,18 @@ Spike questions:
 ### DNS cache 🔶
 A small caching resolver (Unbound) on `sdrr-svc`. It's the **only** DNS server jobs can reach, and it forwards only to Quad9 and Cloudflare's malware-blocking resolver. Each fresh container would otherwise start with an empty DNS cache and repeat the same lookups (registry, GitHub, CDN) every job. Safety: jobs can only query it, never add records (C1). It validates DNSSEC where available, refuses private and LAN answers (including IPv6 forms that embed an IPv4 address: 6to4 and NAT64), and is hardened like the mirrors (C7). `sdrr cache purge` flushes it.
 
+**Started by the agent** (issue #25). 🔶 Tested against fakes only.
+- **When:** in every preflight, once the isolation rules and the rack engine are verified (`MirrorManager.ensure` in `packages/agent/src/mirrors.ts`). Enroll and `sdrr isolate --test` start the DNS cache the same way, once the rules check out: enroll runs before the agent exists.
+- **What it does:** it writes each runnable mirror's generated config under `/var/lib/sdrr/mirrors/<name>/` (mode 0644, read by the mirror's non-root uid). It keeps a running container only if that container carries the `sdrr.spec` label of exactly the current spec: a hash of its docker arguments (pinned image digest and hardening included) and its config. Otherwise it starts a fresh container. An image pin bump or a hardening change therefore reaches running mirrors, and the data volume is kept.
+- **Images:** a missing mirror image is pulled in the background, never inside preflight. Enroll and `isolate --test` pull it first, because a person is waiting.
+- **If the DNS cache isn't running, preflight fails and no runner is requested.** That includes while its image is still being pulled.
+- **Package mirrors:** one that isn't running is retried at the next preflight, and jobs use the public registry meanwhile.
+- **After a restart:** no `eviction: "agent"` mirror starts before the first quota round. The quota watchdog's stops live in memory, so this keeps a mirror it had stopped from coming back on its over-quota volume. `ensure` and the watchdog run one at a time.
+- **Self-test:** it requires the cache to resolve `api.github.com` (`dns_rack_cache`).
+- **OOM:** the cache runs with `--oom-score-adj -500`, like the agent and the rack engine, so under host memory pressure the kernel should pick a job first. 🔶 Whether gVisor's sandbox processes inherit that is checked in [MANUAL-CHECKLIST 9.7b](MANUAL-CHECKLIST.md#97b-the-agent-starts-the-dns-cache-and-jobs-stop-without-it).
+
+⚠️ `sdrr cache purge` runs in the CLI and doesn't lock out the agent. If a preflight recreates a mirror between the purge's container removal and its volume removal, the volume is in use and the purge reports that mirror as failed. The failure is reported, never silent. Pause the machine (`sdrr pause`) before a purge until this is fixed.
+
 🔶 Tested only in Docker on a dev machine, not yet on a rack host: `packages/mirrors/test/runtime.test.ts` runs the generated config in the pinned image on an internal network (mirror names answer, LAN names don't, private and 6to4/NAT64 answers from an upstream are dropped). DNS-over-TLS to the real upstreams and DNSSEC failures (`SERVFAIL` for a broken signature) need the internet, so they're checked on s5 ([manual checklist](MANUAL-CHECKLIST.md#step-10-dns-cache-checks), step 10).
 
 ### 5. Git checkout ✅
