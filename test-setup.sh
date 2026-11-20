@@ -8,6 +8,9 @@
 # refuse. Nothing touches the real system, needs root, or uses the network.
 # Run: bash test-setup.sh
 set -uo pipefail
+# setup.sh runs as root (umask 022); a desktop umask 002 makes every test dir
+# group-writable, which node_problem rightly refuses. Pin it (issue #20).
+umask 022
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ME="$(/usr/bin/id -u)" MYG="$(/usr/bin/id -g)"
@@ -52,6 +55,7 @@ mk_node_release() { # <signing key> -> prints the tarball sha256
 	cat >"$stage/node-$V-linux-x64/bin/node" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = --version ]; then echo v22.23.5; exit 0; fi
+if [ "${1:-}" = -p ]; then echo strip; exit 0; fi
 printf '%s\n' "$1" >>"$T_LOG/sdrr-src" # which index.ts ran: the snapshot's, never a clone's when root
 shift
 printf '%s\n' "$*" >>"$T_LOG/sdrr"
@@ -228,7 +232,7 @@ grep -q "purge -y --no-remove xz-utils" "$T_LOG/apt" && ok || bad "apt purge (ne
 
 # node_problem: what root must never run.
 R11="$(new_root nodeprob)"
-mk_fake_node() { mkdir -p "$(dirname "$1")"; printf '#!/bin/sh\necho %s\n' "$2" >"$1"; chmod 755 "$1"; }
+mk_fake_node() { mkdir -p "$(dirname "$1")"; printf '#!/bin/sh\nif [ "$1" = -p ]; then echo %s; else echo %s; fi\n' "${3-strip}" "$2" >"$1"; chmod 755 "$1"; }
 mk_fake_node "$R11/usr/bin/node" v20.11.0
 expect "too old" 0 "older than 22.18.0" "$R11" "node_problem $R11/usr/bin/node"
 mk_fake_node "$R11/usr/local/bin/node" v22.20.0; chmod 775 "$R11/usr/local/bin"
@@ -246,6 +250,19 @@ mk_fake_node "$R11/srv/a/lib/node/v22/bin/node" v22.20.0; chmod 777 "$R11/srv/a"
 ln -s "$R11/srv/a/lib/node/v22/bin/node" "$R11/usr/bin/viasrv"
 expect "writable grandparent" 0 "srv/a is writable by group or others" "$R11" "node_problem $R11/usr/bin/viasrv"
 expect "22.18.0 exactly is fine" 0 "^fine$" "$R11" "[ -z \"\$(node_problem $R11/opt/ok/bin/node)\" ] && echo fine"
+# No built-in TypeScript (Ubuntu's nodejs package, issue #20): refused even at a good version.
+mk_fake_node "$R11/opt/nots/bin/node" v22.22.1 false
+expect "no TypeScript support (Ubuntu's nodejs)" 0 "can't run TypeScript \(process.features.typescript is 'false'" "$R11" "node_problem $R11/opt/nots/bin/node"
+mk_fake_node "$R11/opt/tsundef/bin/node" v22.22.1 undefined
+expect "typescript feature missing" 0 "can't run TypeScript \(process.features.typescript is 'undefined'" "$R11" "node_problem $R11/opt/tsundef/bin/node"
+mk_fake_node "$R11/opt/tsx/bin/node" v23.6.0 transform
+expect "transform is fine" 0 "^fine$" "$R11" "[ -z \"\$(node_problem $R11/opt/tsx/bin/node)\" ] && echo fine"
+# find_node skips a /usr/bin/node without TypeScript and takes the pinned one.
+R11b="$(new_root nodets)"
+mk_fake_node "$R11b/usr/bin/node" v22.22.1 false
+expect "find_node: Ubuntu's nodejs alone is not enough" 0 "^none$" "$R11b" "find_node || echo none"
+mk_fake_node "$R11b/opt/sdrr/node/$V/bin/node" "$V"
+expect "find_node: skips it for the pinned Node" 0 "^$R11b/opt/sdrr/node/$V/bin/node$" "$R11b" "find_node && echo \$NODE"
 
 
 # ---------------------------------------------------------------- the clone must be yours alone (before root takes anything from it)

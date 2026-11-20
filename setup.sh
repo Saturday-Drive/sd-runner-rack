@@ -527,6 +527,15 @@ node_problem() {
 	[[ "$ver" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "$bin --version said '${ver:0:40}'"; return; }
 	version_ge "${BASH_REMATCH[1]}" "$NODE_MIN" || { echo "$bin is Node ${BASH_REMATCH[1]}, older than $NODE_MIN"; return; }
 	[ "${BASH_REMATCH[1]%%.*}" -ge 22 ] || { echo "$bin is too old"; return; }
+	# The CLI and agent are .ts run directly: Node's built-in type stripping.
+	# Ubuntu's nodejs package is built without it (issue #20), so the version
+	# alone isn't enough.
+	local ts
+	ts="$("$bin" -p 'process.features.typescript' 2>/dev/null || true)"
+	case "$ts" in
+		strip | transform) ;;
+		*) echo "$bin can't run TypeScript (process.features.typescript is '${ts:0:20}'; Ubuntu's nodejs package is built without it)"; return ;;
+	esac
 }
 
 # The first acceptable system-wide Node: ours, then the distribution's.
