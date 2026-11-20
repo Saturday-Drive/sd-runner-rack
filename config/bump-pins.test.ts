@@ -11,7 +11,10 @@
  *   - the runner lag from a watch-runner PR is closed by the digest bump,
  *     and a runner change without new digests is refused;
  *   - drifted or unexpected inputs are refused, and a refusal writes nothing;
- *   - the image list matches images.yml's publish matrix and its outputs.
+ *   - the image list matches images.yml's publish matrix and its outputs;
+ *   - a flavor with no digest yet (wp until its first, hand-made pin PR)
+ *     stays unpinned and out of the draft: the bot lists its published
+ *     digest in the PR body but never makes it runnable.
  */
 
 import { test } from "node:test";
@@ -25,7 +28,7 @@ import { parseFlavorContract } from "@sdrr/mirrors";
 import { buildAgentConfig } from "@sdrr/agent";
 import {
   INPUT_FILES, PIN_FILES, PUBLISHED_IMAGES, catalogPins, checklistPins, main, outputKey, parseDigests, planBump, prBody,
-  type Digests, type PinTexts,
+  type Digests, type PinTexts, type Pins,
 } from "./bump-pins.ts";
 import { draftProblems, publishRack, publishedProblems } from "./publish-rack.ts";
 
@@ -42,18 +45,26 @@ const NEW: Digests = Object.fromEntries(PUBLISHED_IMAGES.map((i, n) => [i, fake(
 /** The publish job's outputs (toJSON(needs.publish.outputs)) for a digest set. */
 const outputs = (d: Record<string, string>) => JSON.stringify(Object.fromEntries(Object.entries(d).map(([i, v]) => [outputKey(i), v])));
 
-function currentDigests(texts: PinTexts = TEXTS): Digests {
+/** Every current pin (null for a flavor not pinned yet). */
+function currentPins(texts: PinTexts = TEXTS): Pins {
   const f = parseFlavorContract(texts.flavors);
   const cat = catalogPins(texts.catalog);
   assert.ok(cat.ok);
-  return { ...Object.fromEntries(f.flavors.map((x) => [x.image, x.digest])), ...(cat.ok ? cat.value : {}) } as Digests;
+  return { ...Object.fromEntries(f.flavors.map((x) => [x.image, x.digest])), ...(cat.ok ? cat.value : {}) } as Pins;
+}
+/** The images pinned today (in this commit: all but sdrr-wp). */
+const PINNED = PUBLISHED_IMAGES.filter((i) => currentPins()[i] !== null);
+/** A publish run that rebuilt nothing pinned: the pinned digests, and some digest for each unpinned image. */
+function currentDigests(texts: PinTexts = TEXTS): Digests {
+  const p = currentPins(texts);
+  return Object.fromEntries(PUBLISHED_IMAGES.map((i, n) => [i, p[i] ?? fake(n + 1)])) as Digests;
 }
 
 test("parseDigests: exactly one sha256 digest per published image", () => {
   const r = parseDigests(outputs(NEW));
   assert.ok(r.ok, r.ok ? "" : r.error);
   assert.deepEqual(r.ok && r.value, NEW);
-  assert.deepEqual(PUBLISHED_IMAGES.map(outputKey), ["base", "node", "php", "unbound", "apt_cacher_ng", "verdaccio"]);
+  assert.deepEqual(PUBLISHED_IMAGES.map(outputKey), ["base", "node", "php", "wp", "unbound", "apt_cacher_ng", "verdaccio"]);
 });
 
 test("parseDigests: malformed, partial, unknown and duplicate sets are refused (negative cases)", () => {
@@ -93,16 +104,19 @@ test("planBump: every pin location moves together, and the result passes CI's ow
   if (!r.ok) return;
   const { texts, rows } = r.value;
   assert.equal(r.value.changed, true);
-  assert.deepEqual(rows.map((x) => x.image), [...PUBLISHED_IMAGES]);
-  const old = currentDigests();
+  assert.deepEqual(rows.map((x) => x.image), PINNED, "every pinned image moves; the unpinned wp doesn't");
+  assert.deepEqual(r.value.unpinned, [{ image: "sdrr-wp", digest: NEW["sdrr-wp"] }]);
+  const old = currentPins();
   for (const row of rows) assert.deepEqual([row.from, row.to], [old[row.image], NEW[row.image]]);
-  assert.deepEqual(currentDigests(texts), NEW, "flavors.json and catalog.ts");
+  assert.deepEqual(currentPins(texts), { ...NEW, "sdrr-wp": null }, "flavors.json and catalog.ts; wp stays null");
   const flavors = parseFlavorContract(texts.flavors);
   assert.deepEqual(draftProblems(JSON.parse(texts.draft), { flavors, dockerfile: INPUTS.dockerfile }), [], "the draft agrees (config/rack-draft.test.ts)");
-  assert.deepEqual(checklistPins(texts.checklist), PUBLISHED_IMAGES.map((i) => `${i}@${NEW[i]}`).sort(), "the 6.3 cosign loop");
-  for (const i of PUBLISHED_IMAGES) {
+  assert.deepEqual(checklistPins(texts.checklist), PINNED.map((i) => `${i}@${NEW[i]}`).sort(), "the 6.3 cosign loop");
+  assert.ok(!("wp" in JSON.parse(texts.draft).images), "the draft still doesn't run wp");
+  for (const k of Object.keys(texts) as Array<keyof PinTexts>) assert.ok(!texts[k].includes(NEW["sdrr-wp"]), `wp's published digest written into ${k}`);
+  for (const i of PINNED) {
     assert.ok(texts.checklist.includes(`| \`${i}\` | \`${NEW[i]}\` |`), `6.3 table row for ${i}`);
-    for (const k of Object.keys(texts) as Array<keyof PinTexts>) assert.ok(!texts[k].includes(old[i]), `${i}'s old digest left in ${k}`);
+    for (const k of Object.keys(texts) as Array<keyof PinTexts>) assert.ok(!texts[k].includes(old[i]!), `${i}'s old digest left in ${k}`);
   }
   assert.equal(texts.rack, TEXTS.rack, "rack.json is unpublished (version 0): untouched");
   assert.equal(r.value.rack, null);
@@ -119,7 +133,7 @@ test("planBump: every pin location moves together, and the result passes CI's ow
 });
 
 test("planBump: one new digest moves only that pin", async () => {
-  const digests = { ...currentDigests(), "sdrr-verdaccio": fake(7) };
+  const digests = { ...currentDigests(), "sdrr-verdaccio": fake(70) };
   const r = await planBump(TEXTS, INPUTS, digests);
   assert.ok(r.ok && r.value.changed, r.ok ? "" : r.error);
   if (!r.ok) return;
@@ -191,8 +205,10 @@ test("prBody: old -> new per image, the run URL, and the cosign step before merg
   assert.ok(r.ok);
   if (!r.ok) return;
   const body = prBody(r.value, { runUrl: RUN_URL, sha: SHA });
-  const old = currentDigests();
-  for (const i of PUBLISHED_IMAGES) assert.ok(body.includes(`| \`${i}\` | \`${old[i]}\` | \`${NEW[i]}\` |`), i);
+  const old = currentPins();
+  for (const i of PINNED) assert.ok(body.includes(`| \`${i}\` | \`${old[i]}\` | \`${NEW[i]}\` |`), i);
+  assert.ok(!body.includes("| `sdrr-wp` |"), "no pin row for the unpinned wp");
+  assert.match(body, /\*\*not pinned\*\*[\s\S]*MANUAL-CHECKLIST 6\.3, "A new flavor's first pin"[\s\S]*- `sdrr-wp@sha256:[0-9a-f]{64}`/);
   assert.ok(body.includes(RUN_URL) && body.includes(SHA));
   assert.match(body, /Before merging:\*\* run the `cosign verify` loop in docs\/MANUAL-CHECKLIST\.md step 6\.3/);
   assert.match(body, /FAILED`: close this PR, don't merge/);
@@ -208,6 +224,35 @@ function tempRoot(): string {
   }
   return dir;
 }
+
+test("planBump: a new flavor stays unpinned until a person pins it; base never may be unpinned (negative cases)", async () => {
+  // Only the unpinned wp has a "new" digest: nothing to move, no PR.
+  const only = await planBump(TEXTS, INPUTS, { ...currentDigests(), "sdrr-wp": fake(11) });
+  assert.ok(only.ok && !only.value.changed, only.ok ? "changed" : only.error);
+  // After a person pins wp (flavors.json, the draft, 6.3), the bot moves it like any other.
+  const cur = currentPins();
+  const wpDigest = fake(12);
+  const pinned: PinTexts = {
+    ...TEXTS,
+    flavors: TEXTS.flavors.replace('"image": "sdrr-wp", "label": "img-wp", "digest": null', `"image": "sdrr-wp", "label": "img-wp", "digest": "${wpDigest}"`),
+    draft: TEXTS.draft.replace(`"php": "ghcr.io/saturday-drive/sdrr-php@${cur["sdrr-php"]}"`, `"php": "ghcr.io/saturday-drive/sdrr-php@${cur["sdrr-php"]}",\n    "wp": "ghcr.io/saturday-drive/sdrr-wp@${wpDigest}"`),
+    checklist: TEXTS.checklist
+      .replace(`| \`sdrr-php\` | \`${cur["sdrr-php"]}\` |`, `| \`sdrr-php\` | \`${cur["sdrr-php"]}\` |\n| \`sdrr-wp\` | \`${wpDigest}\` |`)
+      .replace(`  sdrr-php@${cur["sdrr-php"]} \\\n`, `  sdrr-php@${cur["sdrr-php"]} \\\n  sdrr-wp@${wpDigest} \\\n`),
+  };
+  const r = await planBump(pinned, INPUTS, NEW);
+  assert.ok(r.ok && r.value.changed, r.ok ? "" : r.error);
+  if (!r.ok) return;
+  assert.deepEqual(r.value.rows.map((x) => x.image), [...PUBLISHED_IMAGES]);
+  assert.deepEqual(r.value.unpinned, []);
+  assert.equal((JSON.parse(r.value.texts.draft) as { images: Record<string, string> }).images.wp, `ghcr.io/saturday-drive/sdrr-wp@${NEW["sdrr-wp"]}`);
+  // A half-done hand pin (flavors.json pinned, the draft not) is refused before anything moves.
+  const half = await planBump({ ...pinned, draft: TEXTS.draft }, INPUTS, NEW);
+  assert.ok(!half.ok && /disagrees/.test(half.error), half.ok ? "accepted" : half.error);
+  // The bot can't un-pin base, and a flavors.json without a base digest is refused.
+  const noBase = await planBump({ ...TEXTS, flavors: TEXTS.flavors.replace(`"digest": "${cur["sdrr-base"]}"`, '"digest": null') }, INPUTS, NEW);
+  assert.ok(!noBase.ok && /sdrr-base has no digest pinned/.test(noBase.error), noBase.ok ? "accepted" : noBase.error);
+});
 
 test("CLI: writes every pin file and the PR body, prints changed; then no change", async () => {
   const dir = tempRoot();

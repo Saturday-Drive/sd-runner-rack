@@ -1,0 +1,26 @@
+# WordPress versions baked into the wp image flavor (docs/WP-TESTING.md 2.5).
+# Read by images/wp-pins.sh: `fetch` at build time (refuses any mismatch),
+# `pin` when a person bumps a version (it rewrites one row), `check` offline.
+# Change only by reviewed PR, through `bash images/wp-pins.sh pin ...`.
+#
+# Columns (one row per role, exactly these three roles):
+#   role            latest | previous (latest release of the branch before) |
+#                   minimum (the oldest WordPress the pilot repos support)
+#   version         the release, as wordpress.org names its archive
+#   core_sha256     OUR SHA-256 of https://wordpress.org/wordpress-<version>.tar.gz
+#   core_sha1       wordpress.org's published SHA-1 for that archive
+#                   (<url>.sha1), cross-checked when pinned and at build time.
+#                   Not a security control: it comes from the same origin.
+#   develop_commit  WordPress/wordpress-develop commit of tag <version>
+#                   (full SHA): the test library comes from there
+#   develop_sha256  OUR SHA-256 of codeload.github.com's tarball of that commit.
+#                   GitHub doesn't promise these bytes stay the same: if
+#                   they change, the build fails (closed) until re-pinned.
+#
+# Pinned 2026-11-20 (api.wordpress.org/core/stable-check/1.0: 7.1.5 "latest",
+# 7.0.9 and 6.9.12 "outdated", the newest of their branches). minimum = 6.9:
+# ninja-forms develop's readme.txt says "Requires at least: 6.9" that day.
+# Published SHA-1 and MD5 both matched for all three.
+latest   7.1.5  053857d980eaee8702c617c685948becb9be2523ba0dcbc98e4dbb2300367c79 f79cd80a8f8152edd88ef9be859ae765f2ec6c36 984163c92ef66b6186538ecf01bacb97fc097541 01bfeaa8834717f23d1f0867255f40173c357da7568a4d1e8344c964370163f5
+previous 7.0.9  786bf2fc7b2dfa0e2cc5d7833b1e360bfec304d56bae841626b5bb9863e5ac8c c4a877ac1fe1c831d98516854ad17909388581b4 940b56303257196f968f1465ff20293967e348f2 1ae77772f1bccd88006c74f2e4ab440ec7947262d23e7a6c9de5c6231a8a34d0
+minimum  6.9.12 9a3c0b04cb05186f6b2cad955bd6b0d709ea21985476c8ace425ffd336fcb513 5498af0d9e2fa55351602f28c50b8d2507640ac8 366dcd662cd5645f698081dc243a5aca9c4503d9 acdc58b313bc90ad345552cd8d8991317f5f8ee3ae403b39a9e4e3709f0da24c

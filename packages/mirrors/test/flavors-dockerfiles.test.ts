@@ -83,7 +83,7 @@ test("flavor contract: each broken field is caught (negative cases)", () => {
     [(c) => { c.flavors[1].label = "node"; }, /label must be img-node/],
     [(c) => { c.flavors[0].label = "img-base"; }, /base carries no label/],
     [(c) => { c.flavors[2].digest = "sha256:short"; }, /digest/],
-    [(c) => { c.flavors.pop(); }, /exactly base, node, php/],
+    [(c) => { c.flavors.pop(); }, /exactly base, node, php, wp/],
     [(c) => { c.extra = 1; }, /unknown key extra/],
     [(c) => { c.jitConfigFiles = ["../x"]; }, /dot-file/],
     [(c) => { delete c.pinnedRunnerVersion; }, /pinnedRunnerVersion must be x\.y\.z/],
@@ -114,12 +114,17 @@ test("flavorImage: refuses until a digest is pinned, then returns the pinned ref
   assert.equal(flavorImage(pinned, "node"), `ghcr.io/saturday-drive/sdrr-node@sha256:${"f".repeat(64)}`);
 });
 
-test("images/flavors.json: every flavor is pinned to a well-formed, distinct digest (the agent runs base by default)", () => {
-  const digests = contract.flavors.map((f) => f.digest);
-  for (const f of contract.flavors) {
+test("images/flavors.json: every published flavor is pinned to a well-formed, distinct digest; wp waits for its first pin (the agent runs base by default)", () => {
+  const pinned = contract.flavors.filter((f) => f.digest !== null);
+  assert.deepEqual(pinned.map((f) => f.name), ["base", "node", "php"], "published and pinned");
+  for (const f of pinned) {
     assert.match(f.digest ?? "", /^sha256:[0-9a-f]{64}$/, `${f.name} has a published digest`);
     assert.equal(flavorImage(contract, f.name), `ghcr.io/saturday-drive/${f.image}@${f.digest}`);
   }
+  // Not runnable while null: no image ref at all (the agent refuses the flavor).
+  assert.equal(contract.flavors.find((f) => f.name === "wp")?.digest, null);
+  assert.throws(() => flavorImage(contract, "wp"), /no pinned digest/);
+  const digests = pinned.map((f) => f.digest);
   assert.equal(new Set(digests).size, digests.length, "no digest pasted twice");
   // Each flavor is a matrix entry of the publish job (the digest comes from that job).
   const wf = read(".github/workflows/images.yml");

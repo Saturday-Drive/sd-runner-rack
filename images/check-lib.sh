@@ -26,3 +26,20 @@ out_contains() {
 	[ -n "$2" ] || return 2
 	case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac
 }
+
+# disk_scratch [candidate...]: print the first candidate directory that exists,
+# is writable and is NOT on a RAM filesystem (tmpfs, ramfs). The image tests
+# make their fake job scratch dirs under it: the wp flavor refuses a database
+# on tmpfs, as the rack does (on WSL, for one, /tmp is tmpfs). Default
+# candidates: $SDRR_TEST_SCRATCH, $RUNNER_TEMP, /var/tmp, $HOME. Fails (1)
+# when none qualifies.
+disk_scratch() {
+	local d
+	[ "$#" -gt 0 ] || set -- "${SDRR_TEST_SCRATCH:-}" "${RUNNER_TEMP:-}" /var/tmp "${HOME:-}"
+	for d in "$@"; do
+		[ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ] || continue
+		case "$(stat -f -c %T "$d" 2>/dev/null)" in tmpfs|ramfs|"") continue ;; esac
+		printf '%s\n' "$d"; return 0
+	done
+	return 1
+}

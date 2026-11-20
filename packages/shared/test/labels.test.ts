@@ -20,6 +20,11 @@ test("s5's full label set", () => {
     ["self-hosted", "sd-rack", "linux", "x64", "cpus-4", "ram-8gb", "x64-v3", "ssd", "img-node", "img-php"]);
 });
 
+test("img-wp is advertised only when the wp image is present, after img-php", () => {
+  assert.deepEqual(deriveLabels({ ...s5, flavors: ["base", "node", "php", "wp"] }).slice(-3), ["img-node", "img-php", "img-wp"]);
+  assert.ok(!deriveLabels(s5).includes("img-wp"));
+});
+
 test("base flavor has no label, missing flavors aren't advertised, no ssd on HDD", () => {
   assert.deepEqual(deriveLabels({ ...s5, flavors: ["base"], ssd: false }),
     ["self-hosted", "sd-rack", "linux", "x64", "cpus-4", "ram-8gb", "x64-v3"]);

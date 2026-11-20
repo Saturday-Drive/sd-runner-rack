@@ -1,10 +1,13 @@
 # sd-runner-rack image flavors (docs/CACHING.md "Toolchains baked into images").
 #
-# One file, three build targets, all on GitHub's official runner image:
+# One file, four build targets, all on GitHub's official runner image:
 #   base   (default, no label)  git, curl, jq, build-essential, Python 3, Node 24 LTS
 #   node   (label img-node)     base + Node 22, Corepack with pnpm 10 and 9, yarn 1
 #   php    (label img-php)      node + PHP 8.0-8.5 side by side (default 8.3),
 #                               Xdebug and pcov installed but off, Composer 2, wp-cli
+#   wp     (label img-wp)       php + MariaDB (socket only), WordPress latest,
+#                               previous and minimum with the test library and a
+#                               pre-installed test database each
 # Build:  docker build -f images/flavors.Dockerfile --target <flavor> -t sdrr/<flavor> images
 #
 # What every flavor guarantees (images/flavors.json is the machine-readable
@@ -23,7 +26,9 @@
 #     Node by a GPG-signed SHASUMS256.txt plus a pinned SHA-256, Composer by
 #     its GPG signature plus a pinned SHA-256, wp-cli by its GPG signature,
 #     its published SHA-512 and a pinned SHA-256, pnpm/yarn by sha512 through
-#     Corepack. Ubuntu packages come from the signed Ubuntu archive; the php
+#     Corepack, WordPress core and the wordpress-develop test library (wp) by
+#     our own SHA-256 in images/wp/versions.txt (wordpress.org signs nothing
+#     we could check). Ubuntu packages come from the signed Ubuntu archive; the php
 #     flavor's other PHP versions from Ondřej Surý's PPA, signed by a key
 #     pinned by fingerprint and limited by apt preferences to exact package
 #     names (their versions float with security updates, which the weekly
@@ -246,4 +251,80 @@ LABEL org.saturdaydrive.sdrr.flavor="php" \
       org.saturdaydrive.sdrr.label="img-php" \
       org.saturdaydrive.sdrr.php-versions="${PHP_VERSIONS}" \
       org.saturdaydrive.sdrr.php-default="${PHP_DEFAULT}"
+USER 61000:61000
+
+# ---------------------------------------------------------------------------
+# fetch-wp: WordPress core and the wordpress-develop test library for the wp
+# flavor, each archive checked against OUR SHA-256 in images/wp/versions.txt
+# (core also against wordpress.org's published SHA-1) before it is unpacked.
+# wordpress.org signs no release archive we could check (WP-TESTING 2.5).
+# A separate stage, so building the other flavors downloads none of it.
+# ---------------------------------------------------------------------------
+FROM fetch AS fetch-wp
+COPY wp-pins.sh /fetch/wp-pins.sh
+COPY wp/versions.txt /fetch/wp-versions.txt
+# Modes are set here, so the copy below lands root-owned and read-only for the
+# job without a chown/chmod layer (that would store every file twice).
+RUN bash /fetch/wp-pins.sh fetch /fetch/wp-versions.txt /out/wordpress \
+    && chown -R 0:0 /out/wordpress && chmod -R a+rX,go-w /out/wordpress
+
+# ---------------------------------------------------------------------------
+# wp: php + MariaDB + baked WordPress versions, for WordPress's own test
+# suite (WP_UnitTestCase) with no Docker in the job (docs/WP-TESTING.md 2.5).
+#   - MariaDB server from Ubuntu 24.04's own signed archive (no third-party
+#     repository), run by the job user inside the job's container, socket
+#     only (skip-networking), datadir on the job's SSD scratch, never tmpfs:
+#     /usr/local/bin/wp-db, settings in /opt/wp/mariadb.cnf.
+#   - WordPress latest, previous and minimum (images/wp/versions.txt) at
+#     /opt/wp/<version>/core, the test library (tests/phpunit/includes and
+#     data at the release's wordpress-develop tag commit) at
+#     /opt/wp/<version>/tests with a generated wp-tests-config.php, and a
+#     pre-installed database at /opt/wp/<version>/db.tar.zst, all read-only.
+#   - A job runs `eval "$(wp-test-setup latest)"`, then its own phpunit.
+# install-wp-tests.sh is never run: it downloads without checksums.
+# The php flavor's labels (php-versions, php-default) carry over.
+# ---------------------------------------------------------------------------
+FROM php AS wp
+USER root
+# Only Ubuntu's own packages (no mariadb name is in the PPA's allow list in
+# images/apt/ondrej-php.pref, so apt can't take one from there); the build
+# fails unless the server is Ubuntu noble's build. Exact versions are kept in
+# /opt/wp/packages.txt. mariadb-client-core has the `mariadb` client wp-db
+# uses (no mariadb-admin, no Perl tools).
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends mariadb-server-core mariadb-client-core; \
+    rm -rf /var/lib/apt/lists/*; \
+    v="$(dpkg-query -W -f='${Version}' mariadb-server-core)"; \
+    echo "$v" | grep -qE '^1:10\.11\.[0-9]+-0ubuntu0\.24\.04\.[0-9]+$' || { echo "mariadb-server-core $v is not Ubuntu 24.04's"; exit 1; }; \
+    install -d -m 0755 /opt/wp; \
+    dpkg-query -W -f='${Package}\t${Version}\n' mariadb-server-core mariadb-client-core mariadb-common libmariadb3 > /opt/wp/packages.txt
+COPY --from=fetch-wp /out/wordpress/ /opt/wp/
+COPY wp/mariadb.cnf /opt/wp/mariadb.cnf
+COPY --chmod=0755 wp/wp-db wp/wp-test-setup wp/wp-tests-config /usr/local/bin/
+# One wp-tests-config.php per version, where the test bootstrap looks for it.
+# Everything under /opt/wp is root's and read-only for the job.
+RUN set -eux; \
+    while read -r role v _; do wp-tests-config > "/opt/wp/$v/tests/wp-tests-config.php"; done < /opt/wp/versions; \
+    install -d -o 61000 -g 61000 -m 0700 /opt/wp-bake
+# The pre-installed databases, made by the job user with the job's own
+# settings (any failure fails the build), then handed to root read-only.
+USER 61000:61000
+RUN --mount=type=bind,source=wp/bake-db.sh,target=/sdrr/bake-db.sh \
+    HOME=/tmp/home bash /sdrr/bake-db.sh /opt/wp /opt/wp-bake
+USER root
+RUN set -eux; \
+    while read -r role v _; do \
+      test -s "/opt/wp-bake/$v.tar.zst"; \
+      mv "/opt/wp-bake/$v.tar.zst" "/opt/wp/$v/db.tar.zst"; \
+    done < /opt/wp/versions; \
+    rm -rf /opt/wp-bake /tmp/home /tmp/tmp.*; \
+    chown 0:0 /opt/wp/*/db.tar.zst; chmod 0644 /opt/wp/*/db.tar.zst; \
+    # Nothing under /opt/wp the job could change.
+    test -z "$(find /opt/wp \( ! -user 0 -o ! -group 0 -o -perm /022 \) -print -quit)"
+ENV SDRR_WP_DIR=/tmp/sdrr-wp
+RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
+LABEL org.saturdaydrive.sdrr.flavor="wp" \
+      org.saturdaydrive.sdrr.label="img-wp"
 USER 61000:61000

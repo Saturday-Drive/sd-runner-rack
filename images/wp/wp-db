@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# wp-db: a throwaway MariaDB server inside a rack job, for WordPress
+# integration tests (docs/WP-TESTING.md 2.5). Installed in the wp flavor as
+# /usr/local/bin/wp-db; tested by images/test-wp-db.sh.
+#
+#   wp-db start  [--dir D] [--restore <datadir.tar.zst>] [--no-native-aio] [--timeout S]
+#   wp-db ready  [--dir D] [--timeout S]
+#   wp-db stop   [--dir D] [--clean]
+#   wp-db status [--dir D]
+#   wp-db socket [--dir D]
+#   wp-db check-dir <path>
+#
+# D defaults to ${SDRR_WP_DIR:-/tmp/sdrr-wp}/db and holds data/ (the
+# datadir), mysqld.sock, mysqld.pid and mysqld.err. In a rack job /tmp is the
+# job's own fresh SSD scratch volume, deleted with the job.
+#
+# What it guarantees, and refuses otherwise:
+#   - never as root (the job user runs it; mariadbd would refuse root anyway);
+#   - never on a RAM filesystem: D must not be on tmpfs or ramfs (rack jobs
+#     keep scratch on the SSD, CLAUDE.md), checked on the real path;
+#   - no network listener: the server runs with /opt/wp/mariadb.cnf as its
+#     only option file (skip-networking) and the socket in D (mode 0700);
+#   - --restore only into an empty datadir; a fresh datadir otherwise;
+#   - start waits until the server answers, and fails (with the end of the
+#     error log) if it exits or doesn't answer within the timeout.
+# The server outlives this command (later workflow steps use it) and goes
+# with the job's container.
+#
+# Test hooks (images/test-wp-db.sh uses fakes): SDRR_MARIADBD, SDRR_MARIADB,
+# SDRR_MARIADB_INSTALL_DB, SDRR_WP_DB_CNF. None of them can loosen a check.
+set -euo pipefail
+shopt -s inherit_errexit
+
+MARIADBD="${SDRR_MARIADBD:-mariadbd}"
+MARIADB="${SDRR_MARIADB:-mariadb}"
+INSTALL_DB="${SDRR_MARIADB_INSTALL_DB:-mariadb-install-db}"
+CNF="${SDRR_WP_DB_CNF:-/opt/wp/mariadb.cnf}"
+
+die() { printf 'wp-db: %s\n' "$*" >&2; exit 1; }
+
+# check-dir <path>: refuse a path whose filesystem lives in RAM. The path may
+# not exist yet: its nearest existing ancestor decides, after resolving links.
+check_dir() {
+	local p="$1" real fs
+	[[ "$p" = /* ]] || die "$p: must be an absolute path"
+	real="$p"
+	while [ ! -e "$real" ]; do real="$(dirname "$real")"; done
+	real="$(readlink -f "$real")"
+	fs="$(stat -f -c %T "$real")" || die "$p: can't read its filesystem type"
+	case "$fs" in
+		tmpfs|ramfs) die "$p is on $fs (RAM): the database must live on the job's SSD scratch, never tmpfs" ;;
+	esac
+}
+
+not_root() { [ "$(id -u)" != 0 ] || die "refusing to run as root: the job user runs the database"; }
+
+alive() { # <pid file>: the server it names is running
+	local pid
+	[ -s "$1" ] || return 1
+	pid="$(cat "$1")"
+	[[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
+query() { "$MARIADB" --no-defaults --socket="$SOCK" -N -B -e "$1"; }
+
+ready() {
+	local timeout="$1" launched="${2:-}" i n
+	n=$((timeout * 10))
+	for ((i = 0; i < n; i++)); do
+		if [ "$(query 'SELECT 1' 2>/dev/null || true)" = 1 ]; then return 0; fi
+		if [ -n "$launched" ] && ! kill -0 "$launched" 2>/dev/null; then
+			tail -n 20 "$D/mysqld.err" >&2 2>/dev/null || true
+			die "mariadbd exited before it was ready (log above: $D/mysqld.err)"
+		fi
+		sleep 0.1
+	done
+	tail -n 20 "$D/mysqld.err" >&2 2>/dev/null || true
+	die "mariadbd didn't answer on $SOCK within ${timeout}s"
+}
+
+start() {
+	local restore="$1" aio="$2" timeout="$3" launched
+	not_root
+	check_dir "$D"
+	[ -f "$CNF" ] || die "no option file $CNF"
+	# A unix socket path is limited to 108 bytes.
+	[ "${#SOCK}" -le 100 ] || die "socket path $SOCK is too long (max 100 bytes): use a shorter --dir"
+	if alive "$D/mysqld.pid"; then die "already running (pid $(cat "$D/mysqld.pid")): wp-db stop first"; fi
+	mkdir -p "$D"; chmod 0700 "$D"
+	check_dir "$D"   # again, now that it exists: a link can't move it into RAM
+	mkdir -p "$D/data"
+	if [ -n "$restore" ]; then
+		[ -f "$restore" ] || die "no database archive $restore"
+		[ -z "$(ls -A "$D/data")" ] || die "$D/data isn't empty: refusing to restore over it"
+		zstd -q -dc "$restore" | tar -x -C "$D/data" --no-same-owner --no-same-permissions \
+			|| die "can't restore $restore"
+	elif [ -z "$(ls -A "$D/data")" ]; then
+		"$INSTALL_DB" --no-defaults --datadir="$D/data" --skip-test-db --auth-root-authentication-method=socket \
+			--innodb-log-file-size=16M > "$D/install.log" 2>&1 \
+			|| { cat "$D/install.log" >&2; die "mariadb-install-db failed"; }
+	fi
+	rm -f "$SOCK" "$D/mysqld.pid"
+	local args=(--defaults-file="$CNF" --datadir="$D/data" --socket="$SOCK" --pid-file="$D/mysqld.pid" --log-error="$D/mysqld.err")
+	[ "$aio" = 1 ] || args+=(--innodb-use-native-aio=0)
+	nohup "$MARIADBD" "${args[@]}" </dev/null >> "$D/mysqld.out" 2>&1 &
+	launched=$!
+	disown "$launched" 2>/dev/null || true
+	ready "$timeout" "$launched"
+	echo "wp-db: ready on $SOCK (datadir $D/data${restore:+, restored from $restore})" >&2
+}
+
+stop() {
+	local clean="$1" pid i
+	alive "$D/mysqld.pid" || { echo "wp-db: not running" >&2; return 0; }
+	pid="$(cat "$D/mysqld.pid")"
+	# --clean: a slow shutdown, so the datadir needs no recovery when restored.
+	query "SET GLOBAL innodb_fast_shutdown = $([ "$clean" = 1 ] && echo 0 || echo 1); SHUTDOWN" >/dev/null 2>&1 \
+		|| kill "$pid" 2>/dev/null || true
+	for ((i = 0; i < 300; i++)); do kill -0 "$pid" 2>/dev/null || { echo "wp-db: stopped" >&2; return 0; }; sleep 0.1; done
+	die "mariadbd (pid $pid) didn't stop within 30s"
+}
+
+main() {
+	local cmd="${1:-}"; shift || true
+	if [ "$cmd" = check-dir ]; then [ "$#" = 1 ] || die "usage: check-dir <path>"; check_dir "$1"; return 0; fi
+	D="${SDRR_WP_DIR:-/tmp/sdrr-wp}/db"
+	local restore="" aio=1 timeout=30 clean=0
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			--dir) [ "$#" -ge 2 ] || die "--dir needs a path"; D="$2"; shift 2 ;;
+			--restore) [ "$cmd" = start ] && [ "$#" -ge 2 ] || die "--restore needs a file (start only)"; restore="$2"; shift 2 ;;
+			--no-native-aio) aio=0; shift ;;
+			--timeout) [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] || die "--timeout needs whole seconds"; timeout="$2"; shift 2 ;;
+			--clean) clean=1; shift ;;
+			*) die "unknown option $1" ;;
+		esac
+	done
+	[[ "$D" = /* ]] || die "--dir must be an absolute path"
+	# SDRR_WP_DB_NATIVE_AIO=0 does the same as --no-native-aio (WP-TESTING W7 measures both).
+	[ "${SDRR_WP_DB_NATIVE_AIO:-1}" = 0 ] && aio=0
+	SOCK="$D/mysqld.sock"
+	case "$cmd" in
+		start) start "$restore" "$aio" "$timeout" ;;
+		ready) not_root; ready "$timeout" ;;
+		stop) stop "$clean" ;;
+		status) if alive "$D/mysqld.pid"; then echo "running (pid $(cat "$D/mysqld.pid"), socket $SOCK)"; else echo "not running"; return 1; fi ;;
+		socket) echo "$SOCK" ;;
+		*) die "usage: wp-db start|ready|stop|status|socket|check-dir ..." ;;
+	esac
+}
+
+main "$@"

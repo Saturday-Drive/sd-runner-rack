@@ -33,5 +33,16 @@ yes out_contains "Core mbstring zip" "mbstring"
 no  out_contains "Core zip" "mbstring"
 no  out_contains "anything" ""              # empty expectation refused: it'd match all
 
+# disk_scratch: the first writable, non-RAM directory.
+D1="$(mktemp -d -p /var/tmp)"
+if [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ]; then
+	yes test "$(disk_scratch /dev/shm "$D1")" = "$D1"      # tmpfs skipped
+	no  disk_scratch /dev/shm                              # only RAM: refused
+else echo "no tmpfs /dev/shm here: RAM cases skipped"; fi
+no  disk_scratch /nonexistent ""                           # missing and empty skipped
+yes test "$(disk_scratch /nonexistent "$D1")" = "$D1"
+if [ "$(id -u)" != 0 ]; then chmod 0500 "$D1"; no disk_scratch "$D1"; chmod 0700 "$D1"; fi   # not writable
+rmdir "$D1"
+
 echo "passed $pass, failed $fail"
 [ "$fail" = 0 ]

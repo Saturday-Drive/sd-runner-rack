@@ -9,7 +9,7 @@
  *   node config/bump-pins.ts files
  *
  * `digests` reads the publish job's outputs (toJSON(needs.publish.outputs):
- * one key per image, `base`, `node`, `php`, `unbound`, `verdaccio`,
+ * one key per image, `base`, `node`, `php`, `wp`, `unbound`, `verdaccio`,
  * `apt_cacher_ng`, each the signed index digest) and refuses, writing
  * nothing (exit 1), unless:
  *   - every image the publish job builds is there exactly once (a partial
@@ -18,8 +18,13 @@
  *   - every value is sha256:<64 hex> and no two are equal;
  *   - the run URL is a GitHub Actions run and the commit a 40-hex SHA (both
  *     go into the PR body);
- *   - the pin locations agree with each other today (each holds a pin, the
+ *   - the pin locations agree with each other today (each holds a pin, or
+ *     for a flavor not yet pinned none anywhere; the
  *     same images as the publish job).
+ * A flavor whose digest is still null (new, never pinned: wp at first) is
+ * never pinned here: its published digest is only listed in the PR body, and
+ * its first pin is a person's reviewed PR (MANUAL-CHECKLIST 6.3). The bot
+ * only moves pins that exist; it can't make a flavor runnable.
  * When every digest already matches, and the pinned runner is the one the
  * Dockerfile builds, it changes nothing and says "no change" (exit 0).
  * Otherwise it rewrites, as exact text edits verified afterwards:
@@ -56,7 +61,7 @@ import { draftProblems, publishRack } from "./publish-rack.ts";
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 /** Every image images.yml's publish job builds, pushes and signs, in its matrix order. */
-export const PUBLISHED_IMAGES = ["sdrr-base", "sdrr-node", "sdrr-php", "sdrr-unbound", "sdrr-apt-cacher-ng", "sdrr-verdaccio"] as const;
+export const PUBLISHED_IMAGES = ["sdrr-base", "sdrr-node", "sdrr-php", "sdrr-wp", "sdrr-unbound", "sdrr-apt-cacher-ng", "sdrr-verdaccio"] as const;
 export type PublishedImage = (typeof PUBLISHED_IMAGES)[number];
 
 /** The publish job's output key for an image (job outputs are plain identifiers): sdrr-apt-cacher-ng -> apt_cacher_ng. */
@@ -75,6 +80,8 @@ export const INPUT_FILES = { dockerfile: "images/flavors.Dockerfile", wrangler: 
 
 export type PinTexts = Record<keyof typeof PIN_FILES, string>;
 export type Digests = Record<PublishedImage, string>;
+/** The current pins: null only for a flavor never pinned yet (a new flavor before its first, hand-made pin PR). */
+export type Pins = Record<PublishedImage, string | null>;
 export interface Row { image: PublishedImage; from: string; to: string }
 export interface Plan {
   changed: boolean;
@@ -82,6 +89,8 @@ export interface Plan {
   rows: Row[];
   runner: { from: string; to: string };
   rack: { from: number; to: number } | null;
+  /** Published by this run but not pinned: a flavor whose digest is still null. Listed in the PR body, never pinned by the bot. */
+  unpinned: Array<{ image: PublishedImage; digest: string }>;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -142,8 +151,14 @@ function replaceOnce(text: string, from: string, to: string, where: string): Res
   return { ok: true, value: text.replace(from, () => to) };
 }
 
-/** Every current pin, by image, from flavors.json and catalog.ts (they must cover exactly the published images). */
-function currentPins(flavors: FlavorContract, catalogText: string): Result<Digests> {
+/**
+ * Every current pin, by image, from flavors.json and catalog.ts (they must
+ * cover exactly the published images). A flavor may be unpinned (null): a
+ * new flavor stays unrunnable until a person pins it by a reviewed PR
+ * (MANUAL-CHECKLIST 6.3, "A new flavor's first pin"); the bot never makes a
+ * flavor runnable, it only moves pins that exist. base must be pinned.
+ */
+function currentPins(flavors: FlavorContract, catalogText: string): Result<Pins> {
   const cat = catalogPins(catalogText);
   if (!cat.ok) return cat;
   const all: Record<string, string | null> = { ...Object.fromEntries(flavors.flavors.map((f) => [f.image, f.digest])), ...cat.value };
@@ -151,9 +166,8 @@ function currentPins(flavors: FlavorContract, catalogText: string): Result<Diges
   if (JSON.stringify(names) !== JSON.stringify(want)) {
     return no(`the pinned images (${names.join(", ")}) aren't the ones the publish job builds (${want.join(", ")}): fix images.yml or the pins first`);
   }
-  const unpinned = names.filter((n) => all[n] === null);
-  if (unpinned.length) return no(`${unpinned.join(", ")} has no digest pinned yet: pin the first one by hand (MANUAL-CHECKLIST 6.3)`);
-  return { ok: true, value: all as Digests };
+  if (all["sdrr-base"] === null) return no("sdrr-base has no digest pinned: it is every job's default image, pin it by hand first (MANUAL-CHECKLIST 6.3)");
+  return { ok: true, value: all as Pins };
 }
 
 /**
@@ -172,12 +186,13 @@ export async function planBump(texts: PinTexts, inputs: { dockerfile: string; wr
   const before = draftProblems(draft, { flavors, dockerfile: inputs.dockerfile });
   if (before.length) return no(`config/rack.draft.json disagrees with images/flavors.json before the bump: ${before.join("; ")}`);
   const inDoc = checklistPins(texts.checklist);
-  const curRefs = PUBLISHED_IMAGES.map((i) => `${i}@${cur.value[i]}`).sort();
+  const curRefs = PUBLISHED_IMAGES.filter((i) => cur.value[i] !== null).map((i) => `${i}@${cur.value[i]}`).sort();
   if (JSON.stringify(inDoc) !== JSON.stringify(curRefs)) return no("docs/MANUAL-CHECKLIST.md 6.3's cosign loop doesn't name the current pins: fix it first");
 
-  const rows: Row[] = PUBLISHED_IMAGES.filter((i) => cur.value[i] !== digests[i]).map((i) => ({ image: i, from: cur.value[i], to: digests[i] }));
+  const rows: Row[] = PUBLISHED_IMAGES.filter((i) => cur.value[i] !== null && cur.value[i] !== digests[i]).map((i) => ({ image: i, from: cur.value[i]!, to: digests[i] }));
+  const unpinned = PUBLISHED_IMAGES.filter((i) => cur.value[i] === null).map((i) => ({ image: i, digest: digests[i] }));
   const runner = { from: flavors.pinnedRunnerVersion, to: flavors.runnerVersion };
-  if (!rows.length && runner.from === runner.to) return { ok: true, value: { changed: false, texts, rows, runner, rack: null } };
+  if (!rows.length && runner.from === runner.to) return { ok: true, value: { changed: false, texts, rows, runner, rack: null, unpinned } };
   // A new runner can only arrive in new images: same digests with a runner bump is a contradiction.
   if (!rows.length) return no(`runnerVersion ${runner.to} differs from pinnedRunnerVersion ${runner.from} but no digest changed: these images weren't built from this Dockerfile`);
 
@@ -204,21 +219,28 @@ export async function planBump(texts: PinTexts, inputs: { dockerfile: string; wr
     if (!r.ok) return r;
     out[key] = r.value;
   }
-  return verifyAndPublish(out, inputs, digests, rows, runner);
+  return verifyAndPublish(out, inputs, digests, rows, runner, cur.value, unpinned);
 }
 
 /** Check every rewritten file says exactly the new pins, then re-publish rack.json if it's live. */
-async function verifyAndPublish(out: PinTexts, inputs: { dockerfile: string; wrangler: string }, digests: Digests, rows: Row[], runner: Plan["runner"]): Promise<Result<Plan>> {
+async function verifyAndPublish(
+  out: PinTexts, inputs: { dockerfile: string; wrangler: string }, digests: Digests, rows: Row[], runner: Plan["runner"],
+  before: Pins, unpinned: Plan["unpinned"],
+): Promise<Result<Plan>> {
   let flavors: FlavorContract;
   try { flavors = parseFlavorContract(out.flavors); } catch (e) { return no(`after the bump: ${(e as Error).message}`); }
   const now = currentPins(flavors, out.catalog);
   if (!now.ok) return no(`after the bump: ${now.error}`);
-  for (const i of PUBLISHED_IMAGES) if (now.value[i] !== digests[i]) return no(`after the bump: ${i} is pinned to ${now.value[i]}, not ${digests[i]} (this is a bug)`);
+  for (const i of PUBLISHED_IMAGES) {
+    // An unpinned flavor stays unpinned; every pinned image is at the new digest.
+    const want = before[i] === null ? null : digests[i];
+    if (now.value[i] !== want) return no(`after the bump: ${i} is pinned to ${now.value[i]}, not ${want} (this is a bug)`);
+  }
   if (flavors.pinnedRunnerVersion !== flavors.runnerVersion) return no("after the bump: pinnedRunnerVersion didn't follow runnerVersion (this is a bug)");
   const draft = JSON.parse(out.draft) as Record<string, unknown>;
   const dp = draftProblems(draft, { flavors, dockerfile: inputs.dockerfile });
   if (dp.length) return no(`after the bump, config/rack.draft.json: ${dp.join("; ")}`);
-  const want = PUBLISHED_IMAGES.map((i) => `${i}@${digests[i]}`).sort();
+  const want = PUBLISHED_IMAGES.filter((i) => before[i] !== null).map((i) => `${i}@${digests[i]}`).sort();
   if (JSON.stringify(checklistPins(out.checklist)) !== JSON.stringify(want)) return no("after the bump: the 6.3 cosign loop doesn't name exactly the new pins (this is a bug)");
 
   let rack: Plan["rack"] = null;
@@ -234,7 +256,7 @@ async function verifyAndPublish(out: PinTexts, inputs: { dockerfile: string; wra
     out.rack = r.value.text;
     rack = { from: version, to: r.value.version };
   }
-  return { ok: true, value: { changed: true, texts: out, rows, runner, rack } };
+  return { ok: true, value: { changed: true, texts: out, rows, runner, rack, unpinned } };
 }
 
 const RUN_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\/actions\/runs\/\d{1,20}(?:\/attempts\/\d{1,5})?$/;
@@ -250,6 +272,14 @@ export function prBody(plan: Plan, ctx: { runUrl: string; sha: string }): string
     ...plan.rows.map((r) => `| \`${r.image}\` | \`${r.from}\` | \`${r.to}\` |`),
     "",
   ];
+  if (plan.unpinned.length) {
+    lines.push(
+      "Published and signed but **not pinned** (a new flavor: the bot never makes one runnable). Its first pin is a hand-made, reviewed PR after `cosign verify` (MANUAL-CHECKLIST 6.3, \"A new flavor's first pin\"):",
+      "",
+      ...plan.unpinned.map((u) => `- \`${u.image}@${u.digest}\``),
+      "",
+    );
+  }
   if (plan.runner.from !== plan.runner.to) lines.push(`actions/runner in the pinned images: ${plan.runner.from} -> ${plan.runner.to} (\`pinnedRunnerVersion\`, the draft's \`runner_version\`).`, "");
   if (plan.rack) lines.push(`\`config/rack.json\` is re-published from the draft: \`rack_config_version\` ${plan.rack.from} -> ${plan.rack.to}. After merging, deploy the broker from main (MANUAL-CHECKLIST 4.4), then \`./setup.sh update\` on every machine.`, "");
   lines.push(

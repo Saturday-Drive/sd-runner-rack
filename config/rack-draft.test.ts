@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { rackConfigHash, rackExpectation } from "@sdrr/shared";
 import { buildAgentConfig } from "@sdrr/agent";
-import { OUR_IMAGE_DIGESTS, parseFlavorContract } from "@sdrr/mirrors";
+import { OUR_IMAGE_DIGESTS, flavorImage, parseFlavorContract } from "@sdrr/mirrors";
 import { DRAFT_FIELDS, FILES, brokerUrlProblems, draftProblems, main, publishRack } from "./publish-rack.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -56,9 +56,35 @@ test("draft: every field but broker_url and rack_config_version, and nothing a m
 test("draft: agrees with images/flavors.json (digests, runner), the mirror catalog and the base image", () => {
   const flavors = parseFlavorContract(flavorsText);
   assert.deepEqual(draftProblems(draft, { flavors, dockerfile: dockerfileText }), []);
-  for (const f of flavors.flavors) {
+  for (const f of flavors.flavors.filter((x) => x.digest !== null)) {
     assert.match(f.digest ?? "", /^sha256:[0-9a-f]{64}$/, f.name);
     assert.equal((draft.images as Record<string, string>)[f.name], `ghcr.io/saturday-drive/${f.image}@${f.digest}`);
+  }
+  // base, node and php are published and pinned; wp waits for its first pin
+  // PR, so the rack can't run it yet: it isn't in the draft at all.
+  assert.deepEqual(flavors.flavors.filter((x) => x.digest !== null).map((x) => x.name), ["base", "node", "php"]);
+  assert.deepEqual(Object.keys(draft.images as object), ["base", "node", "php"]);
+});
+
+test("draft: a flavor without a digest is not runnable anywhere (fail closed)", async () => {
+  const flavors = parseFlavorContract(flavorsText);
+  const wp = flavors.flavors.find((f) => f.name === "wp");
+  assert.equal(wp?.digest, null, "wp is unpinned until its first, hand-made pin PR (MANUAL-CHECKLIST 6.3)");
+  assert.throws(() => flavorImage(flavors, "wp"), /no pinned digest/);
+  // The published file a machine would get carries no wp image, so the agent
+  // never pulls it, never advertises img-wp, and refuses an img-wp job.
+  const r = await publish();
+  assert.ok(r.ok, r.ok ? "" : r.error);
+  if (!r.ok) return;
+  const agent = await buildAgentConfig(r.value.text, LOCAL);
+  assert.ok(agent.ok, agent.ok ? "" : agent.error);
+  if (agent.ok) assert.equal((agent.value.config.images as Record<string, string | undefined>).wp, undefined);
+  // And the agent's own validator refuses a wp image that isn't a digest ref.
+  const raw = JSON.parse(r.value.text) as { images: Record<string, string> };
+  for (const bad of ["ghcr.io/saturday-drive/sdrr-wp:latest", "ghcr.io/saturday-drive/sdrr-wp"]) {
+    raw.images.wp = bad;
+    const a = await buildAgentConfig(JSON.stringify(raw), LOCAL);
+    assert.ok(!a.ok, `agent accepted images.wp = ${bad}`);
   }
 });
 
@@ -75,7 +101,10 @@ test("draftProblems: drift from flavors.json, the catalog or the image is refuse
     ["a running mirror left out", { ...draft, mirrors: (draft.mirrors as object[]).slice(1) }, /mirrors must be exactly/],
     ["an extra port", { ...draft, mirrors: (draft.mirrors as Array<Record<string, unknown>>).map((m) => (m.name === "npm" ? { ...m, ports: [...(m.ports as object[]), { proto: "tcp", port: 22 }] } : m)) }, /mirrors must be exactly/],
     ["a Node the image doesn't have", { ...draft, probe_node: "/usr/local/bin/node" }, /probe_node/],
-    ["an unpinned flavor in flavors.json", draft, /without a digest/, { ...o, flavors: { ...flavors, flavors: flavors.flavors.map((f) => (f.name === "php" ? { ...f, digest: null } : f)) } }],
+    ["an unpinned flavor in flavors.json the draft still runs", draft, /images\.php: images\/flavors\.json has no digest for php yet/, { ...o, flavors: { ...flavors, flavors: flavors.flavors.map((f) => (f.name === "php" ? { ...f, digest: null } : f)) } }],
+    ["the draft runs the unpinned wp", { ...draft, images: { ...(draft.images as object), wp: `ghcr.io/saturday-drive/sdrr-wp@sha256:${"e".repeat(64)}` } }, /images\.wp: images\/flavors\.json has no digest for wp yet/],
+    ["no digest for base", { ...draft, images: {} }, /no digest for base/, { ...o, flavors: { ...flavors, flavors: flavors.flavors.map((f) => (f.name === "base" ? { ...f, digest: null } : f)) } }],
+    ["a pinned wp the draft leaves out", draft, /images must be exactly/, { ...o, flavors: { ...flavors, flavors: flavors.flavors.map((f) => (f.name === "wp" ? { ...f, digest: `sha256:${"e".repeat(64)}` } : f)) } }],
   ];
   for (const [name, rack, want, ctx] of cases) {
     const p = draftProblems(rack, ctx ?? o);
@@ -233,14 +262,14 @@ test("publish CLI: on a deployable tree it writes version 1 and prints the hash 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("MANUAL-CHECKLIST 6.3's cosign verify loop names exactly the pinned digests (no stale doc after a bump)", () => {
+test("MANUAL-CHECKLIST 6.3's cosign verify loop names exactly the pinned digests (an unpinned flavor has no line yet) (no stale doc after a bump)", () => {
   const doc = read(join(REPO, "docs", "MANUAL-CHECKLIST.md"));
   const loop = /for ref in \\\n([\s\S]*?); do\n  cosign verify/.exec(doc);
   assert.ok(loop, "the loop is there");
   const inDoc = [...loop![1]!.matchAll(/(sdrr-[a-z-]+)@(sha256:[0-9a-f]{64})/g)].map((m) => `${m[1]}@${m[2]}`).sort();
   const flavors = parseFlavorContract(flavorsText);
   const pinned = [
-    ...flavors.flavors.map((f) => `${f.image}@${f.digest}`),
+    ...flavors.flavors.filter((f) => f.digest !== null).map((f) => `${f.image}@${f.digest}`),
     ...Object.entries(OUR_IMAGE_DIGESTS).map(([n, d]) => `${n}@${d}`),
   ].sort();
   assert.deepEqual(inDoc, pinned);

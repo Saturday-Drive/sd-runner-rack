@@ -39,11 +39,19 @@ jobs:
       - run: npm ci && npm test
 ```
 
-Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, `x64-v2` / `x64-v3`, `ssd`, image flavors `img-node` / `img-php` / `img-android`, and admin-assigned pools such as `pool-appnow`.
+Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, `x64-v2` / `x64-v3`, `ssd`, image flavors `img-node` / `img-php` / `img-wp` / `img-android`, and admin-assigned pools such as `pool-appnow`.
 
 - **v1 runs Linux jobs only**, in a container on Ubuntu hosts. There's no `macos` or `windows` label.
 - **Always state the architecture** (`x64` or `arm64`). Arm64 hosts may join later.
 - **Pick an image flavor** so your toolchain is already installed. The default `base` image has git, Node LTS, Python and build-essential. Ask for anything widely needed to be added to a flavor.
+- **WordPress integration tests (`WP_UnitTestCase`) use `img-wp`**, with no Docker and no download in the job. *Built, tested in CI against the built image; its digest isn't pinned yet, so the rack refuses `img-wp` jobs until the first pin PR.* One step sets up a baked WordPress (`latest`, `previous`, `minimum` or an exact version) with its test library and a running, pre-installed database, and writes `WP_TESTS_DIR`, `WP_CORE_DIR` and the rest to `$GITHUB_ENV`; your plugin's own `composer install` brings PHPUnit and the PHPUnit Polyfills, as on hosted:
+  ```yaml
+  - run: wp-test-setup latest            # fails the step if anything is wrong
+  - run: echo /opt/php/8.3/bin >> "$GITHUB_PATH"
+  - run: composer install --prefer-dist
+  - run: vendor/bin/phpunit             # your bootstrap reads getenv('WP_TESTS_DIR')
+  ```
+  In one shell instead: `eval "$(wp-test-setup latest)"`. Add `--multisite` for a multisite run. Never run `install-wp-tests.sh` on the rack. Details: [WP-TESTING.md](WP-TESTING.md#25-e2e-and-wordpress-integration-tests).
 - **Caching works with no extra setup:** npm, Maven/Gradle, PyPI and apt use local mirrors automatically. `actions/cache`, `setup-node` and `setup-gradle` caches are served from local disk when GitHub authorizes them. Use **lockfile-based cache keys**, and **save caches only from `main`** (pattern below), so uploads over home internet stay rare. Details: [CACHING.md](CACHING.md).
 
 ### Cache pattern: restore everywhere, save only on main

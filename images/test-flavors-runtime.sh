@@ -15,11 +15,14 @@ ok()  { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; }
 
 command -v docker >/dev/null 2>&1 || { echo "docker missing: skipped"; exit 0; }
+# Job scratch on disk, never tmpfs, as on the rack (the wp flavor refuses a
+# database on tmpfs; on WSL /tmp is tmpfs).
+SCRATCH="$(disk_scratch)" || { echo "no writable non-tmpfs directory for job scratch (set SDRR_TEST_SCRATCH)"; exit 1; }
 
 run_job() { # <image> <shell command> -> stdout+stderr, exit status of the command
 	# RW=1 drops --read-only, ONLY to prove a guard holds without it (file
 	# ownership and modes, not the read-only root, must stop the job).
-	local img="$1" cmd="$2" s ro=--read-only; s="$(mktemp -d)"
+	local img="$1" cmd="$2" s ro=--read-only; s="$(mktemp -d -p "$SCRATCH")"
 	[ "${RW:-0}" = 1 ] && ro=""
 	mkdir -p "$s/work" "$s/diag" "$s/cfg" "$s/tmp"; chmod 0777 "$s"/*   # non-root dev host
 	# shellcheck disable=SC2086  # $ro is empty or one flag
@@ -47,7 +50,7 @@ check_exact_rw() { # check_exact without --read-only (see run_job)
 	if out_exact "$out" "$4"; then ok; else bad "$1 (writable root): expected exactly '$4', got: $out"; fi
 }
 
-for flavor in base node php; do
+for flavor in base node php wp; do
 	img="${PREFIX}${flavor}:dev"
 	if ! docker image inspect "$img" >/dev/null 2>&1; then echo "$img not built: skipped"; skipped=$((skipped + 1)); continue; fi
 	check_exact "$flavor: runs as 61000" "$img" 'id -u; id -g; id -G' $'61000\n61000\n61000'
@@ -96,7 +99,7 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	# Written out by hand so this checks the image independently of the
 	# Dockerfile (packages/mirrors/test/flavors-dockerfiles.test.ts keeps the two equal).
 	php_versions='8.0 8.1 8.2 8.3 8.4 8.5'
-	check_exact "php: version record" "$img" 'tr "\n" " " < /opt/php/versions' "$php_versions "
+	check_exact "php: version record" "$img" 'tr "\n" " " < /opt/php/versions' "${php_versions:-php-not-built} "
 	label="$(docker image inspect "$img" --format '{{index .Config.Labels "org.saturdaydrive.sdrr.php-versions"}}')"
 	[ "$label" = "$php_versions" ] && ok || bad "php: php-versions label '$label'"
 	for v in $php_versions; do
@@ -117,6 +120,32 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	check_exact "php: tools" "$img" 'for c in git jq zip unzip rsync svn; do command -v $c >/dev/null || echo missing $c; done; echo done' 'done'
 	# The JS unit tests: Node 22 from the node flavor's pinned fetch, yarn 1 offline.
 	check_exact "php: node 22 and yarn 1 offline" "$img" 'mkdir -p /tmp/y && cd /tmp/y && echo "{\"packageManager\":\"yarn@1.22.22\"}" > package.json && PATH=/opt/node22/bin:$PATH && node --version && yarn --version' $'v22.23.5\n1.22.22'
+fi
+
+img="${PREFIX}wp:dev"
+if docker image inspect "$img" >/dev/null 2>&1; then
+	# Written out by hand (images/wp/versions.txt is the pin file;
+	# packages/mirrors/test/wp-flavor.test.ts keeps the two equal).
+	wp_versions=$'latest 7.1.5\nprevious 7.0.9\nminimum 6.9.12'
+	check_exact "wp: baked versions" "$img" 'wp-test-setup versions' "$wp_versions"
+	check_exact "wp: php flavor underneath" "$img" 'tr "\n" " " < /opt/php/versions' "${php_versions:-php-not-built} "
+	check_exact "wp: MariaDB is Ubuntu 24.04's" "$img" 'dpkg-query -W -f="\${Version}" mariadb-server-core | grep -cE "^1:10\.11\.[0-9]+-0ubuntu0\.24\.04\.[0-9]+$"' '1'
+	check_exact "wp: nothing under /opt/wp the job can change" "$img" 'find /opt/wp \( ! -user 0 -o -perm /022 \) -print | wc -l' '0'
+	check_exact_rw "wp: baked core not writable by the job" "$img" 'touch /opt/wp/7.1.5/core/x 2>/dev/null && echo WROTE || echo blocked' 'blocked'
+	check_exact "wp: no install-wp-tests.sh anywhere" "$img" 'find / -xdev -name "install-wp-tests.sh" 2>/dev/null | wc -l' '0'
+	for v in 7.1.5 7.0.9 6.9.12; do
+		# Setup, then the pre-installed site answers on the socket.
+		check_exact "wp $v: setup, restored site on the socket" "$img" "set -e; eval \"\$(wp-test-setup $v 2>/dev/null)\"; mariadb --no-defaults --socket=\"\$SDRR_WP_DB_SOCKET\" -N -B -e \"SELECT option_value FROM wordpress_test.wptests_options WHERE option_name = 'siteurl'\"; php -r 'require getenv(\"WP_CORE_DIR\") . \"/wp-includes/version.php\"; echo \$wp_version;'; echo; wp-test-setup stop 2>/dev/null; echo stopped" $'http://example.org\n'"$v"$'\nstopped'
+	done
+	# No network listener: skip_networking on, and no LISTEN socket in the
+	# container's network namespace (state 0A in /proc/net/tcp*).
+	check_exact "wp: database has no TCP listener" "$img" 'eval "$(wp-test-setup latest 2>/dev/null)"; mariadb --no-defaults --socket="$SDRR_WP_DB_SOCKET" -N -B -e "SELECT @@skip_networking, @@log_bin, @@innodb_doublewrite, @@innodb_flush_log_at_trx_commit"; awk "\$4 == \"0A\"" /proc/net/tcp /proc/net/tcp6 2>/dev/null | wc -l' $'1\t0\t0\t2\n0'
+	check_exact "wp: database runs as the job user" "$img" 'eval "$(wp-test-setup latest 2>/dev/null)"; stat -c %u "$(dirname "$SDRR_WP_DB_SOCKET")/data/ibdata1"; ps -o uid= -C mariadbd | tr -d " "' $'61000\n61000'
+	check_exact "wp: datadir on tmpfs refused" "$img" 'SDRR_WP_DIR=/dev/shm/wp wp-test-setup latest >/dev/null 2>&1 && echo STARTED || echo refused' 'refused'
+	check_exact "wp: unknown version refused, no download" "$img" 'wp-test-setup 5.0.0 >/dev/null 2>&1 && echo STARTED || echo refused' 'refused'
+	check_exact "wp: native AIO off on request" "$img" 'eval "$(wp-test-setup latest --no-native-aio 2>/dev/null)"; mariadb --no-defaults --socket="$SDRR_WP_DB_SOCKET" -N -B -e "SELECT @@innodb_use_native_aio"' '0'
+	label="$(docker image inspect "$img" --format '{{index .Config.Labels "org.saturdaydrive.sdrr.php-versions"}}')"
+	[ "$label" = "${php_versions:-php-not-built}" ] && ok || bad "wp: php-versions label '$label' (inherited from php)"
 fi
 
 echo "passed $pass, failed $fail, skipped images $skipped"

@@ -55,22 +55,34 @@ jobs:
         with:
           node-version: 22.23.5
 
-      - name: Offline tests (signature checks, runner and digest pin PRs, check matchers, php install checks)
+      - name: Offline tests (signature checks, runner and digest pin PRs, check matchers, php install checks, wp pins and helpers)
         run: |
           bash images/test-check-lib.sh
           bash images/test-fetch-toolchains.sh
           bash images/test-update-runner.sh
           bash images/test-open-pin-pr.sh
           bash images/test-php-setup.sh
+          bash images/test-wp-pins.sh
+          bash images/test-wp-db.sh
+          bash images/test-wp-test-setup.sh
 
       - name: Build the flavors (verifies every download during the build)
         run: |
-          for t in base node php; do
+          for t in base node php wp; do
             docker build -f images/flavors.Dockerfile --target "$t" -t "sdrr-flavor/$t:dev" images
           done
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' 'sdrr-flavor/*' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Run the flavors as jobs would (read-only, no caps, no network)
         run: bash images/test-flavors-runtime.sh sdrr-flavor/
+
+      # A real WP_UnitTestCase run against each baked WordPress and its
+      # pre-installed database, as a job would: read-only root, no caps, no
+      # network. PHPUnit and the PHPUnit Polyfills are fetched on this hosted
+      # runner first, each pinned by SHA-256 in the script (test-only, never
+      # baked into an image).
+      - name: WordPress integration smoke test (wp flavor)
+        run: bash images/test-wp-smoke.sh sdrr-flavor/wp:dev
 
       - name: Build our mirror images, pull the pinned third-party ones by digest
         run: |
@@ -102,6 +114,7 @@ jobs:
       base: ${{ steps.sign.outputs.base }}
       node: ${{ steps.sign.outputs.node }}
       php: ${{ steps.sign.outputs.php }}
+      wp: ${{ steps.sign.outputs.wp }}
       unbound: ${{ steps.sign.outputs.unbound }}
       apt_cacher_ng: ${{ steps.sign.outputs.apt_cacher_ng }}
       verdaccio: ${{ steps.sign.outputs.verdaccio }}
@@ -112,6 +125,7 @@ jobs:
           - { name: sdrr-base, key: base, file: images/flavors.Dockerfile, target: base, context: images }
           - { name: sdrr-node, key: node, file: images/flavors.Dockerfile, target: node, context: images }
           - { name: sdrr-php, key: php, file: images/flavors.Dockerfile, target: php, context: images }
+          - { name: sdrr-wp, key: wp, file: images/flavors.Dockerfile, target: wp, context: images }
           - { name: sdrr-unbound, key: unbound, file: images/mirrors/unbound.Dockerfile, target: "", context: images/mirrors }
           - { name: sdrr-apt-cacher-ng, key: apt_cacher_ng, file: images/mirrors/apt-cacher-ng.Dockerfile, target: "", context: images/mirrors }
           - { name: sdrr-verdaccio, key: verdaccio, file: images/mirrors/verdaccio.Dockerfile, target: "", context: images/mirrors }
