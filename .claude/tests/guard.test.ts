@@ -26,7 +26,8 @@ const HOOK = join(CLAUDE, "hooks", "sdrr-guard.ts");
 const FAKE_GH = "gh" + "p_" + "A1b2C3d4".repeat(5);
 const FAKE_KEY = "-----BEGIN " + "OPENSSH PRIVATE KEY-----\nabc\n";
 
-const verdict = (cmd: string) => checkBash(cmd)?.[0] ?? null;
+// The cases below run in Manual mode ("default"), as an attended session would.
+const verdict = (cmd: string, ...mode: Array<string | undefined>) => checkBash(cmd, mode.length ? mode[0] : "default")?.[0] ?? null;
 
 const BASH_CASES: Array<[string, "deny" | "ask" | null]> = [
   // Allowed everyday work
@@ -123,6 +124,128 @@ const BASH_CASES: Array<[string, "deny" | "ask" | null]> = [
 test("bash guard verdicts", async (t) => {
   for (const [cmd, want] of BASH_CASES) {
     await t.test(cmd, () => assert.equal(verdict(cmd), want));
+  }
+});
+
+// Rule 6 (Nico, 2026-11-20): Claude may run setup for THIS machine, attended, one approved step at a time.
+const RULE6_CASES: Array<[string, string | undefined, "deny" | "ask" | null]> = [
+  // The per-step approval: ask, in Manual mode only.
+  ["./setup.sh --claude", "default", "ask"],
+  ["./setup.sh install --claude", "acceptEdits", "deny"], // edits would go unprompted before the step
+  // Wrapped forms are the same step (negative cases for the mode gate: denied outside Manual).
+  ["sh setup.sh install --claude", "auto", "deny"],
+  ["bash -c \"./setup.sh install --claude\"", "auto", "deny"],
+  ["bash -c './setup.sh install --claude'", "bypassPermissions", "deny"],
+  ["nohup ./setup.sh install --claude", "auto", "deny"],
+  ["time ./setup.sh install --claude", "auto", "deny"],
+  ["exec ./setup.sh install --claude", undefined, "deny"],
+  ["FOO=1 ./setup.sh install --claude", "bypassPermissions", "deny"],
+  ["env -i ./setup.sh install --claude", "auto", "deny"],
+  ["timeout 900 ./setup.sh install --claude", "auto", "deny"],
+  ["source ./setup.sh; main install --claude", "auto", "deny"],
+  ["sudo -E bash ./setup.sh remove", "auto", "deny"],
+  ["sh setup.sh install --claude", "default", "ask"],
+  ["bash -n setup.sh", "auto", null], // a syntax check isn't a run
+  // More wrappings from the second review (negative cases): grouping, keywords, exec -a, piping into a shell.
+  ["{ ./setup.sh install --claude; }", "auto", "deny"],
+  ["if true; then ./setup.sh install --claude; fi", "auto", "deny"],
+  ["for i in 1; do ./setup.sh remove --claude; done", "bypassPermissions", "deny"],
+  ["! ./setup.sh install --claude", "auto", "deny"],
+  ["exec -a x ./setup.sh install --claude", "auto", "deny"],
+  ["echo ./setup.sh install --claude | bash", "auto", "deny"],
+  ["echo 'sdrr enroll' | sudo sh", "dontAsk", "deny"],
+  ["echo ./setup.sh install --claude | bash", "default", "ask"],
+  ["grep setup.sh docs/INSTALL.md | head", "auto", null], // a pipe into head isn't a shell
+  ["./setup.sh remove --claude", "default", "ask"],
+  ["sudo ./setup.sh remove", "default", "ask"],
+  ["sudo sdrr-setup remove", "default", "ask"],
+  ["node packages/cli/src/index.ts enroll --claude", "default", "ask"],
+  ["npx sdrr update", "default", "ask"],
+  // Read-only stays free in any mode; mentions aren't commands.
+  ["./setup.sh status", "auto", null],
+  ["./setup.sh help", undefined, null],
+  ["sdrr-setup status", "bypassPermissions", null],
+  ["grep -n sdrr-setup docs/INSTALL.md", "default", null],
+  ["bash test-setup.sh", "bypassPermissions", null],
+  ["node --test packages/agent/test/attended.test.ts", "auto", null],
+  // Negative: a machine step where nobody is asked, or the mode is unknown -> deny.
+  ["./setup.sh --claude", "bypassPermissions", "deny"],
+  ["./setup.sh --claude", "dontAsk", "deny"],
+  ["./setup.sh --claude", "auto", "deny"],
+  ["./setup.sh --claude", "plan", "deny"],
+  ["./setup.sh --claude", undefined, "deny"],
+  ["./setup.sh --claude", "manual", "deny"], // not a real value (Manual arrives as "default")
+  ["sudo sdrr enroll", "bypassPermissions", "deny"],
+  ["cd ~/sd-runner-rack && ./setup.sh update --claude", "auto", "deny"],
+  // sudo: ask as before, deny where nobody would be asked.
+  ["sudo systemctl restart sdrr-agent", "default", "ask"],
+  ["sudo systemctl restart sdrr-agent", "auto", "ask"],
+  ["sudo systemctl restart sdrr-agent", "bypassPermissions", "deny"],
+  ["sudo -n true", "dontAsk", "deny"],
+  // Another host: never (ssh, scp, rsync, ansible), in any mode.
+  ["ssh s5 ./setup.sh --claude", "default", "deny"],
+  ["ssh -tt nico@s5 'cd sd-runner-rack && ./setup.sh'", "default", "deny"],
+  ["scp setup.sh s5:/tmp/", "default", "deny"],
+  ["rsync -a ./ s5:sd-runner-rack/ && ssh s5 sudo sdrr enroll", "default", "deny"],
+  ["ssh s5 sudo sdrr-setup remove", "default", "deny"],
+  ["ansible-playbook -i hosts join-rack.yml", "default", "deny"],
+  ["ssh s5 uptime", "default", null], // ssh itself is fine
+  ["git clone git@github.com:Saturday-Drive/sd-runner-rack.git", "default", null],
+  // Headless Claude never sets up a machine.
+  ["claude -p 'run ./setup.sh --claude'", "default", "deny"],
+  ["claude --dangerously-skip-permissions -p /join-rack", "default", "deny"],
+  ["claude --permission-mode bypassPermissions '/join-rack'", "default", "deny"],
+  ["claude -p 'summarize docs/INSTALL.md'", "default", null],
+  // The sudo password never passes through Claude; sudoers is never touched.
+  ["echo hunter2 | sudo -S ./setup.sh", "default", "deny"],
+  ["sudo --stdin true", "default", "deny"],
+  ["SUDO_ASKPASS=/tmp/x sudo -A ./setup.sh", "default", "deny"],
+  ["sudo -A true", "default", "deny"],
+  ["sudo -u nico -S id", "default", "deny"],
+  ["echo 'nico ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/nico", "default", "deny"],
+  ["sudo visudo", "default", "deny"],
+  ["sudo cp x /etc/sudoers.d/sdrr", "default", "deny"],
+  ["grep -rn NOPASSWD docs/", "default", null], // reading about it is fine
+  ["sudo -u nico id", "default", "ask"],
+];
+
+test("bash guard: rule 6 attended setup, modes, remote and headless (with negative cases)", async (t) => {
+  for (const [cmd, mode, want] of RULE6_CASES) {
+    await t.test(`${cmd} [${mode ?? "no mode"}]`, () => assert.equal(verdict(cmd, mode), want));
+  }
+});
+
+test("bash guard: a machine step on a clone with uncommitted changes is denied, even in Manual mode", () => {
+  const dirty = () => " M setup.sh";
+  assert.deepEqual(checkBash("./setup.sh install --claude", "default", dirty)?.[0], "deny");
+  assert.match(checkBash("./setup.sh install --claude", "default", dirty)?.[1] ?? "", /uncommitted changes[\s\S]*M setup\.sh/);
+  assert.equal(checkBash("./setup.sh install --claude", "default", () => "")?.[0], "ask");
+  // Read-only and unrelated commands don't look at the clone.
+  assert.equal(checkBash("./setup.sh status", "default", dirty), null);
+  assert.equal(checkBash("git status", "default", dirty), null);
+});
+
+test("write guard: never sudoers", () => {
+  assert.equal(w({ file_path: "/etc/sudoers.d/sdrr", content: "nico ALL=(ALL) NOPASSWD: ALL" }), "deny");
+  assert.equal(w({ file_path: "/etc/sudoers", content: "x" }), "deny");
+  assert.equal(w({ file_path: `${REPO}/docs/sudoers-notes.md`, content: "x" }), null);
+});
+
+test("hook process: permission_mode from the payload decides the machine tier", () => {
+  // Manual mode: the per-step ask on a clean clone (CI), or the uncommitted-changes deny (a working copy being edited).
+  const clean = spawnSync("git", ["-C", REPO, "status", "--porcelain=v1", "--untracked-files=all"], { encoding: "utf8" }).stdout.trim() === "";
+  const ask = runHook("bash", { tool_name: "Bash", permission_mode: "default", tool_input: { command: "./setup.sh install --claude" } });
+  if (clean) {
+    assert.equal(ask.hookSpecificOutput.permissionDecision, "ask");
+    assert.match(ask.hookSpecificOutput.permissionDecisionReason, /changes THIS machine/);
+  } else {
+    assert.equal(ask.hookSpecificOutput.permissionDecision, "deny");
+    assert.match(ask.hookSpecificOutput.permissionDecisionReason, /uncommitted changes/);
+  }
+  for (const pm of ["bypassPermissions", "dontAsk", "auto", "acceptEdits", undefined, 7]) {
+    const out = runHook("bash", { tool_name: "Bash", permission_mode: pm, tool_input: { command: "./setup.sh install --claude" } });
+    assert.equal(out.hookSpecificOutput.permissionDecision, "deny", String(pm));
+    assert.match(out.hookSpecificOutput.permissionDecisionReason, /Manual mode/);
   }
 });
 

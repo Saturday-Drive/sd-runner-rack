@@ -392,7 +392,7 @@ COPY wp-e2e/fetch-e2e.sh /fetch/fetch-e2e.sh
 ARG TARGETARCH
 # Cypress 14.5.4 (2025-08-07, the last 14.x), the version the E2E toolkit's
 # lockfile resolves `cypress ^14.0.2` to (images/wp-e2e/toolkit.package-lock.json;
-# images/wp-e2e/toolkit-lock.test.ts keeps the two equal). SHA-256 from our own
+# packages/mirrors/test/wp-e2e-flavor.test.ts keeps them equal). SHA-256 from our own
 # download on 2026-11-20; the SHA-512 is the one cdn.cypress.io publishes
 # (x-amz-meta-checksum, what Cypress's own installer checks), and our
 # download matched it.

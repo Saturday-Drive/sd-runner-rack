@@ -26,7 +26,7 @@ const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-7", labels: ["self-ho
 const CONFIG: JobConfig = {
   runtime: "gvisor", runnerDeadline: null, probeNode: "/usr/local/bin/node", dnsIp: "10.214.0.53",
   mirrors: spec().mirrors, resolvers: spec().resolvers, limits: { memory: "5.5g", cpus: "4", pids: 4096 },
-  diskFloorBytes: 10 * GIB, jobMaxMs: 3_600_000, spec: spec(),
+  diskFloorBytes: 10 * GIB, jobMaxMs: 3_600_000, spec: spec(), rackLabel: "sd-rack",
 };
 
 /** The rack engine's daemon.json as enroll writes it, in the test dir. */
@@ -630,4 +630,24 @@ test("preflight: rules loaded without the drop, but the decision now says drop -
   assert.equal(r.kind, "unhealthy");
   assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /^rules: .*chain forward lacks/.test(p)));
   assert.deepEqual(jitCalls, [], "never asks for a job");
+}));
+
+test("a runner whose rack label isn't this machine's live tier is never started (both ways)", () => withTmp(async (dir) => {
+  // Enrolled as standard (broker mints sd-rack), but the RAM now makes it small.
+  const drift = await setup(dir, {}, { jit: async () => JIT });
+  const r = await runOneJob(drift.d, { ...CONFIG, rackLabel: "sd-rack-small" }, 0);
+  assert.ok(r.kind === "refused" && /labelled sdrr-abcdefghij-0-7 sd-rack, but this machine's RAM now makes it sd-rack-small: no runner started/.test(r.problems[0]!), JSON.stringify(r));
+  // Enrolled as small, measured standard now: still refused (small-tier settings vs what the label promises).
+  const up = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: ["self-hosted", "sd-rack-small", "linux", "x64"] }) });
+  const r2 = await runOneJob(up.d, CONFIG, 0);
+  assert.ok(r2.kind === "refused" && /sd-rack-small, but this machine's RAM now makes it sd-rack/.test(r2.problems[0]!), JSON.stringify(r2));
+  // No rack label at all.
+  const none = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: ["self-hosted", "linux", "x64"] }) });
+  const r3 = await runOneJob(none.d, CONFIG, 0);
+  assert.ok(r3.kind === "refused" && /without a rack label/.test(r3.problems[0]!), JSON.stringify(r3));
+  for (const s of [drift, up, none]) assert.ok(![...s.host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "only the self-test ran");
+  // Matching small tier: the job runs.
+  const ok = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: ["self-hosted", "sd-rack-small", "linux", "x64"] }) });
+  const r4 = await runOneJob(ok.d, { ...CONFIG, rackLabel: "sd-rack-small" }, 0);
+  assert.equal(r4.kind, "done", JSON.stringify(r4));
 }));

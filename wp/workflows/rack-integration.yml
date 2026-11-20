@@ -1,0 +1,248 @@
+# rack-integration.yml: the rack lane for WordPress integration tests
+# (WP_UnitTestCase) on the wp image flavor (docs/WP-TESTING.md 2.2, 2.4, 2.5,
+# rollout step 7).
+#
+# A TEMPLATE kept in sd-runner-rack for review, like rack-unit.yml. It goes
+# live only when an engineer copies it to
+# Saturday-Drive/nf-workflows/.github/workflows/rack-integration.yml and an
+# org owner adds that exact ref to the runner group (wp/workflows/README.md).
+# wp/workflows/check-rack-workflow.ts checks the rules below; it is a
+# guardrail for review, not the boundary (CODEOWNERS review on nf-workflows
+# and pick-runner's runtime secrets guard are). Run it on the copy:
+#   node wp/workflows/check-rack-workflow.ts path/to/rack-integration.yml
+#
+# Generic for any WordPress plugin, theme or site whose suite uses
+# WordPress's own test library (WP_UnitTestCase) and gets PHPUnit and the
+# PHPUnit Polyfills from its own Composer dev dependencies. The caller picks
+# PHP versions x WordPress versions x multisite off/on. The wp flavor bakes
+# WordPress latest, previous and minimum (images/wp/versions.txt), each with
+# its test library and a pre-installed database, and MariaDB on a socket
+# inside the job: no Docker, no download, no install-wp-tests.sh.
+#
+# NO HOSTED FALLBACK, on purpose. GitHub's hosted images have no /opt/wp, and
+# installing WordPress there would mean a second, unpinned path (downloads,
+# a MySQL service) to keep safe and in step. So the rack job runs only when
+# pick-runner finds an idle img-wp rack runner; otherwise it is SKIPPED, and
+# the repo's own hosted integration job, as today, is the required check.
+# Until the wp flavor's digest is pinned (images/flavors.json, MANUAL-CHECKLIST
+# 6.3), no machine advertises img-wp, so every run skips here.
+#
+# The rules are rack-unit.yml's (WP-TESTING 2.2, THREAT-MODEL rule 3), each
+# checked by the checker:
+#   - permissions: {} here; `contents: read` on the rack job; `id-token: write`
+#     only on the hosted pick job. The caller's job grants those two.
+#   - No secrets: nothing reads `secrets.*`, no credential input, and the
+#     pick job fails the run unless the secrets context holds only
+#     github_token. The rack job `needs: pick` plainly, never with always().
+#   - Events: the job-level if: allows only push and same-repo pull_request,
+#     and only when pick chose the rack.
+#   - Checkout keeps no credentials. GITHUB_TOKEN reaches Composer through
+#     COMPOSER_AUTH on the composer install step only.
+#   - Caches: only Composer's download cache, restore on every event, saved
+#     only on a push to the default branch. No restore-keys.
+#   - wp-test-setup runs as `eval "$(wp-test-setup ...)"` under set -euo
+#     pipefail, and the step then checks what the tests need is really there,
+#     so a failed setup fails the job (never tests against nothing).
+#   - No coverage, no Codecov, no private packages, every uses: pinned to a
+#     full commit SHA, no `${{ }}` inside a run: body.
+#
+# Nothing here has run on GitHub or a rack runner yet (tested against fakes).
+
+name: rack-integration
+
+on:
+  workflow_call:
+    inputs:
+      php-versions:
+        description: PHP versions to test, as a JSON array of strings, e.g. '["8.1","8.4"]'. Each must be one the image ships (8.0-8.5); any other fails the job.
+        type: string
+        required: true
+      wp-versions:
+        description: WordPress versions, as a JSON array of strings, e.g. '["latest","minimum"]'. Each is latest, previous, minimum or an exact version the wp image bakes (wp-test-setup versions); any other fails the job, there is no download.
+        type: string
+        required: false
+        default: '["latest"]'
+      multisite:
+        description: Multisite runs, as a JSON array of booleans, '[false]' (single site), '[true]' or '[false,true]' (both).
+        type: string
+        required: false
+        default: "[false]"
+      test-command:
+        description: The test command, run with bash in the working directory after WordPress is set up (WP_TESTS_DIR, WP_CORE_DIR and the rest exported). No coverage.
+        type: string
+        required: false
+        default: vendor/bin/phpunit
+      working-directory:
+        description: Directory with composer.json, relative to the repo root (no .. and not absolute).
+        type: string
+        required: false
+        default: "."
+      composer-flags:
+        description: Extra flags for composer install, e.g. "--no-scripts". Only --flag or --flag=value words. --prefer-dist is always set.
+        type: string
+        required: false
+        default: ""
+
+permissions: {}
+
+jobs:
+  # Hosted, a few seconds: refuses secrets, then asks the broker whether an
+  # idle img-wp rack runner exists. The fallback is never used for a job
+  # here (the rack job skips instead), but pick-runner needs one.
+  pick:
+    name: rack pick
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      source: ${{ steps.pick.outputs.source }}
+    steps:
+      - id: pick
+        uses: Saturday-Drive/sd-runner-rack/actions/pick-runner@84b6c8cbbb46142a1c7ee1ff69d1a29cbc034a7c # main 2026-11-20
+        with:
+          labels: '["self-hosted","sd-rack","linux","x64","img-wp"]'
+          fallback: '"ubuntu-latest"'
+          secrets-json: ${{ toJSON(secrets) }}
+
+  # The rack job only: one per PHP x WordPress x multisite, no coverage.
+  integration:
+    name: rack integration (PHP ${{ matrix.php }}, WP ${{ matrix.wp }}, multisite ${{ matrix.multisite }})
+    needs: pick
+    if: (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && needs.pick.outputs.source == 'rack'
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
+    permissions:
+      contents: read
+    timeout-minutes: 30 # fixed: a rack job holds a team machine (the checker allows 1-60)
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ${{ fromJSON(inputs.php-versions) }}
+        wp: ${{ fromJSON(inputs.wp-versions) }}
+        multisite: ${{ fromJSON(inputs.multisite) }}
+    steps:
+      - name: Check out (no credentials kept)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Before anything uses them: the inputs this job turns into paths,
+      # command words or wp-test-setup arguments. A wrong value is a workflow
+      # bug, so the job fails.
+      - name: Check inputs
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+          WP_WANT: ${{ matrix.wp }}
+          WP_MULTISITE_ON: ${{ matrix.multisite }}
+          WORKDIR: ${{ inputs.working-directory }}
+          COMPOSER_FLAGS: ${{ inputs.composer-flags }}
+        run: |
+          [[ "$PHP_VERSION" =~ ^8\.[0-9]$ ]] || { echo "::error::bad PHP version '$PHP_VERSION' (want 8.X)"; exit 1; }
+          [[ "$WP_WANT" =~ ^(latest|previous|minimum|[0-9]+\.[0-9]+(\.[0-9]+)?)$ ]] || { echo "::error::bad WordPress version '$WP_WANT' (want latest, previous, minimum or X.Y[.Z])"; exit 1; }
+          [[ "$WP_MULTISITE_ON" =~ ^(true|false)$ ]] || { echo "::error::multisite must be true or false, got '$WP_MULTISITE_ON'"; exit 1; }
+          case "$WORKDIR" in
+            /*|..|../*|*/..|*/../*) echo "::error::working-directory must be relative, without .."; exit 1 ;;
+          esac
+          [[ "$WORKDIR" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::working-directory has unexpected characters"; exit 1; }
+          [ -f "$WORKDIR/composer.json" ] || { echo "::error::no composer.json in $WORKDIR"; exit 1; }
+          read -ra flags <<< "$COMPOSER_FLAGS"
+          for f in "${flags[@]}"; do
+            [[ "$f" =~ ^--[a-z][a-z0-9-]*(=[A-Za-z0-9._,/-]+)?$ ]] || { echo "::error::composer flag '$f' is not --flag or --flag=value"; exit 1; }
+          done
+
+      # The wp flavor is built on php: every version under /opt/php/<ver>/bin,
+      # listed in /opt/php/versions. A version the image doesn't have fails.
+      - name: PHP from the image
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+        run: |
+          [ -r /opt/php/versions ] || { echo "::error::/opt/php/versions missing: not the php or wp flavor"; exit 1; }
+          grep -qxF "$PHP_VERSION" /opt/php/versions || { echo "::error::PHP $PHP_VERSION is not in this image: $(tr '\n' ' ' < /opt/php/versions)"; exit 1; }
+          [ -x "/opt/php/$PHP_VERSION/bin/php" ] || { echo "::error::/opt/php/$PHP_VERSION/bin/php missing"; exit 1; }
+          echo "/opt/php/$PHP_VERSION/bin" >> "$GITHUB_PATH"
+
+      - name: Show PHP (no coverage)
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+        run: |
+          got="$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')"
+          [ "$got" = "$PHP_VERSION" ] || { echo "::error::php is $got, wanted $PHP_VERSION"; exit 1; }
+          if php -m | grep -qixE 'xdebug|pcov'; then echo "::error::a coverage extension is loaded"; exit 1; fi
+          php -v
+          composer --version
+
+      # Composer's download cache, exactly as in rack-unit.yml (CACHING C1;
+      # WP-TESTING 2.4.3): one fixed path, keyed by OS, PHP version and
+      # composer.lock, no restore-keys; restored on every event, saved only
+      # on pushes to the default branch. The WordPress version doesn't change
+      # what Composer downloads, so it isn't in the key.
+      - name: Restore the Composer download cache
+        id: composer-cache
+        if: hashFiles(format('{0}/composer.lock', inputs.working-directory)) != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/sdrr-composer-cache
+          key: composer-${{ runner.os }}-php${{ matrix.php }}-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory)) }}
+
+      # The only step that sees a token: the job's own GITHUB_TOKEN
+      # (read-only, this repo, ends with the job), against GitHub's anonymous
+      # API rate limit from a home IP. Never job-wide, never
+      # `composer config -g github-oauth`.
+      - name: composer install
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
+          COMPOSER_CACHE_DIR: /tmp/sdrr-composer-cache
+          COMPOSER_FLAGS: ${{ inputs.composer-flags }}
+        run: |
+          read -ra flags <<< "$COMPOSER_FLAGS"
+          composer install --prefer-dist --no-interaction --no-progress "${flags[@]}"
+
+      # Only a push to the default branch saves, only when the exact key
+      # wasn't already there. Matrix jobs with the same PHP version share a
+      # key: the first to finish saves it, the others find it reserved.
+      - name: Save the Composer download cache (default-branch pushes only)
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.composer-cache.outputs.cache-hit != 'true' && steps.composer-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/sdrr-composer-cache
+          key: ${{ steps.composer-cache.outputs.cache-primary-key }}
+
+      # WordPress and the tests in one shell, so the environment wp-test-setup
+      # exports (and the database it starts) is exactly what the tests see.
+      # wp-test-setup (images/wp/wp-test-setup) resolves the version against
+      # /opt/wp/versions (no download fallback), copies that core to the
+      # job's SSD scratch (/tmp/sdrr-wp, never tmpfs), starts MariaDB on a
+      # socket from the baked database, and prints export lines. On failure
+      # its output ends with `false`, so the eval fails; the checks after it
+      # catch a setup that died without printing anything.
+      - name: WordPress (baked) and tests (no coverage)
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          WP_WANT: ${{ matrix.wp }}
+          WP_MULTISITE_ON: ${{ matrix.multisite }}
+          XDEBUG_MODE: "off"
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: |
+          set -euo pipefail
+          [ -r /opt/wp/versions ] || { echo "::error::/opt/wp/versions missing: not the wp flavor"; exit 1; }
+          awk -v w="$WP_WANT" '$1 == w || $2 == w { found = 1 } END { exit !found }' /opt/wp/versions || { echo "::error::WordPress $WP_WANT is not baked into this image (it has: $(awk '{printf "%s (%s) ", $2, $1}' /opt/wp/versions))"; exit 1; }
+          command -v wp-test-setup >/dev/null || { echo "::error::wp-test-setup missing: not the wp flavor"; exit 1; }
+          args=("$WP_WANT")
+          if [ "$WP_MULTISITE_ON" = true ]; then args+=(--multisite); fi
+          # Only what wp-test-setup exports may pass the checks below.
+          unset WP_VERSION WP_TESTS_DIR WP_CORE_DIR SDRR_WP_DB_SOCKET WP_MULTISITE WP_TESTS_SKIP_INSTALL
+          eval "$(wp-test-setup "${args[@]}")"
+          [ -n "${WP_VERSION:-}" ] || { echo "::error::no WP_VERSION exported: the WordPress setup failed"; exit 1; }
+          [ -f "${WP_TESTS_DIR:-/nonexistent}/includes/bootstrap.php" ] || { echo "::error::WP_TESTS_DIR has no includes/bootstrap.php"; exit 1; }
+          [ -f "${WP_CORE_DIR:-/nonexistent}/wp-includes/version.php" ] || { echo "::error::WP_CORE_DIR has no wp-includes/version.php"; exit 1; }
+          [ -S "${SDRR_WP_DB_SOCKET:-/nonexistent}" ] || { echo "::error::no database socket at '${SDRR_WP_DB_SOCKET:-}'"; exit 1; }
+          if [ "$WP_MULTISITE_ON" = true ]; then
+            [ "${WP_MULTISITE:-}" = 1 ] || { echo "::error::multisite asked for, but WP_MULTISITE is not 1"; exit 1; }
+          else
+            [ -z "${WP_MULTISITE:-}" ] || { echo "::error::single site asked for, but WP_MULTISITE is set"; exit 1; }
+          fi
+          echo "WordPress $WP_VERSION (asked for $WP_WANT), multisite $WP_MULTISITE_ON"
+          bash -c "$TEST_COMMAND"

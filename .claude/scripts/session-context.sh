@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# sd-runner-rack session bootstrap. Runs on SessionStart; whatever it prints
-# is added to Claude's context. Kept short on purpose: it's paid for in every
-# session. Best-effort: nothing here may block or fail the session start.
+# sd-runner-rack session bootstrap. Runs on SessionStart and prints one JSON
+# object: hookSpecificOutput.additionalContext is added to Claude's context,
+# and (on a spare computer, not a dev clone) systemMessage tells the person
+# about /join-rack. Kept short on purpose: it's paid for in every session.
+# Best-effort: nothing here may block or fail the session start.
 
 set +e
+# Tests pass the Node candidates as arguments after --candidates (never an env var).
+NODE_CANDIDATES=() USE_CANDIDATES=""
+[ "${1:-}" = --candidates ] && { shift; NODE_CANDIDATES=("$@"); USE_CANDIDATES=1; }
 cd "$(dirname "$0")/../.." || exit 0
 
+# Everything Claude gets as context (plain text; wrapped in JSON at the end).
+context_text() {
 echo "## sd-runner-rack session bootstrap"
 echo
 
@@ -31,7 +38,7 @@ fi
 echo "Hard rules: CLAUDE.md, docs/THREAT-MODEL.md, docs/CACHING.md (C1-C9)."
 echo "Kit: skills \`sdrr-rules\`, \`sdrr-code\`, \`sdrr-bench\`, \`sdrr-docs\`; agents \`rack-security-reviewer\`, \`isolation-auditor\`,"
 echo "\`docs-consistency\`, \`bench-analyst\`, \`supply-chain-auditor\`, \`upstream-fact-checker\`;"
-echo "commands \`/rack-review\`, \`/threat-check\`, \`/check-docs\`, \`/bench-status\`, \`/pin-check\`, \`/milestone\`, \`/s5-runbook\`, \`/s5-setup\`."
+echo "commands \`/join-rack\`, \`/leave-rack\`, \`/rack-review\`, \`/threat-check\`, \`/check-docs\`, \`/bench-status\`, \`/pin-check\`, \`/milestone\`, \`/s5-runbook\`, \`/s5-setup\`."
 echo
 
 # --- git state
@@ -80,4 +87,74 @@ prs=""
       --json number,title,isDraft --jq '.[] | "- #\(.number)\(if .isDraft then " [draft]" else "" end) \(.title)"' 2>/dev/null)
 echo "### Open PRs"
 echo "${prs:-_(none, or gh unavailable)_}"
+}
+
+# --- Joining this computer to the rack (THREAT-MODEL rule 6, 2026-11-20).
+# A fresh `claude` in a clone on a spare computer should tell the PERSON at
+# once about /join-rack: systemMessage is shown to them, additionalContext
+# only to Claude. Read-only: existence checks only; nothing is read from
+# /etc/sd-runner-rack (the agent's config).
+#   machine  a clone without node_modules, not on WSL (a spare computer)
+#   dev      a development clone (node_modules present, or WSL)
+# SDRR_SESSION_ROLE=machine|dev overrides the guess and SDRR_SESSION_ROOT
+# prefixes the system paths checked (both for tests).
+machine_role() {
+	case "${SDRR_SESSION_ROLE:-}" in machine|dev) echo "$SDRR_SESSION_ROLE"; return ;; esac
+	if [ -d node_modules ] || grep -qi microsoft /proc/version 2>/dev/null; then echo dev; else echo machine; fi
+}
+machine_state() {
+	local r="${SDRR_SESSION_ROOT:-}"
+	if [ -e "$r/usr/local/sbin/sdrr-setup" ] || [ -e "$r/etc/sd-runner-rack/agent.json" ]; then echo enrolled; else echo new; fi
+}
+# A Node that can run the project guard (.claude/hooks/sdrr-guard.sh has the
+# same check): 22.18+ with TypeScript support. Ubuntu's nodejs package lacks
+# it (issue #20). --candidates replaces the list (tests).
+guard_node_ok() {
+	local n v a b ts
+	while IFS= read -r n; do
+		[ -n "$n" ] && [ -x "$n" ] || continue
+		v="$(timeout 2 "$n" --version 2>/dev/null </dev/null)" || continue
+		v="${v#v}"; IFS=. read -r a b _ <<<"$v"
+		[[ "$a" =~ ^[0-9]+$ ]] && [[ "${b:-}" =~ ^[0-9]+$ ]] || continue
+		(( a > 22 || (a == 22 && b >= 18) )) || continue
+		ts="$(timeout 2 "$n" -p 'process.features.typescript' 2>/dev/null </dev/null)" || continue
+		{ [ "$ts" = strip ] || [ "$ts" = transform ]; } && return 0
+	done < <(if [ -n "${USE_CANDIDATES:-}" ]; then printf '%s\n' "${NODE_CANDIDATES[@]}"; else printf '%s\n' /opt/sdrr/node/v*/bin/node /usr/bin/node /usr/local/bin/node; command -v node; fi)
+	return 1
+}
+node_note() {
+	guard_node_ok && return 0
+	echo "FIRST: this computer has no Node.js 22.18+ with TypeScript support (Ubuntu's nodejs package doesn't have it), which the project's safety guard needs; until it does, Claude refuses every setup step. In a terminal here, run: ./setup.sh node (installs a signature-verified Node in /opt/sdrr/node; ./setup.sh remove undoes it), then restart claude. "
+}
+join_message() {
+	node_note | tr -d '\n'
+	if [ "$(machine_state)" = enrolled ]; then
+		echo "sd-runner-rack: this computer is in the rack. Type /join-rack status to check it, or /leave-rack to remove it. Claude asks you before every change, and you type the sudo password yourself (never into the chat)."
+	else
+		echo "sd-runner-rack: to add this computer to the rack as a CI runner, type /join-rack. Claude checks the machine first (read-only), explains each step and asks you before every change; you type the sudo password yourself, never into the chat."
+	fi
+}
+join_context() {
+	echo
+	echo "### This machine"
+	if guard_node_ok; then echo "- guard Node: ok (22.18+ with TypeScript)."
+	else echo "- guard Node: MISSING (no Node 22.18+ with TypeScript support): the guard runs as its bash fallback, which denies every setup, sudo, ssh and scan command and asks for everything else. The person runs \`./setup.sh node\` in their own terminal first (never Claude), then restarts claude."; fi
+	echo "- role: $(machine_role), rack state: $(machine_state). Join a spare computer: \`/join-rack\` (check: \`/join-rack status\`; remove: \`/leave-rack\`)."
+	echo "- Rule 6: Claude runs \`./setup.sh <cmd> --claude\` only for THIS machine, attended, in Manual mode, one approved step at a time; the person types the sudo password into the system askpass window or their own terminal. Never another host, never headless."
+}
+
+# JSON-escape stdin as one string (control characters other than tab and newline are dropped).
+json_str() {
+	local s
+	s="$(tr -d '\000-\010\013\014\016-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }')"
+	printf '"%s"' "$s"
+}
+
+ctx="$( { context_text; join_context; } | json_str )"
+if [ "$(machine_role)" = machine ]; then
+	msg="$(join_message | json_str)"
+	printf '{"systemMessage":%s,"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":%s}}\n' "$msg" "$ctx"
+else
+	printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":%s}}\n' "$ctx"
+fi
 exit 0

@@ -4,6 +4,8 @@ description: Produce the exact, copy-pasteable command list for setting up and t
 
 Scope: `$ARGUMENTS` (empty = everything that is possible right now, in checklist order).
 
+**Overlap with `/join-rack`:** joining, checking and removing *any* spare computer from a Claude Code session running **on that computer** is `/join-rack` / `/leave-rack` (`.claude/commands/join-rack.md`). This command stays for Nico's s5 test sessions driven from WSL: the full MANUAL-CHECKLIST command list (refusal checks, isolation checks, the live runners), which he runs himself over `ssh -t`. Never run anything on s5 from here; for the checklist's "setup via Claude" check (8.9), Nico starts `claude` on s5 itself and types `/join-rack`.
+
 **The source is `docs/MANUAL-CHECKLIST.md`**: steps 7 (prepare s5), 8 (`./setup.sh`), 9 (isolation), 13 (remove). Read the steps in scope **now** and copy their commands and "Expect" lines from the doc, so the runbook can't drift from it. Don't invent commands; if the doc lacks one you need, say so and leave a placeholder for Nico.
 
 1. Load the `sdrr-rules` skill and recall the project memory about s5 (address, sudo, live runners, network quirks, Node). Never write s5's address or other home-LAN details into the repo.

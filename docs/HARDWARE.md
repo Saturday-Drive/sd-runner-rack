@@ -10,7 +10,9 @@
 | **A host OS that still gets security updates** | A host that can't be patched can't be trusted to enforce isolation (THREAT-MODEL). |
 | **Hardware virtualization (VT-x / AMD-V)**, if M2 picks the micro-VM runtime, and always on v1.1 macOS/Windows hosts | Micro-VMs, and the rack VM. Most 64-bit Intel/AMD CPUs since about 2008 have it, but it may need enabling in the BIOS. |
 | **60 GB free disk** | Image flavors (~10 GB), cache mirrors (10–30 GB), job workspace |
-| **RAM: 4 GB minimum** (one job slot, tight) | The job, the runtime overhead and the mirrors (a few hundred MB) |
+| **RAM: 4 GB for a standard machine** (one job slot, tight). **3 GiB is the floor**: from 3 GiB up to the 4 GB class, a machine joins as a [low-memory machine](#low-memory-machines) | The job, the runtime overhead and the mirrors (a few hundred MB) |
+
+Software: nothing to install first. `./setup.sh` installs the pinned Node 22 itself; an existing Node counts only if it can run TypeScript (an upstream build: Ubuntu's `nodejs` package can't, see [INSTALL.md](INSTALL.md#before-you-start)).
 
 Recommended:
 - **An SSD.** `npm ci` and `git checkout` on a spinning disk are much slower, and the mirrors live on this disk too. A cheap SATA SSD is the best upgrade for an old machine.
@@ -34,6 +36,28 @@ Recommended:
 - **Real data:** a 2017 laptop (i7-7500U, 2 cores / 4 threads, 8 GB, SSD) on Ubuntu ran a JS lint/test/typecheck job in 302–474 s. The same job takes about 393 s on a GitHub-hosted runner. So mid-2010s machines with an SSD are comparable to hosted runners.
 - Older or HDD machines will be slower. `sdrr doctor` runs a short benchmark (CPU, disk, network) and shows the result, so the owner can decide.
 - **The rack VM costs RAM and some CPU.** An 8 GB Mac or Windows PC gives the VM about 4–5 GB, so the same old machine does more on Ubuntu.
+
+## Low-memory machines
+
+A laptop with 4 GB of RAM often shows only about 3.2 GiB to the OS (the integrated GPU keeps the rest). That puts it in RAM class 2 GB (`ram-2gb`), below the 4 GB a standard machine needs. Instead of refusing it, the rack takes it as a **low-memory machine**, for light jobs only (lint, small unit tests, scripts):
+
+| | Standard machine | Low-memory machine |
+|---|---|---|
+| RAM the OS reports | RAM class 4 GB and up (about 3.4 GiB and up) | 3.0 GiB up to that |
+| Job slots | 1, or 2 from 16 GB | **1** |
+| Rack label | `sd-rack` | **`sd-rack-small` instead** |
+| Package mirrors (npm, PyPI, …) | as the rack configuration says | **off**: jobs use the public registries, lockfile integrity still checked ([CACHING](CACHING.md) C9) |
+| DNS cache | on | **on**: it's the only resolver a job may reach ([THREAT-MODEL](THREAT-MODEL.md) rule 4) |
+| Job memory cap | RAM − 1.5 GiB, split across slots, no swap | the same rule: about 1.5–1.8 GiB, no swap |
+
+- **Why a different label, not just `ram-2gb`:** GitHub gives a job any runner that has **all** the labels the job asks for. A normal job asking for `[self-hosted, sd-rack, linux, x64]` would match a machine with `ram-2gb` too. Only a machine without `sd-rack` is safe from it, so low-memory machines carry `sd-rack-small` instead. A job lands there only if it asks for `sd-rack-small`.
+- **Isolation is the same.** Same runtime, container flags, firewall rules and self-test. Only the memory cap is smaller. By design, a job that goes over its cap is killed inside its container. Both agent processes and the rack engine run with `OOMScoreAdjust=-500`, so when the host runs out of memory the kernel should pick a job before any of them (the DNS cache has no such protection). 🔶 until checked (below).
+- **Below 3 GiB:** `sdrr doctor` fails, the broker refuses enrollment, and the agent runs no slot and logs why.
+- **Decided in one place:** `memoryTier` in `packages/shared/src/labels.ts`. The broker, the agent and `doctor` all use it, with RAM measured the same way (MemTotal in GiB, to one decimal). The broker derives the labels from the RAM the machine reported at enrollment, which an admin approves; the machine never sends labels.
+- **If the RAM changes after enrollment** (a kernel update can move MemTotal a little), the tier the agent measures now may differ from the broker's labels. Then the agent refuses to start any runner it's given (`rackLabel` in `packages/agent/src/job.ts`) until the machine is enrolled again. Package mirrors still running from before are stopped at the next quota round.
+- 🔶 **Untested on a real machine.** It has only been tested against fakes. Still to check on a real low-memory host: a job that allocates past its cap is killed inside its container under gVisor (the runtime's own memory counted), and the host, agent and DNS cache keep running ([MANUAL-CHECKLIST](MANUAL-CHECKLIST.md#79-a-low-memory-machine)).
+
+Adding memory is still the better fix: an 8 GB stick makes it a standard machine.
 
 ## Labels that help repos pick the right machine
 

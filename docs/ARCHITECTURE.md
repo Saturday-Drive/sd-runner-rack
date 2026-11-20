@@ -6,7 +6,7 @@
 
 | Component | Runs where | Privilege | Job |
 |-----------|-----------|-----------|-----|
-| **`./setup.sh`** | The machine being set up, from a clone of this repo on it | The person at its terminal (re-runs itself with sudo) | The guided entry point: checks (terminal, not CI, Ubuntu 24.04/26.04 x86_64), a verified system-wide Node 22, `doctor`, `enroll`; then `status`, `pause`, `resume`, `test`, `update`, `remove`. Root never runs the clone's files: `install` and `update` check the clone is the person's alone and build a root-owned snapshot of one commit from git's objects (`/opt/sdrr/src/<commit>`) to run from; after enroll, `/usr/local/sbin/sdrr-setup` runs that snapshot's copy for the day-to-day commands. Bash, because it runs before Node exists. See [INSTALL.md](INSTALL.md) |
+| **`./setup.sh`** | The machine being set up, from a clone of this repo on it | The person at its terminal (re-runs itself with sudo), or, with `--claude`, Claude Code in an attended session on that machine, each step approved by the person, who types the sudo password into the system askpass window or their own terminal (THREAT-MODEL rule 6) | The guided entry point: checks (terminal or an attended Claude Code session, not CI, Ubuntu 24.04/26.04 x86_64), a verified system-wide Node 22, `doctor`, `enroll`; then `status`, `pause`, `resume`, `test`, `update`, `remove`. Root never runs the clone's files: `install` and `update` check the clone is the person's alone and build a root-owned snapshot of one commit from git's objects (`/opt/sdrr/src/<commit>`) to run from; after enroll, `/usr/local/sbin/sdrr-setup` runs that snapshot's copy for the day-to-day commands. Bash, because it runs before Node exists. See [INSTALL.md](INSTALL.md) |
 | **`sdrr` CLI** | Any teammate machine | The person who runs it (enroll asks for elevation) | `doctor`, `scan`, `enroll`, `status`, `pause`, `resume`, `remove`, `isolate --test`, `cache purge`, `update`, `rack` (the admin view of every machine) |
 | **`sdrr-agent`** (root side) | Each enrolled machine | root (systemd, `sdrr-agent.service`); on v1.1 hosts, a LaunchDaemon or SYSTEM service | Keeps the firewall rules in place, starts one runner in a fresh sandbox, wipes it, repeats; the mirrors and their quota watchdog. **Never talks to the broker** and doesn't hold the machine key |
 | **`sdrr-agent-net`** (network side) | Each enrolled machine | The locked system user `sdrr-agent` (no login, no password, no capabilities, read-only system) | Holds the machine key; the only process that calls the broker (`/jit`, `/heartbeat`, `/logs`); writes the status file. Answers the root side over a local socket |
@@ -123,7 +123,7 @@ GitHub stops sending jobs to a runner version **63 days** after a newer version 
 
 ## Labels
 
-`self-hosted`, `sd-rack`, `linux` (every v1 job is Linux), the architecture (`x64` / `arm64`), `cpus-<n>`, `ram-<n>gb` (the same rounding rule as deviceRack: floor(log2(GiB × 1.2)), as a power of two), `x64-v2` / `x64-v3`, and `ssd`. See [HARDWARE.md](HARDWARE.md#labels-that-help-repos-pick-the-right-machine).
+`self-hosted`, `sd-rack` (`sd-rack-small` instead on a [low-memory machine](HARDWARE.md#low-memory-machines), from `memoryTier` in `packages/shared/src/labels.ts`), `linux` (every v1 job is Linux), the architecture (`x64` / `arm64`), `cpus-<n>`, `ram-<n>gb` (the same rounding rule as deviceRack: floor(log2(GiB × 1.2)), as a power of two), `x64-v2` / `x64-v3`, and `ssd`. See [HARDWARE.md](HARDWARE.md#labels-that-help-repos-pick-the-right-machine).
 
 ## Why not Kubernetes
 

@@ -7,7 +7,7 @@
  * boundaries").
  */
 
-import { BASE_LABELS, FLAVORS, RUNNER_NAME_PREFIX, type Flavor } from "./constants.ts";
+import { BASE_LABELS, FLAVORS, RACK_LABEL, RACK_LABEL_SMALL, RUNNER_NAME_PREFIX, type Flavor } from "./constants.ts";
 
 export type Arch = "x64" | "arm64";
 export type X64Level = "v2" | "v3";
@@ -38,9 +38,41 @@ export function ramTierGb(ramGib: number): number {
   return 2 ** Math.floor(Math.log2(Math.max(1, ramGib * 1.2)));
 }
 
+/**
+ * The lowest RAM (GiB, as the OS reports it) a machine may join with. With
+ * the rack's default 1.5 GiB reserve for the OS, engine and DNS cache, that
+ * leaves a 1.5 GiB hard cap for the one job (HARDWARE "Low-memory machines").
+ */
+export const MIN_RAM_GIB = 3;
+
+/** The RAM class (ramTierGb) from which a machine is a standard rack machine. */
+export const STANDARD_RAM_CLASS_GB = 4;
+
+/**
+ * standard: RAM class 4 GB and up, as before.
+ * small:    MIN_RAM_GIB up to class 4. One slot, `sd-rack-small` instead of
+ *           `sd-rack`, no package mirrors (the DNS cache stays: THREAT-MODEL
+ *           rule 4). The agent, broker and doctor all decide it here.
+ * too-small: below MIN_RAM_GIB. The broker refuses to enroll it and slotsFor
+ *           gives it no slot.
+ */
+export type MemoryTier = "standard" | "small" | "too-small";
+
+export function memoryTier(ramGib: number): MemoryTier {
+  if (!(ramGib >= MIN_RAM_GIB)) return "too-small"; // NaN included
+  return ramTierGb(ramGib) >= STANDARD_RAM_CLASS_GB ? "standard" : "small";
+}
+
+/** The rack label for this much RAM: sd-rack, or sd-rack-small below the standard class. */
+export function rackLabelFor(ramGib: number): string {
+  return memoryTier(ramGib) === "standard" ? RACK_LABEL : RACK_LABEL_SMALL;
+}
+
 /** The full, ordered label set for a machine. */
 export function deriveLabels(f: HardwareFacts): string[] {
-  const labels: string[] = [...BASE_LABELS, f.arch, `cpus-${f.cpus}`, `ram-${ramTierGb(f.ram_gib)}gb`];
+  const rackLabel = rackLabelFor(f.ram_gib);
+  const rack = BASE_LABELS.map((l) => (l === RACK_LABEL ? rackLabel : l));
+  const labels: string[] = [...rack, f.arch, `cpus-${f.cpus}`, `ram-${ramTierGb(f.ram_gib)}gb`];
   if (f.arch === "x64" && f.x64_level) labels.push(`x64-${f.x64_level}`);
   if (f.ssd) labels.push("ssd");
   // base is the default image: no label. Others only when present, in FLAVORS order.
@@ -57,10 +89,13 @@ export const MAX_SLOTS_V1 = 2;
  * Job slots a machine may use: 2 from 16 GB RAM (HARDWARE "Recommended"),
  * else 1. "16 GB" machines report about 15.x GiB, hence the 15. The broker
  * refuses /jit for a slot >= slotsFor(facts); the agent runs exactly that
- * many slot loops, so both must use this one function.
+ * many slot loops, so both must use this one function. Below MIN_RAM_GIB:
+ * 0 (the broker then refuses every /jit, the agent runs no slot).
  */
 export function slotsFor(f: Pick<HardwareFacts, "ram_gib">): number {
-  return f.ram_gib >= 15 ? MAX_SLOTS_V1 : 1;
+  const tier = memoryTier(f.ram_gib);
+  if (tier === "too-small") return 0;
+  return tier === "standard" && f.ram_gib >= 15 ? MAX_SLOTS_V1 : 1;
 }
 
 /** Machine ids are broker-assigned: 10 chars of lowercase base32 (a-z, 2-7). */

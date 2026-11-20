@@ -22,7 +22,7 @@
  * anything else -> 1.
  */
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ADMIN_TEAM, NET_USER, OUTDATED_FIX, deriveLabels, type AgentStatus, type HardwareFacts, type MachineSummary } from "@sdrr/shared";
@@ -32,7 +32,7 @@ import {
   buildAgentConfig as buildFromRack, cachePurge, checkRules, defaultPaths, enroll, enrollHostProblems, githubDeviceFlow, installedAgentDir, installedRackFile,
   isolateTest, jobLimits, loadAgentConfig, loadManifest, loadMachineKey, newRegistry, nftStep, passwdEntry, pauseMachine, realEnrollProbes, removeMachine,
   mirrorOptions, resumeMachine, rulesetSpec, rulesetSpecNow, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type EnrollPhase,
-  type InstallCtx, type InstallInput, type LoadedConfig, type Step,
+  type InstallCtx, type InstallInput, type LoadedConfig, type PersonMode, type Step,
 } from "@sdrr/agent";
 import { mirrorCatalog } from "@sdrr/mirrors";
 import { runDoctor } from "./doctor/index.ts";
@@ -139,6 +139,11 @@ export const PHASE_TITLES: Record<EnrollPhase, string> = {
 };
 
 /** The GitHub device code, impossible to miss. */
+/** The --plan-ok hash of an enroll plan as printed: the first 12 hex of its SHA-256. */
+export function planHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 12);
+}
+
 export function deviceCodeBox(uri: string, code: string, minutes: number): string {
   const rows = [`Open:  ${uri}`, `Code:  ${code}`, `(valid for ${minutes} min)`];
   const w = Math.max(...rows.map((r) => r.length)) + 4;
@@ -158,12 +163,24 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
   if (rest.some((a) => /^(--yes|-y|--assume-yes|--non-interactive)$/.test(a))) {
     throw new UsageError(`there is no ${safe(rest.find((a) => a.startsWith("-")))}: a person confirms enrollment at the terminal (THREAT-MODEL rule 6)`);
   }
-  const f = parseFlags(rest, ["help"]);
+  // --claude (THREAT-MODEL rule 6): run by `./setup.sh --claude` from an attended
+  // Claude Code session on this machine. It is not a --yes: it is accepted only
+  // when the process table shows such a session (attended.ts), and the person
+  // approves each step at Claude Code's permission prompt and types the sudo
+  // password into the system askpass window. Claude's shell has no terminal, so
+  // the "type yes" below can't be asked there. Instead enroll prints the plan
+  // and stops, with a hash of exactly that plan; the person then approves a
+  // second step, `./setup.sh install --claude --plan-ok <hash>`, having seen
+  // the real plan. A different plan (other hash) stops again.
+  const f = parseFlags(rest, ["help", "claude"], ["plan-ok"]);
   if (helpOnly(f, io, help)) return EXIT_OK;
   const m = sys.machine;
+  const mode: PersonMode = f.claude ? "claude" : "terminal";
+  if (f["plan-ok"] !== undefined && mode !== "claude") throw new UsageError("--plan-ok goes only with --claude: at a terminal you type yes");
+  if (f["plan-ok"] !== undefined && !/^[0-9a-f]{12}$/.test(String(f["plan-ok"]))) throw new UsageError("--plan-ok takes the 12-character hash enroll printed with the plan");
 
   // Rule 6 first, before even doctor runs. enroll() checks it again itself, not injectable.
-  const early = enrollHostProblems(m.enrollProbes ?? realEnrollProbes());
+  const early = enrollHostProblems(m.enrollProbes ?? realEnrollProbes(), mode);
   if (early.length) throw new EnrollRefused(`refused:\n  - ${early.join("\n  - ")}`);
 
   const report = await runDoctor(sys, { bench: false });
@@ -180,12 +197,27 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
     ctx: ctxOf(m), manifestPath: MANIFEST,
     preflight: async () => report.checks.filter((x) => x.status === "fail").map((x) => `${x.title}: ${x.detail}`),
     ...(m.enrollProbes ? { probes: m.enrollProbes } : {}),
+    mode,
     phase: (ph) => io.out(`\nStep ${ENROLL_PHASES.indexOf(ph) + 1}/${ENROLL_PHASES.length}: ${PHASE_TITLES[ph]}\n`),
     confirm: async (plan) => {
-      io.out(`This sets up the machine for the rack (runtime ${c.runtime}, ${c.slots} slot${c.slots > 1 ? "s" : ""}, rack config version ${built.value.rack.version}, broker ${c.broker_url}):\n`);
-      plan.forEach((s, i) => io.out(`  ${i + 1}. ${s.title}\n`));
-      io.out("Then it runs the full isolation self-test, creates this machine's key, and asks you to sign in to GitHub.\n");
-      io.out("Everything is recorded; ./setup.sh remove undoes all of it.\n");
+      const text = [
+        `This sets up the machine for the rack (runtime ${c.runtime}, ${c.slots} slot${c.slots > 1 ? "s" : ""}, rack config version ${built.value.rack.version}, broker ${c.broker_url}):`,
+        ...plan.map((s, i) => `  ${i + 1}. ${s.title}`),
+        "Then it runs the full isolation self-test, creates this machine's key, and asks you to sign in to GitHub.",
+        "Everything is recorded; ./setup.sh remove undoes all of it.",
+      ].join("\n") + "\n";
+      io.out(text);
+      if (mode === "claude") {
+        const hash = planHash(text);
+        if (f["plan-ok"] === hash) {
+          // The person approved `./setup.sh install --claude --plan-ok <this hash>` after seeing this plan.
+          io.out(`Confirmed in Claude Code: you approved exactly this plan (--plan-ok ${hash}) and typed the sudo password yourself.\n`);
+          return true;
+        }
+        io.out(`${f["plan-ok"] === undefined ? "" : `The plan changed since --plan-ok ${safe(String(f["plan-ok"]), 20)} was approved. `}` +
+          `Nothing was changed by enroll. To go ahead with exactly this plan, approve:\n  ./setup.sh install --claude --plan-ok ${hash}\n`);
+        return false;
+      }
       // One confirmation, and only the word itself: there is no --yes (rule 6).
       const answer = await m.ask("Install all of this and enroll this machine? Type yes to continue: ");
       return answer !== null && /^\s*yes\s*$/i.test(answer);
@@ -404,7 +436,7 @@ export async function cacheCmd(rest: string[], sys: Sys, io: Out, help: string):
   // may run start again empty. A mirror that isn't there isn't an error
   // (runPurge tolerates "no such container/volume"); anything else is.
   const mirrors = mirrorCatalog();
-  const failed = await cachePurge(new Docker(m.exec), mirrors, mirrorOptions(c.runtime));
+  const failed = await cachePurge(new Docker(m.exec), mirrors, mirrorOptions(c.runtime, m.memTotalGib));
   for (const x of mirrors) if (!failed.some((e) => e.startsWith(`${x.name}:`))) io.out(`- ${x.name}: cache emptied\n`);
   if (failed.length) { io.err(`sdrr cache purge: failed:\n  - ${failed.map((e) => safe(e)).join("\n  - ")}\n`); return EXIT_PROBLEM; }
   io.out("Cache purged.\n");
@@ -446,12 +478,13 @@ function versionLine(dir: string | null, rootDir: string, l: LoadedConfig | null
  *   5. before/after versions.
  */
 export async function updateCmd(rest: string[], sys: Sys, io: Out, help: string): Promise<number> {
-  const f = parseFlags(rest, ["help"]);
+  const f = parseFlags(rest, ["help", "claude"]);
   if (helpOnly(f, io, help)) return EXIT_OK;
   const m = sys.machine;
   requireRoot(m, "update");
-  // Rule 6: an update installs new root code and restarts the services, so only a person at a terminal runs it (never a timer or CI).
-  const person = enrollHostProblems(m.enrollProbes ?? realEnrollProbes());
+  // Rule 6: an update installs new root code and restarts the services, so only a person runs it
+  // (at a terminal, or approving it in an attended Claude Code session: --claude), never a timer or CI.
+  const person = enrollHostProblems(m.enrollProbes ?? realEnrollProbes(), f.claude ? "claude" : "terminal");
   if (person.length) throw new GuardRefused(`refused:\n  - ${person.join("\n  - ")}`);
   requireEnrolled(m, "update");
   const before = await enrolledConfig(m);

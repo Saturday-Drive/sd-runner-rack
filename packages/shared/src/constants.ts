@@ -65,8 +65,15 @@ export const BLOCKED_IPV4 = [
 export const FLAVORS = ["base", "node", "php", "wp", "wp-e2e"] as const;
 export type Flavor = (typeof FLAVORS)[number];
 
-/** Labels every rack runner has. */
-export const BASE_LABELS = ["self-hosted", "sd-rack", "linux"] as const;
+/**
+ * Labels every rack runner has. A low-memory machine (labels.ts memoryTier)
+ * carries RACK_LABEL_SMALL in place of RACK_LABEL: GitHub gives a job any
+ * runner that has ALL of its labels, so only swapping a label normal jobs
+ * always ask for keeps them off a small machine (HARDWARE "Low-memory machines").
+ */
+export const RACK_LABEL = "sd-rack";
+export const RACK_LABEL_SMALL = "sd-rack-small";
+export const BASE_LABELS = ["self-hosted", RACK_LABEL, "linux"] as const;
 
 /** Job container identities: never a uid that could be a host account (> Ubuntu UID_MAX 60000). */
 export const JOB_USER = "61000:61000";

@@ -9,7 +9,7 @@
 #
 # Why a separate file: the snapshot is byte-for-byte the source repo
 # (wp/e2e/sync.sh verify), and the source has no lockfile, so ours lives here,
-# in the image build context that uses it. images/wp-e2e/toolkit-lock.test.ts
+# in the image build context that uses it. packages/mirrors/test/wp-e2e-flavor.test.ts
 # fails CI when it no longer matches the snapshot's package.json.
 #
 # What it does: copies ONLY package.json to an empty temp dir (no toolkit code
@@ -22,7 +22,7 @@
 #
 # Reviewing the diff: every changed `version`, `resolved` (must stay on
 # registry.npmjs.org) and `hasInstallScript` entry. A NEW install-script
-# package fails toolkit-lock.test.ts until its EXPECTED_INSTALL_SCRIPTS list
+# package fails wp-e2e-flavor.test.ts until its EXPECTED_INSTALL_SCRIPTS list
 # names it (none of them run: the image installs with --ignore-scripts).
 set -euo pipefail
 shopt -s inherit_errexit

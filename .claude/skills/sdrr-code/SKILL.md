@@ -5,7 +5,7 @@ description: Map of sd-runner-rack's v1 code — what each package and directory
 
 # The v1 code: where things are and what must stay true
 
-v1 is built (PRs #1–#8) and tested in CI against fakes. **Nothing has run on a real machine yet**: GitHub App setup, the broker deploy, publishing `config/rack.json` and every s5 check are Nico's, in order, in `docs/MANUAL-CHECKLIST.md`. Until a step there is done, say "tested against fakes", never "works".
+v1 is built (PRs #1–#24) and tested in CI against fakes. **Nothing has run on a real machine yet**: GitHub App setup, the broker deploy, publishing `config/rack.json` and every s5 check are Nico's, in order, in `docs/MANUAL-CHECKLIST.md`. Until a step there is done, say "tested against fakes", never "works".
 
 Design source of truth stays in `docs/` (`docs/ARCHITECTURE.md` "Implementation layout", "Trust boundaries", "One rack configuration"). Load `sdrr-rules` before changing anything security-relevant, `sdrr-docs` before editing Markdown.
 
@@ -27,7 +27,7 @@ TypeScript (strict, ESM) run directly by Node 22.18+ (type stripping: erasable s
 | `setup.sh` | Per-machine guided setup in bash (Node is verified/installed here, then the CLI). Root runs a root-owned copy of the code, never the working tree | `test-setup.sh` |
 | `test/e2e` | CLI + both agent processes + the real broker in-process, fake GitHub and fake machine | `test/e2e/rack.test.ts` |
 | `bench/` | The M2 benchmark harness (separate from v1 code; `sdrr-bench` skill) | `bench/bench.ts` |
-| `wp/workflows` | Templates for nf-workflows (WP-TESTING rollout step 5, never run here): the reusable rack workflow `rack-unit.yml`, an example caller, `CODEOWNERS.example`, and `check-rack-workflow.ts`, which refuses a workflow breaking a WP-TESTING 2.2 rule (minimal strict YAML subset parser, no dependency) | `wp/workflows/README.md` |
+| `wp/workflows` | Templates for nf-workflows (WP-TESTING rollout step 5, never run here): the reusable rack workflows `rack-unit.yml` (img-php) and `rack-integration.yml` (img-wp, WP_UnitTestCase, rack only), an example caller, `CODEOWNERS.example`, and `check-rack-workflow.ts`, which refuses a workflow breaking a WP-TESTING 2.2 rule (minimal strict YAML subset parser, no dependency) | `wp/workflows/README.md` |
 
 ## Trust boundaries (don't blur them)
 
@@ -48,7 +48,7 @@ TypeScript (strict, ESM) run directly by Node 22.18+ (type stripping: erasable s
 | Self-test gate | `packages/isolation/src/selftest.ts` (`requiredChecks`, `selftestProblems`), probe in `packages/isolation/probe/selftest.ts` | `packages/isolation/test/selftest-gate.test.ts`, `packages/isolation/test/probe.test.ts` |
 | Ephemeral + SSD scratch, never tmpfs | `packages/agent/src/scratch.ts`; `RAM_FS` check in `packages/agent/src/job.ts` | `packages/agent/test/job.test.ts` |
 | Job uids above UID_MAX | `JOB_USER` / `RUNNER_USER` in `packages/shared/src/constants.ts`; images | `packages/shared/test/misc.test.ts`, `packages/mirrors/test/flavors-dockerfiles.test.ts`, `bench/tests/config.test.ts` |
-| Opt-in only (person at a TTY, not CI) | `packages/scanner/src/guards.ts`; enroll preflight in `packages/agent/src/enroll.ts`; `setup.sh` refuses before sudo | `packages/scanner/test/scan.test.ts`, `packages/agent/test/enroll-ops.test.ts`, `test-setup.sh` |
+| Opt-in only (person at a TTY, or an attended Claude Code session on this machine; not CI) | `packages/scanner/src/guards.ts`; enroll preflight in `packages/agent/src/enroll.ts` with `packages/agent/src/attended.ts` (`--claude`: the /proc ancestor check); `setup.sh` refuses before sudo (`check_person`, `claude_problems`, `find_askpass`); `.claude/hooks/sdrr-guard.ts` (permission mode, wrappers, dirty clone, remote, sudo password) and its fail-closed entry `.claude/hooks/sdrr-guard.sh` (no Node with TypeScript) | `packages/scanner/test/scan.test.ts`, `packages/agent/test/enroll-ops.test.ts`, `packages/agent/test/attended.test.ts`, `packages/cli/test/commands.test.ts`, `test-setup.sh`, `.claude/tests/guard.test.ts`, `.claude/tests/guard-wrapper.test.ts` |
 | Broker never edits the runner group | allowlist in `broker/src/github.ts`; `broker/src/watchdog.ts` stops minting on drift or staleness | `broker/test/github.test.ts`, `broker/test/watchdog-store.test.ts`; `broker/test/helpers/fake-github.ts` flags any group write |
 | No secrets in logs / JIT never on disk | `packages/agent/src/redact.ts`, `packages/agent/src/spool.ts`; server-side redaction in `broker/src/logs.ts` | `packages/agent/test/broker-spool.test.ts`, `packages/agent/test/split.test.ts`, `broker/test/capacity-logs.test.ts` |
 | Pinned downloads, remove undoes enroll | pins in `packages/agent/src/install/pins.ts`; steps + undo actions in `packages/agent/src/install/steps.ts` and `manifest.ts`; `setup.sh` Node via gpgv + SHA-256 from `images/flavors.Dockerfile`; `images/fetch-toolchains.sh` | `packages/agent/test/install.test.ts` (byte-for-byte clean after remove), `packages/agent/test/pins.test.ts`, `test-setup.sh`, `images/test-fetch-toolchains.sh` |
@@ -70,7 +70,7 @@ Tests prove the code against fakes. Each 🔶 in the docs still needs its MANUAL
 | setup.sh | `bash test-setup.sh` (temp root, fake commands, throwaway key; no root, no network) |
 | Images (offline) | `bash images/test-check-lib.sh`, `bash images/test-fetch-toolchains.sh`, `bash images/test-toolcache.sh`, `bash images/test-update-runner.sh`, `bash images/test-open-pin-pr.sh`, `bash images/test-php-setup.sh`, `bash images/test-wp-pins.sh`, `bash images/test-wp-db.sh`, `bash images/test-wp-test-setup.sh`, `bash images/test-fetch-e2e.sh`, `bash images/test-wp-e2e-setup.sh`; `images/test-flavors-runtime.sh`, `images/test-wp-smoke.sh` and `images/test-wp-e2e-smoke.sh` need built images (CI `images.yml`; wp-e2e builds with `--build-context wp-e2e-toolkit=wp/e2e/toolkit --build-context wp-e2e-data=wp/e2e/data`) |
 | Bench | `node --test bench/tests/*.test.ts`, `bash bench/setup/test-install-runtimes.sh` |
-| WP rack workflow | `node --test wp/workflows/check-rack-workflow.test.ts` (in `npm test`), `node wp/workflows/check-rack-workflow.ts wp/workflows/rack-unit.yml` |
+| WP rack workflow | `node --test wp/workflows/check-rack-workflow.test.ts wp/workflows/rack-integration.test.ts` (in `npm test`), `node wp/workflows/check-rack-workflow.ts wp/workflows/rack-unit.yml wp/workflows/rack-integration.yml` |
 | Kit + docs | `node --test .claude/tests/*.test.ts`, `node .claude/scripts/check-docs.ts` |
 
 Never root, never the network, never the real Docker in tests: every package has fakes (`packages/agent/test/fakehost.ts`, `packages/cli/test/machine.ts`, `broker/test/helpers/`). `packages/isolation/test/packet.test.ts` needs unprivileged user namespaces and skips without them. A fix gets a test that fails without it; a guard gets a negative case.
@@ -92,13 +92,13 @@ Never root, never the network, never the real Docker in tests: every package has
 | A GitHub call in the broker | the allowlist in `broker/src/github.ts` and `broker/test/helpers/fake-github.ts`; ARCHITECTURE "Broker hardening". Never a runner-group write |
 | D1 schema | a **new** file in `broker/migrations/` (never edit an applied one), `broker/src/store.ts`; a MANUAL-CHECKLIST step to apply it before deploy |
 | A CLI command | `packages/cli/src/main.ts` / `commands.ts`, `packages/cli/README.md`; `setup.sh` + `test-setup.sh` if exposed there; ARCHITECTURE Components, README, INSTALL |
-| `setup.sh` | `test-setup.sh`; INSTALL; MANUAL-CHECKLIST step 8 and `/s5-setup` |
+| `setup.sh` | `test-setup.sh`; INSTALL; MANUAL-CHECKLIST step 8 and `/s5-setup`; `/join-rack` and `/leave-rack` (they drive `--claude`); the `--claude` checks exist twice (`claude_problems` in bash, `packages/agent/src/attended.ts`): change both, test-setup.sh checks the flag lists match |
 | A mirror | `packages/mirrors/src/catalog.ts`, `configs.ts`, `network.ts`, mirror ports in the ruleset; CACHING (source), NETWORK-ISOLATION `sdrr-svc` |
 | Agent version / behaviour machines must have | `packages/agent/package.json` version, `min_agent_version` in `config/rack.json` |
 | A new image flavor | `FLAVORS` in `packages/shared/src/constants.ts`, `imagesV` in `packages/agent/src/config.ts`, `images/flavors.json` (digest `null` until a person's first pin PR), images.yml build loop and publish matrix + output, `PUBLISHED_IMAGES` in `config/bump-pins.ts`, `images/test-flavors-runtime.sh`, MANUAL-CHECKLIST 6.2/6.3; CACHING, SANDBOX, USING-THE-RACK flavor lists |
 | A WordPress version (`images/wp/versions.txt`) | only via `bash images/wp-pins.sh pin`; the hand-written list in `images/test-flavors-runtime.sh` (`packages/mirrors/test/wp-flavor.test.ts`), WP-TESTING 2.5, CACHING flavor table |
 | A toolkit sync (`wp/e2e/toolkit/package.json` changes) | `bash images/wp-e2e/lock-toolkit.sh`, review the lock diff (versions, `resolved`, install scripts; `EXPECTED_INSTALL_SCRIPTS` in `packages/mirrors/test/wp-e2e-flavor.test.ts`); a new Cypress version also moves `CYPRESS_VERSION` and its two hashes in `images/flavors.Dockerfile` and `cypress_version` in `images/test-flavors-runtime.sh` |
 | The Chrome for Testing pin | `CHROME_VERSION`, `CHROME_SHA256_X64` and the `--version` check in `images/flavors.Dockerfile`, `chrome_version` in `images/test-flavors-runtime.sh`; WP-TESTING 2.5, CACHING flavor table |
-| `wp/workflows/rack-unit.yml` or a 2.2 rule | `check-rack-workflow.ts` and a negative case in its test; WP-TESTING 2.2 and rollout step 5; `wp/workflows/README.md`; the copy in nf-workflows (a reviewed PR there) |
+| `wp/workflows/rack-unit.yml`, `rack-integration.yml` or a 2.2 rule | `check-rack-workflow.ts` and a negative case in its test; WP-TESTING 2.2 and rollout step 5; `wp/workflows/README.md`; the copy in nf-workflows (a reviewed PR there) |
 
 After any code change: run the area's tests, then `/rack-review` before a commit or PR.

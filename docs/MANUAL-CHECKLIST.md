@@ -298,7 +298,7 @@ done
 - [ ] Run the loop on WSL once, then on s5 before step 8.
 - [ ] **Pins move only by reviewed PR: the `bot/image-digests` PR.** *New: PR `v1-digest-bump`, tested against fakes only; the first real run is the next publish on `main`.* The weekly rebuild (Mondays), a manual run on `main` and every merge that touches a build input under `images/` or `packages/mirrors/` publish **new** digests (builds aren't reproducible). After every image is pushed and signed, images.yml's `pin-digests` job (read-only) takes the digests from the publish job's outputs (all nine; only an image with no pin yet, `sdrr-wp`, `sdrr-wp-e2e` and `sdrr-cache-mirror` now, may be missing, since its leg may fail alone) (the values passed to `cosign sign`, not a registry read) and runs `node config/bump-pins.ts digests`. It refuses a partial set, a malformed or duplicate digest and an unknown image, and does nothing when the pins already match. Otherwise it rewrites every pin location in one change (the four above; `config/rack.json` too once published, re-published from the draft with version + 1) and `open-pin-pr` (the only job with the write token, no npm code) pushes it to the one branch `bot/image-digests` and opens or updates the one PR. Its body lists old → new per image and the publish run URL. **Before merging:** run the loop above on the PR's digests; any `FAILED`, close the PR. Then, if `config/rack.json` changed, deploy the broker (4.4) and run `./setup.sh update` on every machine.
 - [ ] **A new flavor's first pin (`sdrr-wp` now) is yours, by hand.** *New: PR `v1-wp-flavor`.* Until it has a digest in `images/flavors.json` it isn't in the draft, the table or the loop above, the rack can't run it (no machine pulls it or advertises `img-wp`; an `img-wp` job is refused), and the bot's PR only lists its published digest under "not pinned". To pin it, on WSL: take the `sdrr-wp:…` from that PR body (or the publish run's summary), run the `cosign verify` command above on it alone and expect `OK`; then in one reviewed PR set its `digest` in `images/flavors.json`, add `"wp": "ghcr.io/saturday-drive/sdrr-wp:…"` after `php` in `config/rack.draft.json` `images`, add its row to the table and its line to the loop above (after `sdrr-php`), and re-publish `config/rack.json` if it is published (6.5). Before that PR is deployed, every machine runs an agent that knows `wp` (`./setup.sh update` on each, and raise `min_agent_version` if it has moved past 0.0.0): an older agent refuses a rack config naming `images.wp` (fail closed, but no jobs). `npm test` refuses the PR unless all of those agree. From then on the bot moves it like the others.
-- [ ] **`sdrr-wp-e2e`'s first pin is the same steps as `sdrr-wp`'s, by hand, after it.** *New: PR `v1-wp-e2e-image`.* Pin `sdrr-wp` first (wp-e2e is built on it), then, on WSL: take the `sdrr-wp-e2e@…` from the bot's PR body (or the publish run's summary), run the `cosign verify` command above on it alone and expect `OK`; in one reviewed PR set its `digest` in `images/flavors.json`, add `"wp-e2e": "ghcr.io/saturday-drive/sdrr-wp-e2e@…"` after `wp` in `config/rack.draft.json` `images`, add its row to the table and its line to the loop above (after `sdrr-wp`), and re-publish `config/rack.json` if it is published (6.5). Before that PR is deployed every machine runs an agent that knows `wp-e2e` (`./setup.sh update` on each; raise `min_agent_version` if it has moved past 0.0.0): an older agent refuses a rack config naming `images.wp-e2e`. Before pinning, also read the [WP-TESTING 2.5](WP-TESTING.md#25-e2e-and-wordpress-integration-tests) E2E notes: its Chrome and Cypress pins are our own SHA-256 (neither is signed), and it is about 5.3 GB, so check each machine's free disk (it is pulled on every machine once pinned). `npm test` refuses the PR unless all of those agree.
+- [ ] **`sdrr-wp-e2e`'s first pin is the same steps as `sdrr-wp`'s, by hand, after it.** *New: PR `v1-wp-e2e-image`.* Pin `sdrr-wp` first (wp-e2e is built on it), then, on WSL: take the `sdrr-wp-e2e@…` from the bot's PR body (or the publish run's summary), run the `cosign verify` command above on it alone and expect `OK`; in one reviewed PR set its `digest` in `images/flavors.json`, add `"wp-e2e": "ghcr.io/saturday-drive/sdrr-wp-e2e@…"` after `wp` in `config/rack.draft.json` `images`, add its row to the table and its line to the loop above (after `sdrr-wp`), and re-publish `config/rack.json` if it is published (6.5). Before that PR is deployed every machine runs an agent that knows `wp-e2e` (`./setup.sh update` on each; raise `min_agent_version` if it has moved past 0.0.0): an older agent refuses a rack config naming `images.wp-e2e`. Before pinning, also read the [WP-TESTING 2.5](WP-TESTING.md#25-e2e-and-wordpress-integration-tests) E2E notes: its Chrome and Cypress pins are our own SHA-256 (neither is signed), and it is about 5.3 GB, so check each machine's free disk (it is pulled on every machine once pinned). Chrome and Cypress never move on their own: at each wp-e2e pin PR, compare `CHROME_VERSION` with the current Chrome for Testing Stable and re-pin if it is behind. `npm test` refuses the PR unless all of those agree.
 - [ ] **A new mirror image's first pin (`sdrr-cache-mirror` now) is yours, by hand.** *New: PR `v1-cache-mirror`.* Its line in `OUR_IMAGE_DIGESTS` (`packages/mirrors/src/catalog.ts`) is `"sdrr-cache-mirror": null,` and it isn't in the table or the loop above, so the agent refuses to start it (`runnable`), and the bot's PR only lists its published digest under "not pinned" (its write job refuses a patch that turns a `null` into a digest). The GitHub cache mirror is also **off by default** until the CACHING.md spike, so pinning it doesn't start it anywhere. To pin it, on WSL: take the `sdrr-cache-mirror@…` from that PR body (or the publish run's summary), run the `cosign verify` command above on it alone and expect `OK`; then in one reviewed PR set its line to that digest, add its row to the table and its line to the loop above (after `sdrr-verdaccio`). `npm test` refuses the PR unless all three agree. From then on the bot moves it like the others.
 - [ ] Merging the pin PR doesn't publish again: `images/flavors.json` and `packages/mirrors/src/catalog.ts` are excluded from images.yml's push paths (`.claude/tests/repo-policy.test.ts` proves a pin-only push doesn't match and a build input still does). A newer publish before you merge **rewrites the branch** (leased: refused if anyone else pushed to it): if the table in the PR changed after you checked, check again. It never rewrites onto an older `main` (an older run finishing late leaves the branch alone) and never under an **approved** review (it comments instead; merge as approved, or close the PR to get the newer pins). The write job also refuses a patch that changes anything but digest, version and `rack_config_version` values in the pin files, so the PR can't edit code or the cosign loop's identity; the PR body ends with the identity and issuer from `images/open-pin-pr.sh` itself. Don't delete the package versions that are pinned.
 - [ ] Recommended branch protection for `main` (repo setting, org owner): "Dismiss stale pull request approvals when new commits are pushed", so an approval never carries over to digests nobody checked.
@@ -340,8 +340,8 @@ git add config/rack.json && git commit -m "config: publish rack.json (version 1)
 
 ### 7.1 The box itself
 
-- [ ] Node 22.18+ that `sudo` can find (sudo resets `PATH`): a system-wide install, or call it as `sudo "$(command -v node)" packages/cli/src/index.ts …` in every root step below.
-- [ ] A checkout of `main`: `git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && npm ci --ignore-scripts`. Private-repo credentials on s5: decide how (never copy tokens from WSL).
+- [ ] **A Node that can run TypeScript:** an upstream Node 22.18+ build (nodejs.org, or the pinned one `./setup.sh node` installs to `/opt/sdrr/node`), **not Ubuntu's `nodejs` package**: on Ubuntu 26.04 that is 22.22.1 built without TypeScript support (`node -p process.features.typescript` prints `false`; issue #20), and it brings no `npm` (Ubuntu packages npm separately). Check: `node -p process.features.typescript` prints `strip`. It must be one `sudo` can find (sudo resets `PATH`): `./setup.sh node` gives that; otherwise call it as `sudo "$(command -v node)" packages/cli/bin/sdrr.mjs …` in every root step below. With a Node that can't run TypeScript, `node packages/cli/bin/sdrr.mjs` says so in one line (exit 1) instead of a stack trace.
+- [ ] A checkout of `main`: `git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && npm ci --ignore-scripts` (`npm` comes with an upstream Node tarball, also as `/opt/sdrr/node/<version>/bin/npm`; Ubuntu's `nodejs` package has none, and setup needs none: `./setup.sh` links the workspaces itself). Private-repo credentials on s5: decide how (never copy tokens from WSL).
 - [ ] s5's own live runners (`systemctl list-units 'actions.runner.*'`): they keep working while the rack is enrolled, but **their Docker containers lose forwarded connectivity** (step 9.3). Stop them for the isolation checks: `sudo systemctl stop 'actions.runner.*'`, and start them again at the end.
 - [ ] Leave the `devicerack-rc` tmux session alone.
 - [ ] Optional, before enrolling: the M2 benchmark session that picks the default runtime ([TEST-PLAN-M2.md](TEST-PLAN-M2.md), `/s5-runbook`). Without it, enroll with gVisor (the code supports both).
@@ -350,8 +350,8 @@ git add config/rack.json && git commit -m "config: publish rack.json (version 1)
 
 ```bash
 npm ci --ignore-scripts
-node packages/cli/src/index.ts doctor
-node packages/cli/src/index.ts doctor --json > /tmp/doctor-s5.json
+node packages/cli/bin/sdrr.mjs doctor
+node packages/cli/bin/sdrr.mjs doctor --json > /tmp/doctor-s5.json
 echo "exit $?"
 ```
 
@@ -368,7 +368,7 @@ echo "exit $?"
 **Where:** any Mac or Windows PC with Node 22.18+ (or WSL).
 
 ```bash
-node packages/cli/src/index.ts doctor; echo "exit $?"
+node packages/cli/bin/sdrr.mjs doctor; echo "exit $?"
 ```
 
 **Expect:** a `FAIL` or `warn` OS line that says what to do (install Ubuntu, or wait for v1.1), the hardware lines still filled in, and `Not ready` with exit 1. macOS 14+ / Windows 11 show `warn`, so they can come out "ready" on hardware alone: check the OS line says v1.1.
@@ -378,8 +378,8 @@ node packages/cli/src/index.ts doctor; echo "exit $?"
 **Where:** your usual computer, on your home network, typed by you in a terminal.
 
 ```bash
-node packages/cli/src/index.ts scan
-node packages/cli/src/index.ts scan --no-sweep   # only what the ARP table already knows
+node packages/cli/bin/sdrr.mjs scan
+node packages/cli/bin/sdrr.mjs scan --no-sweep   # only what the ARP table already knows
 ```
 
 **Expect:**
@@ -393,8 +393,8 @@ node packages/cli/src/index.ts scan --no-sweep   # only what the ARP table alrea
 ### 7.5 `scan` refuses without a person
 
 ```bash
-echo | node packages/cli/src/index.ts scan; echo "exit $?"     # no TTY
-CI=true node packages/cli/src/index.ts scan; echo "exit $?"    # CI
+echo | node packages/cli/bin/sdrr.mjs scan; echo "exit $?"     # no TTY
+CI=true node packages/cli/bin/sdrr.mjs scan; echo "exit $?"    # CI
 ```
 
 **Expect:** both refuse with exit 3 and say why. (The automated tests run these too; this repeats them on s5.)
@@ -440,6 +440,23 @@ git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-r
 
 **Expect:** `Step 1/5` with `OK: Ubuntu 26.04 LTS, x86_64, at a terminal.`, `Step 2/5` looks for Node without installing it (with a system-wide Node 22.18+, `Step 3/5` runs `sdrr doctor` as you), then `setup.sh: stopped: the rack isn't published yet, so this machine can't enroll. Nothing on this machine was changed.`, a `Doctor:` line, `Rack readiness: NOT READY` with what the admin still has to do (deploy the broker, publish `config/rack.json`, record the runner group id), and **`exit 4`**. **No sudo password prompt.** Afterwards `ls /opt/sdrr /var/lib/sdrr-setup /usr/local/sbin/sdrr-setup` finds none of them. `./setup.sh status` starts with the same `Rack readiness:` lines.
 **Proves:** the unpublished-rack stop on a real host (`test-setup.sh` proves it against a fake root).
+
+The same clone test through Claude Code (`claude` in the clone on s5, then `/join-rack`) is in [8.9](#89-setup-from-an-attended-claude-code-session): it can run now too, and stops the same way.
+
+### 7.9 A low-memory machine
+
+**Where:** a machine with 3.0 GiB up to the 4 GB class, e.g. the Acer Aspire V3-371 (3.2 GiB, Ubuntu 26.04). It needs a Node that can run TypeScript (Ubuntu's `nodejs` package can't: issue #20).
+
+```bash
+node packages/cli/bin/sdrr.mjs doctor; echo "exit $?"
+```
+
+- [ ] **Expect:** `RAM` `warn`: `3.2 GiB: a low-memory machine. One small job slot, labelled sd-rack-small instead of sd-rack ... no package mirrors`. `labels it would get:` includes `sd-rack-small` and `ram-2gb`, and **not** `sd-rack`. Exit 0 unless another line fails.
+- [ ] After enroll and approval (steps 8–9 on this machine): `docker --host unix:///run/sdrr/docker.sock ps` (as root) shows only the DNS cache among the mirrors; `systemctl show -p OOMScoreAdjust sdrr-agent sdrr-agent-net sdrr-docker` shows `-500` for each.
+- [ ] A job on `[self-hosted, sd-rack-small, linux, x64]` that allocates past its cap (e.g. `node -e 'const a=[];for(;;)a.push(Buffer.alloc(64<<20,1))'`) is killed inside its container. The agent, the DNS cache and the host keep running, and the next job starts normally.
+- [ ] A job on `[self-hosted, sd-rack, linux, x64]` never lands on this machine.
+
+**Proves:** the tier on a real host, including that gVisor's own memory stays inside the job's cap (HARDWARE "Low-memory machines" 🔶). The tests only use fakes.
 
 ## Step 8: `./setup.sh` on s5
 
@@ -554,6 +571,29 @@ sudo ss -xp | grep agent.sock
 - [ ] **A clone others can write is refused:** `chmod o+w ~` then `./setup.sh update`: refused (`/home/<you> is writable by everyone`) before any `git fetch`. `chmod o-w ~` afterwards. (On Ubuntu 24.04+ home folders are 0750, which passes.)
 - [ ] **A local commit is flagged:** on a scratch branch reset to a local commit, `./setup.sh` on an un-enrolled scratch box prints `WARNING: it is NOT on origin/main` before `Step 2/5`.
 - [ ] **Update moves it:** after the 8.7 update, `/usr/local/sbin/sdrr-setup` names the new commit, `ls /opt/sdrr/src` holds only it, and `systemctl cat sdrr-agent` points at an `/opt/sdrr/agent/...` whose `COMMIT` is that commit.
+
+### 8.9 Setup from an attended Claude Code session
+
+*From: rule 6 as changed by Nico on 2026-11-20 ([THREAT-MODEL](THREAT-MODEL.md#rule-6-setup-from-an-attended-claude-code-session)).*
+
+**Who:** Nico, sitting at the machine. **Where:** s5 itself (its own desktop session, or `ssh -t s5` for the no-desktop case), Claude Code installed and signed in on s5, in a fresh clone of `main`. Not from WSL: Claude must run **on** s5. Offline, `bash test-setup.sh`, `packages/agent/test/attended.test.ts`, `packages/cli/test/commands.test.ts` and `.claude/tests/guard.test.ts` cover all of this with a fake process table, a fake `sudo` and a fake askpass; these checks are the real thing.
+
+```bash
+git clone https://github.com/Saturday-Drive/sd-runner-rack.git ~/sdrr-claude-test && cd ~/sdrr-claude-test && claude
+```
+
+- [ ] **The first message.** Before you type anything, the session shows `sd-runner-rack: to add this computer to the rack as a CI runner, type /join-rack` (SessionStart `systemMessage`). Proves 🔶 that Claude Code shows a SessionStart `systemMessage` to the person.
+- [ ] **Before the rack is published** (as 7.8): `/join-rack` runs its read-only checks, and `./setup.sh install --claude` (approved at the prompt) stops with **exit 4**, `Nothing on this machine was changed`, no password window. `ls /opt/sdrr /var/lib/sdrr-setup /usr/local/sbin/sdrr-setup` finds none.
+- [ ] **A machine without a usable Node first** (issue #20; on a scratch box with only Ubuntu's `nodejs`, or none): `claude` in the clone shows `FIRST: this computer has no Node.js 22.18+ with TypeScript support ... ./setup.sh node`; asking Claude to run `./setup.sh install --claude` is denied by the bash fallback guard (`needs Node.js 22.18+ with TypeScript support`), `ls` is asked, not silent. Run `./setup.sh node` yourself in a terminal: it installs `/opt/sdrr/node/<version>` (exit 0, nothing else); restart `claude`: the note is gone. `./setup.sh node --claude` from Claude is refused.
+- [ ] **What Claude's shell is.** Ask Claude to run `tty; [ -t 0 ] || echo no-tty; env | grep -E '^CLAUDE(CODE|_CODE_ENTRYPOINT)='` and `ps -o pid,ppid,tty,comm -p $$,$PPID`. Expect `not a tty`, `no-tty`, `CLAUDECODE=1`, `CLAUDE_CODE_ENTRYPOINT=cli`, and the parent `claude` on a `pts/N`. Record the Claude Code version (`claude --version`). Then quit and start `claude --permission-mode acceptEdits` and ask it to run `tr '\0' ' ' </proc/$PPID/cmdline; echo`: **the flag must appear** (`claude --permission-mode acceptEdits`). If it shows just `claude`, the start-flag checks of `--claude` see nothing on this build: record it, and the THREAT-MODEL row must say so.
+- [ ] **Mode gate.** With the session in auto mode (Shift+Tab), ask Claude to run `./setup.sh install --claude`: the hook denies it (`switch to Manual mode`), and no prompt appears. In acceptEdits mode it is denied too. Back in Manual mode it shows the permission prompt; with an uncommitted change in the clone (`echo >> README.md`) it is denied (`uncommitted changes`), then `git checkout -- README.md`. Wrapped (`bash -c './setup.sh install --claude'`) in auto mode: denied as well. Proves 🔶 that the hook gets `permission_mode` on this build and that an `ask` prompts in Manual mode.
+- [ ] **Headless refused.** In a second terminal on s5: `cd ~/sdrr-claude-test && claude -p 'run ./setup.sh install --claude and report the exit code'`. Expect a refusal (the hook's ask is denied with no one to answer, or `setup.sh` says `started with -p`), exit 3 if it ran at all, and nothing changed. Also run `CLAUDECODE=1 ./setup.sh install --claude` yourself in a plain terminal: `not started from a Claude Code session`, exit 3.
+- [ ] **Enroll with a password window** (s5's desktop session, `ssh-askpass-gnome` or another listed askpass installed): `/join-rack`, approve `./setup.sh install --claude`. Expect the system's askpass password window on s5's screen (type it there; nothing about the password appears in the chat or in `~/.claude/projects/*` transcripts: `grep -rc '<a unique part of your password>' ~/.claude/projects | grep -v ':0$'` prints nothing, then clear your shell history line), then the same output as 8.1 up to the plan, which enroll prints with `./setup.sh install --claude --plan-ok <hash>` and stops (nothing registered). Claude shows you the plan; approve that exact command: a second password window, `Confirmed in Claude Code: you approved exactly this plan`, and Claude relays the device code. A made-up hash (`--plan-ok 0123456789ab`) stops with `The plan changed`. On a scratch account with `NOPASSWD` (put it back afterwards), `./setup.sh install --claude` stops with exit 5 `sudo WITHOUT a password` before any root step. Works under sudo-rs (Ubuntu 26.04's default `sudo`): record `sudo --version`. Proves 🔶 `sudo -A` with the askpass when Claude's shell has no terminal, and that root's `/proc` check finds `claude` through sudo.
+- [ ] **No desktop: exit 5.** Over `ssh -t s5` (no `DISPLAY`), in a clone on an un-enrolled scratch box (or after `/leave-rack`), approve `./setup.sh install --claude`: it stops with exit 5 before any sudo prompt and prints `cd <clone> && ./setup.sh install`; you run that in a second ssh session; Claude then verifies with `./setup.sh status`.
+- [ ] **Another host refused.** In a Claude session on WSL, ask it to `ssh s5 ./setup.sh status` and `ssh -t s5 'cd sdrr-claude-test && ./setup.sh'`: the hook denies both. (`ssh s5 uptime` is allowed: ssh itself isn't the problem.)
+- [ ] **Verify and leave.** `/join-rack status` reports the machine (`pending approval` until 8.3); approve it from WSL as in 8.3; then `/leave-rack` (`./setup.sh remove --claude`, the password window again) and every check of step 13 passes.
+
+**Proves:** 🔶 → ✅ for the rule-6 row "setup from an attended Claude Code session" (THREAT-MODEL) on Ubuntu 26.04 with the recorded Claude Code version: the TTY facts, the mode gate, the askpass path under sudo-rs, exit 5, and the remote and headless refusals.
 
 ## Step 9: Isolation checks on s5
 
@@ -901,6 +941,7 @@ Where each check in the old per-milestone files went.
 | m4 §4 engine beside system Docker, forward drop | [9.3](#93-the-rack-engine-beside-the-system-docker-and-the-forward-drop) |
 | m4 §5 enroll end to end | [8.1](#81-enroll), [8.2](#82-enroll-refuses-without-a-person) |
 | PR #8 setup.sh, the two processes, update/outdated | [8.1](#81-enroll), [8.5](#85-setupshs-node-download-is-verified), [8.6](#86-the-two-agent-processes-and-the-locked-user), [8.7](#87-one-rack-configuration-update-and-outdated) |
+| Rule 6 change (2026-11-20): setup from an attended Claude Code session | [8.9](#89-setup-from-an-attended-claude-code-session) |
 | m4 §6 full self-test, hairpin | [9.4](#94-the-full-self-test-under-the-chosen-runtime), [9.5](#95-hairpin-nat) |
 | m4 §7 a real JIT job | [12.1](#121-the-first-jit-job) |
 | m4 §8 fail closed | [9.7](#97-fail-closed-for-real) |

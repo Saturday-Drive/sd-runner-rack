@@ -52,11 +52,18 @@ Commands:
               --concurrency <n> parallel connects (default 64)
               --no-names        skip reverse DNS and mDNS names
               --json            machine-readable report
-  enroll    Add THIS machine to the rack (sudo; only a person at a terminal,
-            never in CI; there is no --yes). Runs doctor, shows what it will
+  enroll    Add THIS machine to the rack (sudo; only a person: at a terminal,
+            or approving each step in an attended Claude Code session via
+            ./setup.sh --claude; never in CI; there is no --yes). Runs doctor, shows what it will
             install and asks you to confirm, installs it, runs the full
             isolation self-test, then you sign in to GitHub. The machine
             then waits for a rack admin's approval.
+              --claude    run by ./setup.sh --claude from an attended
+                          Claude Code session on this machine: accepted
+                          only when the process table shows one (you
+                          approved the step there and typed the password)
+              --plan-ok <hash>  with --claude: go ahead with exactly the plan
+                          that hash was printed with (else print it, stop)
   status    Health, isolation, approval, current jobs (no sudo needed).
               --json      machine-readable
   pause     Finish the current job, then take no more (sudo).
@@ -73,6 +80,7 @@ Commands:
             refresh the agent's root-owned copy and rack.json, re-apply
             and verify the rules, run the full self-test, restart both
             services, print the versions before and after (sudo).
+              --claude    as for enroll
   rack      Every machine in the rack: owner, status, labels, versions,
             current/outdated, last seen (read-only; you sign in to
             GitHub, org members only).

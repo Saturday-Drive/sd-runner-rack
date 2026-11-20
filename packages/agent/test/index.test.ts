@@ -111,6 +111,35 @@ test("buildAgent runs slotsFor's number of slots", () => withTmp(async (dir) => 
   assert.equal(big.slots.length, 2);
 }));
 
+
+test("low-memory tier: 3.2 GiB runs 1 slot as sd-rack-small; below 3 GiB no slot, said plainly, no /jit, finite limits", () => withTmp(async (dir) => {
+  assert.equal(slotCount(3.2, 1, quietLog()), 1);
+  assert.equal(slotCount(3.0, 1, quietLog()), 1);
+  const why = quietLog();
+  assert.equal(slotCount(2.9, 1, why), 0);
+  assert.match(why.lines.join("\n"), /2\.9 GiB, below the rack's 3 GiB minimum: no job slots/);
+  const cfg = parseAgentConfig(JSON.stringify({
+    broker_url: "https://broker.example.org", slots: 1, runtime: "gvisor", images: { base: BASE_IMAGE },
+    runner_version: "2.338.2", runner_deadline: null, probe_node: "/usr/local/bin/node",
+    network: { job_subnet: "10.213.0.0/24", svc_subnet: "10.214.0.0/24", dns_cache_ip: "10.214.0.53", resolvers: ["9.9.9.9", "1.1.1.2"], wan4: [] },
+    mirrors: [], lan: { hosts: [], names: [] }, limits: { memory: "auto", cpus: "auto", pids: 4096, reserve_gib: 1.5 },
+    disk_floor_gib: 10, job_max_hours: 6,
+  }));
+  assert.ok(cfg.ok);
+  if (!cfg.ok) return;
+  const small = buildAgent(loadedOf(cfg.value), pathsUnder(dir), { net: fakeNet().net, versions: TEST_VERSIONS, exec: fakeExec(), log: quietLog(), memTotalGib: 3.2, cpuCount: 4 });
+  assert.equal(small.slots.length, 1);
+  assert.equal(small.o.config.rackLabel, "sd-rack-small");
+  assert.equal(small.o.config.limits.memory, "1.7g", "3.2 GiB − the 1.5 GiB reserve, hard cap");
+  const std = buildAgent(loadedOf(cfg.value), pathsUnder(dir), { net: fakeNet().net, versions: TEST_VERSIONS, exec: fakeExec(), log: quietLog(), memTotalGib: 7.1, cpuCount: 4 });
+  assert.equal(std.o.config.rackLabel, "sd-rack");
+  const n = fakeNet();
+  const tiny = buildAgent(loadedOf(cfg.value), pathsUnder(dir), { net: n.net, versions: TEST_VERSIONS, exec: fakeExec(), log: quietLog(), memTotalGib: 2.9, cpuCount: 4 });
+  assert.equal(tiny.slots.length, 0, "no slot loop, so never a /jit");
+  assert.match(tiny.o.config.limits.memory, /^\d+(\.\d)?g$/, `finite limits, never Infinity: ${tiny.o.config.limits.memory}`);
+  assert.match(tiny.o.config.limits.cpus, /^\d+(\.\d+)?$/);
+  assert.ok(!n.calls.some((c) => c.startsWith("jit")));
+}));
 test("buildAgent starts with the drop and wires the decision (manifest + the host's firewall now); unreadable = drop (fail closed)", () => withTmp(async (dir) => {
   const cfg = parseAgentConfig(JSON.stringify({
     broker_url: "https://broker.example.org", slots: 1, runtime: "gvisor", images: { base: BASE_IMAGE },
