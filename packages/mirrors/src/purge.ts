@@ -19,7 +19,21 @@ export type PurgeStep =
   | { kind: "rm-volume"; volume: string }
   | { kind: "start"; mirror: string; args: string[] };
 
-export function purgePlan(mirrors: MirrorSpec[], options: (m: MirrorSpec) => MirrorRunOptions): PurgeStep[] {
+/**
+ * Stop, remove and wipe every mirror, then start what may run. With
+ * `start: false` (the agent, issue #27) the plan has no start steps: the
+ * caller starts each mirror itself, with its config and spec label. The
+ * run args of every mirror that may run are still built FIRST, so a plan
+ * that couldn't start them (e.g. plain runc) throws before anything is removed.
+ */
+export function purgePlan(mirrors: MirrorSpec[], options: (m: MirrorSpec) => MirrorRunOptions, o: { start?: boolean } = {}): PurgeStep[] {
+  const starts: PurgeStep[] = [];
+  for (const m of mirrors) {
+    const opt = options(m);
+    if (notRunnable(m, opt.enabled ?? m.enabledByDefault) === null) {
+      starts.push({ kind: "start", mirror: m.name, args: mirrorRunArgs(m, opt) });
+    }
+  }
   const steps: PurgeStep[] = [];
   for (const m of mirrors) {
     steps.push({ kind: "stop", container: containerName(m) });
@@ -27,13 +41,7 @@ export function purgePlan(mirrors: MirrorSpec[], options: (m: MirrorSpec) => Mir
     steps.push({ kind: "rm-volume", volume: volumeName(m) });
   }
   // Start only what may run; a fresh volume is created by `docker run`.
-  for (const m of mirrors) {
-    const o = options(m);
-    if (notRunnable(m, o.enabled ?? m.enabledByDefault) === null) {
-      steps.push({ kind: "start", mirror: m.name, args: mirrorRunArgs(m, o) });
-    }
-  }
-  return steps;
+  return o.start === false ? steps : [...steps, ...starts];
 }
 
 /** The docker CLI arguments for one step (stop/rm tolerate "not found"; the executor decides). */

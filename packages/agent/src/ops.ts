@@ -5,7 +5,7 @@
  */
 
 import { printable } from "@sdrr/isolation";
-import { containerName, purgePlan, runPurge, volumeName, type MirrorRunOptions, type MirrorSpec, type PurgeStep } from "@sdrr/mirrors";
+import type { MirrorManager, PurgeResult } from "./mirrors.ts";
 import type { BrokerClient } from "./broker.ts";
 import type { CheckResult } from "./checks.ts";
 import type { Docker } from "./docker.ts";
@@ -52,23 +52,17 @@ export async function isolateTest(rules: () => Promise<CheckResult>, selftest: (
 }
 
 /**
- * `sudo sdrr cache purge` (CACHING C9): one source of truth with the
- * mirrors package (purgePlan): stop every mirror, remove its container and
- * its Docker volume (`sdrr-mirror-<name>-data`, where M5 mirrors keep their
- * data), then start each one that may run again, fresh and empty. The DNS
- * cache is one of them (its data is in memory, so a restart flushes it).
- * The agent's quota watchdog uses the same plan.
+ * `sudo sdrr cache purge` (CACHING C9): MirrorManager.purgeAll, under the
+ * cross-process mirrors lock (#27) so the agent can't start a mirror on its
+ * old volume halfway through; every mirror that may run is started again
+ * fresh and empty, with its config and spec label. The DNS cache is one of
+ * them (its data is in memory, so a restart flushes it).
  *
  * Returns one "<mirror>: <step> failed: <why>" per failure ([] = all done).
  * Missing containers and volumes are fine (a mirror never started).
  */
-export async function cachePurge(docker: Docker, mirrors: readonly MirrorSpec[], options: (m: MirrorSpec) => MirrorRunOptions): Promise<string[]> {
-  let plan: PurgeStep[];
-  try { plan = purgePlan([...mirrors], options); } catch (e) { return [`purge plan: ${printable(String((e as Error).message ?? e), 300)}`]; }
-  const r = await runPurge(plan, (args) => docker.raw(args, 300_000));
-  const mirrorOf = (s: PurgeStep) => s.kind === "start" ? s.mirror
-    : (mirrors.find((m) => (s.kind === "rm-volume" ? volumeName(m) === s.volume : containerName(m) === s.container))?.name ?? "?");
-  return r.failed.map((f) => `${mirrorOf(f.step)}: ${f.step.kind} failed: ${printable(f.error, 300)}`);
+export async function cachePurge(mirrors: MirrorManager): Promise<PurgeResult> {
+  return await mirrors.purgeAll();
 }
 
 export interface RemoveResult {

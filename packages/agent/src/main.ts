@@ -34,6 +34,10 @@ import { ImageManager } from "./images.ts";
 import { decideForwardDropAt } from "./forward.ts";
 import type { Manifest } from "./install/manifest.ts";
 import { MirrorManager, mirrorOptions, realMirrorFiles } from "./mirrors.ts";
+import { MirrorLock, mirrorsLockPath, realLockFs } from "./mirror-lock.ts";
+
+/** The agent waits briefly for the mirrors lock (an isolate --test start); a purge just makes this preflight fail (#27). */
+export const AGENT_MIRRORS_LOCK_WAIT_MS = 10_000;
 import { installSignalCleanup, newRegistry } from "./registry.ts";
 import { realScratchDeps } from "./scratch.ts";
 import { defaultPaths, freeBytes, isPaused, type AgentPaths } from "./state.ts";
@@ -113,7 +117,8 @@ export function buildAgent(loaded: LoadedConfig, paths: AgentPaths, o: BuildOpti
   // last preflight applied them (config.spec, which every preflight updates).
   const rulesOk = () => checkRules(exec, config.spec);
   // The published rack always uses the default sdrr-svc plan (config/publish-rack.ts refuses another).
-  const mirrors = new MirrorManager({ exec, docker, log, options: mirrorOptions(c.runtime, memTotalGib, paths.stateDir), dockerDataDir: PATHS.dockerDataDir, rulesOk, net: DEFAULT_NETWORK, files: realMirrorFiles }, mirrorCatalog(DEFAULT_NETWORK));
+  const mirrors = new MirrorManager({ exec, docker, log, options: mirrorOptions(c.runtime, memTotalGib, paths.stateDir), dockerDataDir: PATHS.dockerDataDir, rulesOk, net: DEFAULT_NETWORK, files: realMirrorFiles,
+    lock: new MirrorLock({ fs: realLockFs, path: mirrorsLockPath(paths.runDir), what: "the agent", log }), lockWaitMs: AGENT_MIRRORS_LOCK_WAIT_MS }, mirrorCatalog(DEFAULT_NETWORK));
   const deps: AgentDeps = {
     mirrors, jobEnv: () => mirrors.jobEnv(), ensureMirrors: () => mirrors.ensure(),
     exec, docker, registry: newRegistry(), images,

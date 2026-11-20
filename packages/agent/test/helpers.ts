@@ -108,3 +108,33 @@ export function seedAccounts(root: string): void {
 export function fakeKeyFile(path: string, mode: number, uid: number): () => { data: Buffer; mode: number; uid: number } {
   return () => ({ data: readFileSync(path), mode, uid });
 }
+
+/**
+ * An in-memory LockFs (mirror-lock.ts) for one simulated machine: share one
+ * between several MirrorLocks (different pids) to model the agent and the
+ * CLI. Every pid is running (start time "1") unless listed in `dead`, or
+ * given another start time in `starts` (pid reuse). `beforeBreak` runs just
+ * before a stale lock is renamed away: the moment another process may slip in.
+ */
+export function memLockFs(o: { dead?: Set<number>; starts?: Map<number, string> } = {}) {
+  const files = new Map<string, string>();
+  const dead = o.dead ?? new Set<number>();
+  const starts = o.starts ?? new Map<number, string>();
+  const fs = {
+    files, dead, starts,
+    beforeBreak: null as null | (() => void),
+    create: (p: string, t: string) => { if (files.has(p)) return false; files.set(p, t); return true; },
+    read: (p: string) => files.get(p) ?? null,
+    breakStale: (p: string, expected: string) => {
+      const hook = fs.beforeBreak; fs.beforeBreak = null; hook?.();
+      const got = files.get(p);
+      if (got === undefined) return false;
+      if (got !== expected) return false; // a fresh lock: left in place
+      files.delete(p);
+      return true;
+    },
+    remove: (p: string) => { files.delete(p); },
+    processStart: (pid: number) => (dead.has(pid) ? null : starts.get(pid) ?? "1"),
+  };
+  return fs;
+}

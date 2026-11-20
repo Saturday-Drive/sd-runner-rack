@@ -11,8 +11,9 @@ import { containerArgsProblems, jobContainerArgs, registryEnvProblem } from "@sd
 import { AGENT_ENFORCED_QUOTAS, DEFAULT_NETWORK, JOB_ENV, mirrorCatalog, mirrorRunArgs, notRunnable, purgePlan, renderConfig, volumeName, type MirrorSpec } from "@sdrr/mirrors";
 import { Agent, type AgentDeps } from "../src/agent.ts";
 import { Docker } from "../src/docker.ts";
-import { ENFORCED_BY_AGENT, MirrorManager, QUOTA_POLL_MS, SMALL_TIER_MIRRORS, checkQuota, measureVolume, mirrorOptions, mirrorSpecHash, realMirrorFiles, type MirrorDeps, type MirrorFiles } from "../src/mirrors.ts";
-import { TEST_VERSIONS, dockerCalls, fakeExec, quietLog, withTmp, type Call } from "./helpers.ts";
+import { ENFORCED_BY_AGENT, MirrorManager, QUOTA_POLL_MS, SMALL_TIER_MIRRORS, checkQuota, measureVolume, mirrorOptions, mirrorSpecHash, realMirrorFiles, startMirror, type MirrorDeps, type MirrorFiles } from "../src/mirrors.ts";
+import { TEST_VERSIONS, dockerCalls, fakeExec, memLockFs, quietLog, withTmp, type Call } from "./helpers.ts";
+import { MirrorLock } from "../src/mirror-lock.ts";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -21,6 +22,8 @@ const DATA = PATHS.dockerDataDir;
 const pin = (m: MirrorSpec): MirrorSpec => ({ ...m, image: { ...m.image, digest: `sha256:${"c".repeat(64)}` } });
 const catalog = () => mirrorCatalog().map(pin);
 const npm = () => catalog().find((m) => m.name === "npm")!;
+/** The restart a MirrorManager gives checkQuota: the one start path, its image pulled now. */
+const restartWith = (d: MirrorDeps) => (m: MirrorSpec) => startMirror(d, m, d.options(m), mirrorCatalog(), "now");
 
 interface Knobs {
   /** Pinned images present (default: all mirror images). */
@@ -99,8 +102,10 @@ function fakeEngine(k: Knobs = {}) {
   const rulesChecks: number[] = [];
   const rulesOk = async () => { rulesChecks.push(1); return k.rules ? await k.rules() : { ok: true, problems: [] }; };
   const files = memFiles(k.files);
-  const d: MirrorDeps = { exec, docker: new Docker(exec), log, options: mirrorOptions("gvisor", 7.1), dockerDataDir: DATA, rulesOk, net: DEFAULT_NETWORK, files };
-  return { exec, d, log, rulesChecks, files, images, running };
+  const lockFs = memLockFs();
+  const lock = new MirrorLock({ fs: lockFs, path: "/run/sdrr/mirrors.lock", what: "the agent", log, pid: 4242, sleep: async () => {} });
+  const d: MirrorDeps = { exec, docker: new Docker(exec), log, options: mirrorOptions("gvisor", 7.1), dockerDataDir: DATA, rulesOk, net: DEFAULT_NETWORK, files, lock, lockWaitMs: 0 };
+  return { exec, d, log, rulesChecks, files, images, running, lockFs };
 }
 
 // ---------------------------------------------------------------- the catalog declaration is real
@@ -162,21 +167,23 @@ test("measureVolume refuses odd answers (negative cases): never du a path the en
 
 test("quota: under the quota, nothing happens", async () => {
   const { d, exec } = fakeEngine({ used: { "sdrr-mirror-npm-data": 14 * GiB } });
-  assert.deepEqual(await checkQuota(d, npm()), { kind: "ok", mirror: "npm", used: 14 * GiB, quota: 15 * GiB, inodes: 1000, quotaInodes: 2_000_000 });
+  assert.deepEqual(await checkQuota(d, npm(), restartWith(d)), { kind: "ok", mirror: "npm", used: 14 * GiB, quota: 15 * GiB, inodes: 1000, quotaInodes: 2_000_000 });
   assert.deepEqual(dockerCalls(exec.calls).map((a) => a.slice(0, 2).join(" ")), ["volume inspect"], "only measured");
   // Exactly at the quota is still fine.
   const at = fakeEngine({ used: { "sdrr-mirror-npm-data": 15 * GiB } });
-  assert.equal((await checkQuota(at.d, npm())).kind, "ok");
+  assert.equal((await checkQuota(at.d, npm(), restartWith(at.d))).kind, "ok");
 });
 
 test("quota: over it, the mirror is purged (stop, rm, volume rm, fresh start) with the cache-purge plan", async () => {
   const { d, exec, log } = fakeEngine({ used: { "sdrr-mirror-npm-data": 15 * GiB + 1 } });
-  const o = await checkQuota(d, npm());
+  const o = await checkQuota(d, npm(), restartWith(d));
   assert.deepEqual(o, { kind: "purged", mirror: "npm", used: 15 * GiB + 1, quota: 15 * GiB, inodes: 1000, quotaInodes: 2_000_000 });
   const calls = dockerCalls(exec.calls).slice(1);
   assert.deepEqual(calls.slice(0, 3), [["stop", "--time", "10", "sdrr-mirror-npm"], ["rm", "-f", "sdrr-mirror-npm"], ["volume", "rm", "-f", "sdrr-mirror-npm-data"]]);
-  const run = calls[3]!;
-  assert.equal(run[0], "run");
+  // Restarted the one way (#27): its config, the spec label, then run.
+  const run = calls.find((a) => a[0] === "run")!;
+  assert.ok(calls.indexOf(run) > 2, "after the wipe");
+  assert.match(run.join(" "), /^run -d --label sdrr\.spec=[0-9a-f]{64} /);
   // Restarted hardened, under the rack runtime, from its pinned image, with a fresh volume.
   for (const want of ["--runtime runsc", "--read-only", "--cap-drop ALL", "--network sdrr-svc", "type=volume,src=sdrr-mirror-npm-data,dst=/verdaccio/storage",
     "type=bind,src=/var/lib/sdrr/mirrors/npm/config.yaml,dst=/verdaccio/conf/config.yaml,readonly", `@sha256:${"c".repeat(64)}`]) {
@@ -192,7 +199,7 @@ test("quota: over it with the isolation rules NOT loaded -> stopped, never purge
   ];
   for (const [name, rules] of cases) {
     const { d, exec, rulesChecks } = fakeEngine({ used: { "sdrr-mirror-npm-data": 15 * GiB + 1 }, rules });
-    const o = await checkQuota(d, npm());
+    const o = await checkQuota(d, npm(), restartWith(d));
     assert.equal(o.kind, "stopped", name);
     assert.ok(o.kind === "stopped" && /isolation rules aren't loaded as generated/.test(o.reason) && /not restarting it/.test(o.reason), `${name}: ${JSON.stringify(o)}`);
     assert.equal(rulesChecks.length, 1, `${name}: asked once, before the purge`);
@@ -203,7 +210,7 @@ test("quota: over it with the isolation rules NOT loaded -> stopped, never purge
   }
   // Under quota the rules aren't asked at all (nothing is started).
   const under = fakeEngine({ used: { "sdrr-mirror-npm-data": 1 * GiB }, rules: async () => ({ ok: false, problems: ["x"] }) });
-  assert.equal((await checkQuota(under.d, npm())).kind, "ok");
+  assert.equal((await checkQuota(under.d, npm(), restartWith(under.d))).kind, "ok");
   assert.equal(under.rulesChecks.length, 0);
 });
 
@@ -219,23 +226,23 @@ test("quota: the manager remembers a mirror stopped for missing rules; jobs then
 test("quota: millions of tiny files (apparent size small, allocated over quota) -> purged", async () => {
   // A million 1-byte files: about 1 MB apparent, but each takes a 4 KiB block (and a 16 GiB allocation here).
   const { d } = fakeEngine({ used: { "sdrr-mirror-npm-data": 16 * GiB }, apparent: { "sdrr-mirror-npm-data": 1_000_000 }, inodes: { "sdrr-mirror-npm-data": 1_000_000 } });
-  const o = await checkQuota(d, npm());
+  const o = await checkQuota(d, npm(), restartWith(d));
   assert.equal(o.kind, "purged", JSON.stringify(o));
 });
 
 test("quota: over the inode limit, under the byte limit -> purged; exactly at it is fine", async () => {
   const over = fakeEngine({ used: { "sdrr-mirror-npm-data": 1 * GiB }, inodes: { "sdrr-mirror-npm-data": 2_000_001 } });
-  const o = await checkQuota(over.d, npm());
+  const o = await checkQuota(over.d, npm(), restartWith(over.d));
   assert.deepEqual(o, { kind: "purged", mirror: "npm", used: 1 * GiB, quota: 15 * GiB, inodes: 2_000_001, quotaInodes: 2_000_000 });
   assert.ok(dockerCalls(over.exec.calls).some((a) => a.join(" ") === "volume rm -f sdrr-mirror-npm-data"));
   const at = fakeEngine({ used: { "sdrr-mirror-npm-data": 1 * GiB }, inodes: { "sdrr-mirror-npm-data": 2_000_000 } });
-  assert.equal((await checkQuota(at.d, npm())).kind, "ok");
+  assert.equal((await checkQuota(at.d, npm(), restartWith(at.d))).kind, "ok");
 });
 
 test("quota: unparseable du output stops the mirror (fail closed), never purges or keeps it running", async () => {
   for (const stdout of ["4.0K\tx\n", "", "garbage", "12 /var/lib/sdrr/docker/volumes/sdrr-mirror-npm-data/_data\n"]) {
     const { d, exec } = fakeEngine({ fail: (c) => (c.cmd === "du" ? { code: 0, stdout } : undefined) });
-    const o = await checkQuota(d, npm());
+    const o = await checkQuota(d, npm(), restartWith(d));
     assert.ok(o.kind === "stopped" && /can't measure its volume.*unexpected output/.test(o.reason), JSON.stringify(o));
     assert.deepEqual(dockerCalls(exec.calls).at(-1), ["stop", "--time", "10", "sdrr-mirror-npm"]);
     assert.ok(!dockerCalls(exec.calls).some((a) => a[0] === "run" || a[1] === "rm"), "neither purged nor restarted");
@@ -249,7 +256,7 @@ test("catalog: every mirror has a reasonable inode quota", () => {
 
 test("quota: measurement failure stops the mirror (fail closed)", async () => {
   const { d, exec } = fakeEngine({ fail: (c) => (c.cmd === "du" ? { code: 1, stderr: "du: Input/output error" } : undefined) });
-  const o = await checkQuota(d, npm());
+  const o = await checkQuota(d, npm(), restartWith(d));
   assert.ok(o.kind === "stopped" && /can't measure its volume.*Input\/output error/.test(o.reason), JSON.stringify(o));
   assert.deepEqual(dockerCalls(exec.calls).at(-1), ["stop", "--time", "10", "sdrr-mirror-npm"]);
   assert.ok(!dockerCalls(exec.calls).some((a) => a[0] === "run"), "not restarted");
@@ -257,20 +264,21 @@ test("quota: measurement failure stops the mirror (fail closed)", async () => {
 
 test("quota: a purge that fails stops the mirror; a stop that fails falls back to rm -f", async () => {
   const failRm = fakeEngine({ used: { "sdrr-mirror-npm-data": 20 * GiB }, fail: (c) => (c.args[2] === "volume" && c.args[3] === "rm" ? { code: 1, stderr: "volume is in use" } : undefined) });
-  const o = await checkQuota(failRm.d, npm());
+  const o = await checkQuota(failRm.d, npm(), restartWith(failRm.d));
   assert.ok(o.kind === "stopped" && /purge failed \(rm-volume: volume is in use\)/.test(o.reason), JSON.stringify(o));
   // Stop fails: rm -f.
   const stuck = fakeEngine({ fail: (c) => (c.cmd === "du" ? { code: 1, stderr: "x" } : c.args[2] === "stop" ? { code: 1, stderr: "daemon busy" } : undefined) });
-  const o2 = await checkQuota(stuck.d, npm());
+  const o2 = await checkQuota(stuck.d, npm(), restartWith(stuck.d));
   assert.equal(o2.kind, "stopped");
   assert.deepEqual(dockerCalls(stuck.exec.calls).at(-1), ["rm", "-f", "sdrr-mirror-npm"]);
   // Both fail: still "stopped" as a report, and it says so.
   const dead = fakeEngine({ fail: (c) => (c.cmd === "du" ? { code: 1, stderr: "x" } : c.args[2] === "stop" || c.args[2] === "rm" ? { code: 1, stderr: "dead" } : undefined) });
-  const o3 = await checkQuota(dead.d, npm());
+  const o3 = await checkQuota(dead.d, npm(), restartWith(dead.d));
   assert.ok(o3.kind === "stopped" && /stopping it failed too/.test(o3.reason));
   // A purge plan that can't even be built (bad runtime) stops it too.
   const bad = fakeEngine({ used: { "sdrr-mirror-npm-data": 20 * GiB } });
-  const o4 = await checkQuota({ ...bad.d, options: (m) => ({ ...mirrorOptions("gvisor", 7.1)(m), runtime: "runc" }) }, npm());
+  const runcD: MirrorDeps = { ...bad.d, options: (m) => ({ ...mirrorOptions("gvisor", 7.1)(m), runtime: "runc" }) };
+  const o4 = await checkQuota(runcD, npm(), restartWith(runcD));
   assert.ok(o4.kind === "stopped" && /never allowed/.test(o4.reason), JSON.stringify(o4));
 });
 
@@ -615,3 +623,80 @@ test("realMirrorFiles: missing reads as null; writes are atomic and 0644 (the mi
   // A read error other than "missing" is not mistaken for "no config yet".
   assert.throws(() => realMirrorFiles.read(dir), /EISDIR/);
 }));
+
+// ---------------------------------------------------------------- the mirrors lock and purgeAll (issue #27)
+
+/** A second process (the CLI) on the same machine: same lock file, another pid. */
+const cliLock = (lockFs: ReturnType<typeof memLockFs>, log = quietLog()) =>
+  new MirrorLock({ fs: lockFs, path: "/run/sdrr/mirrors.lock", what: "sdrr cache purge", log, pid: 777, sleep: async () => {} });
+
+test("#27: while a purge holds the mirrors lock, the agent starts and stops nothing, no mirror counts as up, and preflight fails (DNS)", async () => {
+  const eng = fakeEngine();
+  const mm = await settled(eng.d);
+  await mm.ensure();
+  const before = eng.exec.calls.length;
+  const purge = cliLock(eng.lockFs);
+  assert.deepEqual(await purge.acquire(0), { ok: true });
+  const p = await mm.ensure();
+  assert.deepEqual(p, ["the rack DNS cache can't be checked: mirrors are locked by sdrr cache purge (pid 777, since " + JSON.parse(eng.lockFs.files.get("/run/sdrr/mirrors.lock")!).since + ")"]);
+  assert.equal(mm.jobEnv().NPM_CONFIG_REGISTRY, "https://registry.npmjs.org/", "nothing is up: jobs go upstream");
+  assert.deepEqual(await mm.checkQuotas(), [], "the quota round is skipped too");
+  assert.match(eng.log.lines.join("\n"), /quota round skipped: mirrors are locked by sdrr cache purge/);
+  assert.ok(!eng.exec.calls.slice(before).some((c) => c.cmd === "docker" || c.cmd === "du"), "no docker call and no measuring while locked");
+  purge.release();
+  assert.deepEqual(await mm.ensure(), [], "free again: back to normal");
+  assert.equal(mm.jobEnv().NPM_CONFIG_REGISTRY, undefined);
+  assert.equal(eng.lockFs.files.size, 0, "the agent released it");
+});
+
+test("#27: purgeAll wipes every mirror under the lock, then starts what may run with its config and spec label; the next ensure() leaves them alone", async () => {
+  const eng = fakeEngine();
+  const mm = new MirrorManager(eng.d, mirrorCatalog()); // a fresh CLI process: no quota round yet
+  let sawLock = false;
+  const raw = eng.d.docker.raw.bind(eng.d.docker);
+  eng.d.docker.raw = async (args, t, s) => { if (args[0] === "volume" && args[1] === "rm") sawLock = eng.lockFs.files.has("/run/sdrr/mirrors.lock"); return raw(args, t, s); };
+  assert.deepEqual(await mm.purgeAll(), { purged: true, failed: [] });
+  assert.ok(sawLock, "volumes are removed while the lock is held");
+  assert.equal(eng.lockFs.files.size, 0, "released afterwards");
+  const calls = dockerCalls(eng.exec.calls);
+  for (const m of mirrorCatalog()) assert.ok(calls.some((a) => a.join(" ") === `volume rm -f ${volumeName(m)}`), m.name);
+  const firstRun = calls.findIndex((a) => a[0] === "run");
+  assert.ok(calls.findLastIndex((a) => a[0] === "volume" && a[1] === "rm") < firstRun, "every wipe before any start");
+  // Fresh volumes: npm starts too, no quota round needed.
+  assert.deepEqual(ranNames(eng.exec.calls).sort(), [...runnableNames()].sort());
+  for (const run of runCalls(eng.exec.calls)) assert.match(run.join(" "), /^run -d --label sdrr\.spec=[0-9a-f]{64} /);
+  const n = runCalls(eng.exec.calls).length;
+  assert.deepEqual(await (await settled(eng.d)).ensure(), []);
+  assert.equal(runCalls(eng.exec.calls).length, n, "no double restart after a purge");
+});
+
+test("#27: purgeAll purges nothing at all ({ purged: false }) when the lock is held, the rules aren't loaded, or the plan can't be built (runc)", async () => {
+  const held = fakeEngine();
+  await new MirrorLock({ fs: held.lockFs, path: "/run/sdrr/mirrors.lock", what: "the agent", log: quietLog(), pid: 4243 }).acquire(0);
+  const p = await new MirrorManager(held.d, mirrorCatalog()).purgeAll();
+  assert.equal(p.purged, false);
+  assert.match(p.purged ? "" : p.why, /^mirrors are locked by the agent \(pid 4243/);
+  assert.ok(!dockerCalls(held.exec.calls).length, "not one docker call");
+  const norules = fakeEngine({ rules: async () => ({ ok: false, problems: ["table bridge sdrr is missing"] }) });
+  const p2 = await new MirrorManager(norules.d, mirrorCatalog()).purgeAll();
+  assert.deepEqual(p2, { purged: false, why: "the isolation rules aren't loaded as generated: table bridge sdrr is missing" });
+  assert.ok(!dockerCalls(norules.exec.calls).length);
+  const runc = fakeEngine();
+  const p3 = await new MirrorManager({ ...runc.d, options: (m) => ({ ...OPTS(m), runtime: "runc" }) }, mirrorCatalog()).purgeAll();
+  assert.match(p3.purged ? "" : p3.why, /^its plan can't be built: .*never allowed/);
+  assert.ok(!dockerCalls(runc.exec.calls).length, "nothing removed when it couldn't start them again");
+  for (const e of [held, norules, runc]) assert.ok(![...e.lockFs.files.values()].some((v) => JSON.parse(v).pid === 4242), "the manager never leaves its lock behind");
+});
+
+test("#27 (review S3): a mirror whose wipe failed is stopped, NOT started again on its old volume; a failed start is reported", async () => {
+  const busy = fakeEngine({ fail: (c) => (c.cmd === "docker" && c.args.includes("volume") && c.args.includes("rm") && c.args.includes("sdrr-mirror-npm-data") ? { code: 1, stderr: "volume is in use" } : undefined) });
+  const mm = new MirrorManager(busy.d, mirrorCatalog());
+  assert.deepEqual(await mm.purgeAll(), { purged: true, failed: ["npm: rm-volume failed: volume is in use"] });
+  assert.ok(!runCalls(busy.exec.calls).some((a) => a.includes("sdrr-mirror-npm")), "npm never restarted on its old volume");
+  assert.ok(dockerCalls(busy.exec.calls).some((a) => a[0] === "stop" && a.at(-1) === "sdrr-mirror-npm"), "and stopped");
+  assert.equal(mm.isUp(npm()), false, "jobs use the public registry");
+  assert.match(mm.startFailed.get("npm")!, /its purge failed/);
+  assert.ok(runOf(busy.exec.calls, "dns"), "the others are started as usual");
+  const noStart = fakeEngine({ fail: (c) => (c.cmd === "docker" && c.args.includes("run") && c.args.includes("sdrr-mirror-pypi") ? { code: 125, stderr: "boom" } : undefined) });
+  assert.deepEqual(await new MirrorManager(noStart.d, mirrorCatalog()).purgeAll(), { purged: true, failed: ["pypi: start failed: couldn't start it: boom"] });
+});
