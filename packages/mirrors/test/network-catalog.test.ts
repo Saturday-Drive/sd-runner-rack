@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { BLOCKED_IPV4 } from "@sdrr/shared";
 import {
-  AGENT_ENFORCED_QUOTAS, DEFAULT_NETWORK, JOB_ENV, inSubnet, ipToInt, mirrorCatalog, mirrorEndpoints, mirrorHost,
+  AGENT_ENFORCED_QUOTAS, DEFAULT_NETWORK, JOB_ENV, OUR_IMAGE_DIGESTS, inSubnet, ipToInt, mirrorCatalog, mirrorEndpoints, mirrorHost,
   jobEnvOverrides, networkProblems, notRunnable, parseCidr, runnable, type MirrorSpec, type NetworkPlan,
 } from "../src/index.ts";
 
@@ -94,12 +95,16 @@ test("catalog: every mirror runs as a numeric non-root uid outside the host acco
 test("catalog: unpublished or disabled mirrors can't run (fail closed)", () => {
   const all = Object.fromEntries(mirrorCatalog().map((m) => [m.name, m]));
   assert.equal(notRunnable(all.pypi!), null);
-  // npm is on by default now (its quota is the agent's), but its image isn't published yet.
-  assert.match(notRunnable(all.npm!) ?? "", /no pinned digest/);
-  assert.match(notRunnable(all.dns!) ?? "", /no pinned digest/); // our own image, not published yet
+  // Our own images are pinned now (OUR_IMAGE_DIGESTS): npm and dns run by default.
+  assert.equal(notRunnable(all.npm!), null);
+  assert.equal(notRunnable(all.dns!), null);
+  // The same mirrors without a digest (as before a publish): refused, fail closed.
+  const unpinned = (m: MirrorSpec): MirrorSpec => ({ ...m, image: { ...m.image, digest: null } });
+  assert.match(notRunnable(unpinned(all.npm!)) ?? "", /no pinned digest/);
+  assert.match(notRunnable(unpinned(all.dns!)) ?? "", /no pinned digest/);
   assert.match(notRunnable(all.apt!) ?? "", /can't apt-get install/);
   assert.match(notRunnable(all.cache!) ?? "", /spike/);
-  assert.throws(() => runnable(all.dns!), /no pinned digest/);
+  assert.throws(() => runnable(unpinned(all.dns!)), /no pinned digest/);
   assert.throws(() => runnable({ ...all.npm!, image: { ...all.npm!.image, digest: "sha256:abc" } }, true), /no pinned digest/);
   assert.equal(runnable({ ...all.dns!, image: { ...all.dns!.image, digest: "sha256:" + "a".repeat(64) } }).name, "dns");
 });
@@ -141,8 +146,10 @@ test("catalog guard: an unenforced quota marked enabled by default can't run, ev
 
 test("job env overrides: a mirror that isn't running sends the package manager to its public upstream", () => {
   const cat = mirrorCatalog();
-  // Default: npm off, pypi pinned and on.
-  const env = jobEnvOverrides(cat);
+  // Default: npm and pypi pinned and on, so the baked mirror URLs stay.
+  assert.deepEqual(jobEnvOverrides(cat), {});
+  // npm not running (here: its digest gone), pypi on.
+  const env = jobEnvOverrides(cat.map((m) => (m.name === "npm" ? { ...m, image: { ...m.image, digest: null } } : m)));
   for (const k of ["NPM_CONFIG_REGISTRY", "YARN_REGISTRY", "YARN_NPM_REGISTRY_SERVER", "COREPACK_NPM_REGISTRY"]) {
     assert.equal(env[k], "https://registry.npmjs.org/", k);
     assert.ok(k in JOB_ENV, `${k} overrides a baked value`);
@@ -164,6 +171,30 @@ test("catalog: pinned third-party images are by digest", () => {
     if (m.image.digest !== null) assert.match(m.image.digest, /^sha256:[0-9a-f]{64}$/);
     if (!m.image.dockerfile && m.name !== "cache") assert.notEqual(m.image.digest, null, `${m.name} is third-party and must be pinned`);
   }
+});
+
+test("catalog: every image images.yml publishes is pinned to a well-formed digest, and every mirror on by default has one", () => {
+  const all = Object.fromEntries(mirrorCatalog().map((m) => [m.name, m]));
+  // Our images: the ones images.yml builds (a dockerfile here) all carry the published digest.
+  for (const m of mirrorCatalog().filter((x) => x.image.dockerfile)) {
+    const name = m.image.ref.replace("ghcr.io/saturday-drive/", "") as keyof typeof OUR_IMAGE_DIGESTS;
+    assert.ok(name in OUR_IMAGE_DIGESTS, `${m.name}: ${m.image.ref} has a published digest`);
+    assert.equal(m.image.digest, OUR_IMAGE_DIGESTS[name]);
+  }
+  for (const d of Object.values(OUR_IMAGE_DIGESTS)) assert.match(d, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(new Set(Object.values(OUR_IMAGE_DIGESTS)).size, Object.keys(OUR_IMAGE_DIGESTS).length, "no digest pasted twice");
+  // What the agent runs by default can run: pinned, enabled, quota enforced.
+  for (const m of mirrorCatalog().filter((x) => x.enabledByDefault)) assert.equal(notRunnable(m), null, m.name);
+  assert.deepEqual(mirrorCatalog().filter((x) => x.enabledByDefault).map((x) => x.name), ["dns", "npm", "pypi"]);
+  // The cache mirror isn't built yet: no digest, so it can't run even if enabled.
+  assert.equal(all.cache!.image.digest, null);
+  assert.match(notRunnable({ ...all.cache!, disabledReason: undefined }, true) ?? "", /no pinned digest/);
+});
+
+test("catalog: the digests are the ones images.yml publishes (one name per matrix entry)", () => {
+  const wf = readFileSync(new URL("../../../.github/workflows/images.yml", import.meta.url), "utf8");
+  const published = [...wf.matchAll(/- \{ name: (sdrr-[a-z-]+),/g)].map((x) => x[1]);
+  for (const name of Object.keys(OUR_IMAGE_DIGESTS)) assert.ok(published.includes(name), `${name} is published by images.yml`);
 });
 
 test("job env: mirror URLs use the mirror names and ports", () => {

@@ -9,8 +9,8 @@
   "jitConfigFiles": [".runner", ".credentials", ".credentials_rsaparams"],
   "runnerCommand": ["/home/runner/run.sh"],
   "flavors": [
-    { "name": "base", "target": "base", "image": "sdrr-base", "label": null, "digest": null },
-    { "name": "node", "target": "node", "image": "sdrr-node", "label": "img-node", "digest": null },
-    { "name": "php", "target": "php", "image": "sdrr-php", "label": "img-php", "digest": null }
+    { "name": "base", "target": "base", "image": "sdrr-base", "label": null, "digest": "sha256:144d801dbd199f3e568d2ca6edaeaffe682db27144b24f372c61294052eca3aa" },
+    { "name": "node", "target": "node", "image": "sdrr-node", "label": "img-node", "digest": "sha256:9afc5cdce90e488ecc4f2fecd1d9471909f7ccbe31be95788e01390be3b9cd2a" },
+    { "name": "php", "target": "php", "image": "sdrr-php", "label": "img-php", "digest": "sha256:d3cbd709eb29b8c0d77988e1de509144130816a10c12db944956e149a5167fee" }
   ]
 }
