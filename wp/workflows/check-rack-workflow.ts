@@ -56,7 +56,9 @@
  *     no step if:, its body starting `set -euo pipefail`, never `set +e`,
  *     `|| true`, `|| :` or a trap; wp-test-setup only as
  *     `eval "$(wp-test-setup …)"` (or a `command -v` check), then the
- *     exported WP_TESTS_DIR checked, then the test command, in that step.
+ *     exported WP_TESTS_DIR checked, then the test command, in that step;
+ *     and the whole body exactly WP_SETUP_BODY (the line rules give the
+ *     clearer message; the pinned body is what makes them airtight).
  *
  * For a calling workflow (`callerProblems`): a job that calls rack-unit.yml
  * or rack-integration.yml
@@ -402,11 +404,42 @@ export const PROFILES: Record<string, Profile> = {
 /**
  * The one way a rack job may run wp-test-setup: on failure its output ends
  * with `false`, so the eval fails too. No (, ), |, ;, &, ` or redirection
- * on the line, so nothing can swallow that failure or run beside it.
+ * on the line itself. Line checks alone can't prove the step fails closed
+ * (`exit 0`, `shopt -u`, a `!` continuation, an `if false` block get past
+ * them), so the whole body is pinned too: WP_SETUP_BODY.
  */
 const WP_SETUP_EVAL = /^eval "\$\(wp-test-setup [^()|;&`<>]*\)"$/;
 /** The one other line that may name it: a presence check that fails the step. */
 const WP_SETUP_PROBE = /^command -v wp-test-setup >\/dev\/null \|\| \{ echo "[^"]*"; exit 1; \}$/;
+
+/**
+ * The reviewed body of rack-integration.yml's WordPress step, one entry per
+ * code line (trimmed; blank and comment lines dropped). The step must be
+ * exactly this, so none of its fail-closed checks can be dropped, weakened
+ * or skipped. Changing the step means changing this in the same reviewed PR,
+ * like PICK_SHA.
+ */
+export const WP_SETUP_BODY: readonly string[] = [
+  "set -euo pipefail",
+  "[ -r /opt/wp/versions ] || { echo \"::error::/opt/wp/versions missing: not the wp flavor\"; exit 1; }",
+  "awk -v w=\"$WP_WANT\" '$1 == w || $2 == w { found = 1 } END { exit !found }' /opt/wp/versions || { echo \"::error::WordPress $WP_WANT is not baked into this image (it has: $(awk '{printf \"%s (%s) \", $2, $1}' /opt/wp/versions))\"; exit 1; }",
+  "command -v wp-test-setup >/dev/null || { echo \"::error::wp-test-setup missing: not the wp flavor\"; exit 1; }",
+  "args=(\"$WP_WANT\")",
+  "if [ \"$WP_MULTISITE_ON\" = true ]; then args+=(--multisite); fi",
+  "unset WP_VERSION WP_TESTS_DIR WP_CORE_DIR SDRR_WP_DB_SOCKET WP_MULTISITE WP_TESTS_SKIP_INSTALL",
+  "eval \"$(wp-test-setup \"${args[@]}\")\"",
+  "[ -n \"${WP_VERSION:-}\" ] || { echo \"::error::no WP_VERSION exported: the WordPress setup failed\"; exit 1; }",
+  "[ -f \"${WP_TESTS_DIR:-/nonexistent}/includes/bootstrap.php\" ] || { echo \"::error::WP_TESTS_DIR has no includes/bootstrap.php\"; exit 1; }",
+  "[ -f \"${WP_CORE_DIR:-/nonexistent}/wp-includes/version.php\" ] || { echo \"::error::WP_CORE_DIR has no wp-includes/version.php\"; exit 1; }",
+  "[ -S \"${SDRR_WP_DB_SOCKET:-/nonexistent}\" ] || { echo \"::error::no database socket at '${SDRR_WP_DB_SOCKET:-}'\"; exit 1; }",
+  "if [ \"$WP_MULTISITE_ON\" = true ]; then",
+  "[ \"${WP_MULTISITE:-}\" = 1 ] || { echo \"::error::multisite asked for, but WP_MULTISITE is not 1\"; exit 1; }",
+  "else",
+  "[ -z \"${WP_MULTISITE:-}\" ] || { echo \"::error::single site asked for, but WP_MULTISITE is set\"; exit 1; }",
+  "fi",
+  "echo \"WordPress $WP_VERSION (asked for $WP_WANT), multisite $WP_MULTISITE_ON\"",
+  "bash -c \"$TEST_COMMAND\"",
+];
 
 /** Problems with the wp-test-setup step of a wp-flavor rack job ([] = fine). */
 function wpSetupProblems(jobName: string, steps: Yaml[]): string[] {
@@ -429,6 +462,10 @@ function wpSetupProblems(jobName: string, steps: Yaml[]): string[] {
   const testAt = lines.findIndex((l) => l === 'bash -c "$TEST_COMMAND"');
   if (evalAt >= 0 && checkAt < 0) p.push(`${where}: after the eval, check the exported WP_TESTS_DIR (and exit 1 without it)`);
   if (testAt < 0 || testAt < evalAt || testAt < checkAt) p.push(`${where}: the test command (bash -c "$TEST_COMMAND") must run in this step, after wp-test-setup and its checks`);
+  if (lines.length !== WP_SETUP_BODY.length || lines.some((l, j) => l !== WP_SETUP_BODY[j])) {
+    const j = lines.findIndex((l, k) => l !== WP_SETUP_BODY[k]);
+    p.push(`${where}: the wp-test-setup step must be exactly the reviewed body (WP_SETUP_BODY), first difference at code line ${(j < 0 ? lines.length : j) + 1}`);
+  }
   return p;
 }
 /**

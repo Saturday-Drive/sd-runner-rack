@@ -56,12 +56,12 @@ jobs:
     permissions:
       contents: read
       id-token: write
-      # integration
+      # (the rack integration job gets only contents: read)
     with:
       php-versions: '["8.1","8.4"]'
       wp-versions: '["latest","previous","minimum"]'
       multisite: "[false,true]"
-      # secrets: never here (rack-integration)
+      # secrets: never here either
 
   hosted-php:
     name: hosted PHPUnit 8.3 (required)

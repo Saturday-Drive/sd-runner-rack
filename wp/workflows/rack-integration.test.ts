@@ -156,6 +156,34 @@ test("negative cases: each rule, as it applies to rack-integration.yml, refuses 
   for (const [why, text, want] of cases) refused(text, want, why);
 });
 
+// Bypasses the security review found against the line rules alone (each
+// passed as "ok" then): the pinned body (WP_SETUP_BODY) refuses them all.
+test("negative cases: review bypasses of the WordPress step and dropped post-checks are refused", () => {
+  const PINNED = /must be exactly the reviewed body \(WP_SETUP_BODY\)/;
+  const line = (needle: string) => {
+    const l = TEMPLATE.split("\n").find((x) => x.includes(needle));
+    assert.ok(l, needle);
+    return l + "\n";
+  };
+  const cases: Array<[string, string, RegExp]> = [
+    ["exit 0 before the tests", mutate(TEMPLATE, RUN_TESTS, "          exit 0\n" + RUN_TESTS), PINNED],
+    ["shopt -uo errexit", mutate(TEMPLATE, EVAL, "          shopt -uo errexit\n" + EVAL), PINNED],
+    ["a ! continuation before the eval", mutate(TEMPLATE, EVAL, "          ! \\\n" + EVAL), PINNED],
+    ["if false around the tests", mutate(TEMPLATE, RUN_TESTS, "          if false; then\n" + RUN_TESTS + "          fi\n"), PINNED],
+    ["a WP_TESTS_DIR check that can't fail", mutate(TEMPLATE, TESTS_DIR_CHECK, "          true || { echo WP_TESTS_DIR; exit 1; }\n"), PINNED],
+    ["no WP_VERSION check", mutate(TEMPLATE, line("no WP_VERSION exported"), ""), PINNED],
+    ["no WP_CORE_DIR check", mutate(TEMPLATE, line("WP_CORE_DIR has no"), ""), PINNED],
+    ["no socket check", mutate(TEMPLATE, line("no database socket"), ""), PINNED],
+    ["no multisite check", mutate(TEMPLATE, line("multisite asked for"), ""), PINNED],
+    ["no unbaked-version check", mutate(TEMPLATE, line("is not baked into this image"), ""), PINNED],
+    ["no unset before the eval", mutate(TEMPLATE, line("unset WP_VERSION"), ""), PINNED],
+    ["a check weakened to -e", mutate(TEMPLATE, '[ -S "${SDRR_WP_DB_SOCKET', '[ -e "${SDRR_WP_DB_SOCKET'), PINNED],
+  ];
+  for (const [why, text, want] of cases) refused(text, want, why);
+  // Comments and blank lines are not part of the pinned body.
+  assert.deepEqual(rackWorkflowProblems(mutate(TEMPLATE, RUN_TESTS, "\n          # run them\n" + RUN_TESTS)), []);
+});
+
 test("rack-unit.yml gets the shared rules that came with the profiles", () => {
   const unitRefused = (text: string, want: RegExp, why: string) => {
     assert.notEqual(text, UNIT, why);
@@ -183,9 +211,9 @@ test("caller check: rack-integration.yml at @main is accepted, any other ref ref
     ["another ref", mutate(CALLER, "rack-integration.yml@main", "rack-integration.yml@develop"), /use exactly one of/],
     ["another repo", mutate(CALLER, "uses: Saturday-Drive/nf-workflows/.github/workflows/rack-integration.yml", "uses: someone/nf-workflows/.github/workflows/rack-integration.yml"), /use exactly one of/],
     ["another case", mutate(CALLER, "rack-integration.yml@main", "Rack-Integration.yml@main"), /use exactly one of/],
-    ["secrets: inherit", mutate(CALLER, "      # secrets: never here (rack-integration)\n", "    secrets: inherit\n"), /passes secrets to the rack workflow/],
+    ["secrets: inherit", mutate(CALLER, "      # secrets: never here either\n", "    secrets: inherit\n"), /passes secrets to the rack workflow/],
     ["vars in with:", mutate(CALLER, `      wp-versions: '["latest","previous","minimum"]'\n`, "      wp-versions: ${{ vars.WP }}\n"), /references vars/],
-    ["extra permission", mutate(CALLER, "      id-token: write\n      # integration\n", "      id-token: write\n      pull-requests: write\n      # integration\n"), /permissions must be only/],
+    ["extra permission", mutate(CALLER, "      id-token: write\n      # (the rack integration job", "      id-token: write\n      pull-requests: write\n      # (the rack integration job"), /permissions must be only/],
   ];
   for (const [why, text, want] of cases) {
     const problems = callerProblems(text);
