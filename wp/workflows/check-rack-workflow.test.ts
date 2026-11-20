@@ -198,11 +198,25 @@ test("negative cases: cache steps that could poison or leak are refused", () => 
     ["cross-OS archive", mutate(TEMPLATE, RESTORE_KEY, RESTORE_KEY + "          enableCrossOsArchive: true\n"), /enableCrossOsArchive/],
     // Only the Composer download cache: never vendor/, COMPOSER_HOME or a home.
     ["vendor/ cached", mutate(TEMPLATE, RESTORE_KEY, RESTORE_KEY).replace(/path: \/tmp\/sdrr-composer-cache\n(\s+key: composer-)/, "path: vendor\n$1"), /may hold installed code or credentials/],
-    ["COMPOSER_HOME cached", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "/tmp/home/.composer"), /may hold installed code or credentials|outside vendor\/, homes and COMPOSER_HOME/],
+    ["COMPOSER_HOME cached", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "/tmp/home/.composer"), /may hold installed code or credentials/],
+    // A parent of HOME (/tmp/home) and COMPOSER_HOME would upload auth.json, gh's config, the wp database.
+    ["all of /tmp cached", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "/tmp"), /COMPOSER_CACHE_DIR \/tmp must be exactly \/tmp\/sdrr-composer-cache/],
+    ["/tmp/ cached", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "/tmp/"), /must be exactly \/tmp\/sdrr-composer-cache/],
+    ["/ cached", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "/"), /must be exactly \/tmp\/sdrr-composer-cache/],
+    ["the job's workspace cached", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "/home/runner/_work"), /must be exactly|may hold installed code or credentials/],
+    // The cache rules can't be dodged by writing the action another way or using another cache action.
+    ["Actions/Cache/save, no guard", mutate(TEMPLATE, "actions/cache/save@", "Actions/Cache/save@").replace(SAVE_IF, ""), /a cache save must run only on a push to the default branch/],
+    ["Actions/Cache/save is not written exactly", mutate(TEMPLATE, "actions/cache/save@", "Actions/Cache/save@"), /uses Actions\/Cache\/save: a rack job may use only/],
+    ["actions/cache/save/ (trailing slash), no guard", mutate(TEMPLATE, "actions/cache/save@", "actions/cache/save/@").replace(SAVE_IF, ""), /a cache save must run only on a push to the default branch/],
+    ["actions//cache/./save, no guard", mutate(TEMPLATE, "actions/cache/save@", "actions//cache/./save@").replace(SAVE_IF, ""), /a cache save must run only on a push/],
+    ["Actions/cache (combined, other case)", mutate(TEMPLATE, "actions/cache/restore@", "Actions/cache@"), /actions\/cache is not actions\/cache\/restore or actions\/cache\/save/],
+    ["a third-party cache action", mutate(TEMPLATE, "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", "someorg/cache-save@" + "a".repeat(40)).replace(SAVE_IF, ""), /uses someorg\/cache-save: a rack job may use only/],
+    ["any other action on the rack job", mutate(TEMPLATE, "shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962", "someone/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962"), /a rack job may use only/],
+    ["a docker action on the rack job", mutate(TEMPLATE, "shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962", "docker://alpine@sha256:" + "a".repeat(64)), /a rack job may use only/],
     ["a path other than COMPOSER_CACHE_DIR", TEMPLATE.replace(/path: \/tmp\/sdrr-composer-cache\n(\s+key: \$\{\{ steps)/, "path: /tmp/other\n$1"), /is not the composer install step's COMPOSER_CACHE_DIR/],
     ["two paths", TEMPLATE.replace(/path: \/tmp\/sdrr-composer-cache\n(\s+key: composer-)/, "path: |\n            /tmp/sdrr-composer-cache\n            vendor\n$1"), /cache path must be one literal path/],
     ["no COMPOSER_CACHE_DIR on composer install", mutate(TEMPLATE, "          COMPOSER_CACHE_DIR: /tmp/sdrr-composer-cache\n", ""), /needs the composer install step to set COMPOSER_CACHE_DIR/],
-    ["COMPOSER_CACHE_DIR from an expression", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "${{ runner.temp }}/c"), /must be a fixed absolute path/],
+    ["COMPOSER_CACHE_DIR from an expression", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "${{ runner.temp }}/c"), /must be exactly \/tmp\/sdrr-composer-cache/],
   ];
   for (const [why, text, want] of cases) {
     assert.notEqual(text, TEMPLATE, `${why}: mutation applied`);

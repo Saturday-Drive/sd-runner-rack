@@ -276,7 +276,9 @@ export function toolcacheProblems(text: string): string[] {
     if (got !== stage) p.push(`${dir} must be added to the tool cache and verified in the ${stage} stage (found in ${got ?? "no stage"})`);
   }
   // The cache is never handed to the job user.
-  if (/\b(chown|install)\b[^;&|]*\b61000\b[^;&|]*\/opt\/hostedtoolcache/.test(text) || /chmod\b[^;&|]*\/opt\/hostedtoolcache/.test(text)) p.push("the tool cache's owner or modes are changed: it must stay root's and read-only");
+  // Any chown/chgrp/chmod of it, or an install with an owner, group or mode:
+  // only toolcache.sh writes there (root, 0755/0644), checked by its verify.
+  if (/\b(chown|chgrp|chmod)\b[^;&|]*\/opt\/hostedtoolcache/.test(text) || /\binstall\b[^;&|]*\s-[ogm]\s*\S+[^;&|]*\/opt\/hostedtoolcache/.test(text)) p.push("the tool cache's owner or modes are changed: it must stay root's and read-only");
   // Nothing may point setup-* somewhere writable instead.
   if (/\b(RUNNER_TOOLSDIRECTORY|AGENT_TOOLSDIRECTORY)=/.test(text)) p.push("RUNNER_TOOLSDIRECTORY / AGENT_TOOLSDIRECTORY set: one cache root only");
   return p;
@@ -295,6 +297,10 @@ test("tool cache checker catches each deviation (negative cases)", () => {
     [t.replace(/bash \/sdrr\/toolcache\.sh add \/opt\/hostedtoolcache node "\$\{v#v\}" "\$\{TARGETARCH:-amd64\}" \/opt\/node24;/, ""), /\/opt\/node24 must be added/],
     [t.replace("ENV RUNNER_TOOL_CACHE", "ENV X") + "\nRUN chown -R 61000:61000 /opt/hostedtoolcache\n", /must stay root's/],
     [t + "\nRUN chmod -R a+w /opt/hostedtoolcache\n", /must stay root's/],
+    [t + "\nRUN chown -R runner /opt/hostedtoolcache/node\n", /must stay root's/],
+    [t + "\nRUN chown 61001:61001 /opt/hostedtoolcache\n", /must stay root's/],
+    [t + "\nRUN chgrp -R 61000 /opt/hostedtoolcache\n", /must stay root's/],
+    [t + "\nRUN install -d -o 61000 /opt/hostedtoolcache/node/20.0.0\n", /must stay root's/],
     [t + "\nENV AGENT_TOOLSDIRECTORY=/tmp/tools\n", /one cache root only/],
   ];
   for (const [text, want] of cases) {

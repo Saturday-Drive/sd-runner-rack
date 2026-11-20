@@ -28,6 +28,9 @@
  *     no `secrets: inherit`;
  *   - pick-runner pinned to exactly PICK_SHA, the pick job one step only;
  *     the rack job a literal timeout of at most 60 minutes, no job defaults;
+ *   - a rack job uses only RACK_JOB_ACTIONS (checkout, setup-php, cache
+ *     restore and save), written exactly; cache actions are recognised on
+ *     the normalised name, so another case or path form gets the cache rules;
  *   - every `uses:` pinned to a full 40-char SHA (docker:// by digest), no
  *     local `./` action (it resolves against the caller's checkout);
  *   - every checkout `persist-credentials: false`, without a `token:`;
@@ -37,8 +40,9 @@
  *   - no `${{ }}` inside a run: body (values go through env:, no injection);
  *   - caches (CACHING C1, WP-TESTING 2.4.3): only actions/cache/restore and
  *     actions/cache/save (the combined actions/cache saves on every event),
- *     only the composer install step's fixed COMPOSER_CACHE_DIR (never
- *     vendor/, node_modules, COMPOSER_HOME or a home), no restore-keys, keys
+ *     only COMPOSER_CACHE_PATH (/tmp/sdrr-composer-cache) as the composer
+ *     install step's COMPOSER_CACHE_DIR and the cache path (never /tmp or
+ *     another parent of HOME and COMPOSER_HOME, vendor/ or node_modules), no restore-keys, keys
  *     with runner.os, matrix.php and hashFiles(); a save step's if: starts
  *     with SAVE_GUARD (a push to the default branch) and adds only `&&`
  *     conditions, so a pull_request job never saves.
@@ -343,7 +347,30 @@ const GITHUB_PROPS = /^\.(event_name|repository|event\.pull_request\.head\.repo\
  * Anything after it must be more `&&` conditions, never an `||`.
  */
 export const SAVE_GUARD = "github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)";
-const CACHE_ACTION = /^actions\/cache(\/(restore|save))?@/;
+/**
+ * A cache action, matched on the normalised name (lower case, `//`, `/./`
+ * and trailing `/` collapsed), so `Actions/Cache/save/` can't slip past.
+ */
+const CACHE_ACTION = /^actions\/cache(\/|$)/;
+/**
+ * The only actions a rack job may use, by exact name (WP-TESTING 2.2). Any
+ * other action, or one of these written in another case or form, is refused:
+ * a third-party cache action would escape the cache rules below.
+ */
+export const RACK_JOB_ACTIONS = new Set(["actions/checkout", "shivammathur/setup-php", "actions/cache/restore", "actions/cache/save"]);
+/**
+ * The one Composer cache dir a rack workflow may use. A fixed name under
+ * /tmp: never /tmp itself or another parent of HOME (/tmp/home) and
+ * COMPOSER_HOME (/tmp/home/.composer, which can hold an auth.json).
+ */
+export const COMPOSER_CACHE_PATH = "/tmp/sdrr-composer-cache";
+/** An action name as GitHub would resolve it, for comparison only. */
+export function normalizeActionName(uses: string): string {
+  const at = uses.lastIndexOf("@");
+  let name = (at < 0 ? uses : uses.slice(0, at)).toLowerCase();
+  for (let prev = ""; prev !== name;) { prev = name; name = name.replace(/\/\.\//g, "/").replace(/\/{2,}/g, "/"); }
+  return name.replace(/\/+$/, "");
+}
 /** Paths a rack cache may never hold: installed code, homes, credentials. */
 const FORBIDDEN_CACHE_PATH = /vendor|node_modules|\.composer|COMPOSER_HOME|auth\.json|^~|\$HOME|^\/home\/|^\/root(\/|$)|^\/tmp\/home(\/|$)|\.\.|\*|\$\{\{/i;
 
@@ -416,12 +443,13 @@ function onlyMoreConditions(rest: string): boolean {
  */
 function cacheStepProblems(s: YMap, uses: string, where: string, cacheDir: string | null, restoreIds: Set<string>): string[] {
   const p: string[] = [];
-  const kind = /^actions\/cache\/(restore|save)@/.exec(uses)?.[1];
-  if (!kind) return [`${where}: actions/cache saves in its post step on every event, pull requests included; use actions/cache/restore and actions/cache/save`];
+  const name = normalizeActionName(uses);
+  const kind = /^actions\/cache\/(restore|save)$/.exec(name)?.[1];
+  if (!kind) return [`${where}: ${name} is not actions/cache/restore or actions/cache/save (the combined actions/cache saves in its post step on every event, pull requests included)`];
   const w = isMap(s["with"]) ? s["with"] : {};
   const path = str(w["path"]);
   if (cacheDir === null) p.push(`${where}: a cache step needs the composer install step to set COMPOSER_CACHE_DIR (the one path it may cache)`);
-  else if (!/^\/[A-Za-z0-9._/-]+$/.test(cacheDir) || FORBIDDEN_CACHE_PATH.test(cacheDir)) p.push(`${where}: COMPOSER_CACHE_DIR ${cacheDir} must be a fixed absolute path outside vendor/, homes and COMPOSER_HOME`);
+  else if (cacheDir !== COMPOSER_CACHE_PATH) p.push(`${where}: COMPOSER_CACHE_DIR ${cacheDir} must be exactly ${COMPOSER_CACHE_PATH} (never /tmp or another parent of HOME and COMPOSER_HOME, vendor/ or a home)`);
   if (path === null || path.trim() !== path || path.includes("\n")) p.push(`${where}: cache path must be one literal path`);
   else {
     if (FORBIDDEN_CACHE_PATH.test(path)) p.push(`${where}: cache path ${path} may hold installed code or credentials (vendor/, node_modules, COMPOSER_HOME, a home, a glob)`);
@@ -551,7 +579,13 @@ export function rackWorkflowProblems(text: string): string[] {
       const where = `job ${name} step ${i + 1}`;
       if (!isMap(s)) { p.push(`${where}: not a mapping`); return; }
       const uses = str(s["uses"]);
-      if (uses !== null && CACHE_ACTION.test(uses)) p.push(...cacheStepProblems(s, uses, where, cacheDir, restoreIds));
+      if (uses !== null && CACHE_ACTION.test(normalizeActionName(uses))) p.push(...cacheStepProblems(s, uses, where, cacheDir, restoreIds));
+      // A rack job uses only the allowlisted actions, written exactly.
+      if (uses !== null && !isPick && !uses.startsWith("./")) {
+        const at = uses.lastIndexOf("@");
+        const written = at < 0 ? uses : uses.slice(0, at);
+        if (!RACK_JOB_ACTIONS.has(written)) p.push(`${where}: uses ${written}: a rack job may use only ${[...RACK_JOB_ACTIONS].join(", ")}, written exactly`);
+      }
       if (uses !== null) {
         p.push(...usesProblems(uses, where));
         if (/^actions\/checkout@/.test(uses)) {
