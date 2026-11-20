@@ -6,8 +6,12 @@
 # and, in the built image, by images/test-flavors-runtime.sh and
 # images/test-wp-e2e-smoke.sh (a real Cypress run).
 #
-#   wp-e2e-setup <wp: version | latest | previous | minimum> <php: 8.0 ... 8.5>
+#   wp-e2e-setup <wp> <php: 8.0 ... 8.5>
 #                [--port N] [--host 127.0.0.1] [--theme <slug>] [--no-native-aio]
+#       <wp>: latest | previous | minimum | current (= latest) | x.y[.z] |
+#       WordPress/WordPress#x.y[.z], so a golden E2E matrix value
+#       (nf-workflows templates/golden/e2e-matrix.json wpVersion) passes
+#       unchanged; wp-test-setup resolves it, and only a baked version works
 #   wp-e2e-setup stop      stop the web server and the database
 #
 # In order, failing at the first problem:

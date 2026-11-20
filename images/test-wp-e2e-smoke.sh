@@ -71,6 +71,8 @@ check_run() { # <name> <wp> <php> <theme> <browser...>
 
 check_run "latest php8.3" latest 8.3 twentytwentyfive chrome-for-testing electron
 check_run "minimum php8.1" minimum 8.1 twentytwentythree chrome-for-testing
+# A golden E2E matrix row, its values unchanged (nf-workflows e2e-matrix.json id 3).
+check_run "golden 6.9.7 php8.2" "WordPress/WordPress#6.9.7" 8.2 twentytwentythree chrome-for-testing
 
 echo "passed $pass, failed $fail"
 [ "$fail" = 0 ]

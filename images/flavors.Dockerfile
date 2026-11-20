@@ -8,7 +8,8 @@
 #   php    (label img-php)      node + PHP 8.0-8.5 side by side (default 8.3),
 #                               Xdebug and pcov installed but off, Composer 2, wp-cli
 #   wp     (label img-wp)       php + MariaDB (socket only), WordPress latest,
-#                               previous and minimum with the test library and a
+#                               previous, minimum and the golden E2E matrix's
+#                               pinned versions, with the test library and a
 #                               pre-installed test database each
 # Build:  docker build -f images/flavors.Dockerfile --target <flavor> -t sdrr/<flavor> images
 #
@@ -318,7 +319,8 @@ RUN bash /fetch/wp-pins.sh fetch /fetch/wp-versions.txt /out/wordpress \
 #     repository), run by the job user inside the job's container, socket
 #     only (skip-networking), datadir on the job's SSD scratch, never tmpfs:
 #     /usr/local/bin/wp-db, settings in /opt/wp/mariadb.cnf.
-#   - WordPress latest, previous and minimum (images/wp/versions.txt) at
+#   - WordPress latest, previous, minimum and the exact versions the Ninja
+#     Forms golden E2E matrix pins (images/wp/versions.txt, golden rows) at
 #     /opt/wp/<version>/core, the test library (tests/phpunit/includes and
 #     data at the release's wordpress-develop tag commit) at
 #     /opt/wp/<version>/tests with a generated wp-tests-config.php, and a

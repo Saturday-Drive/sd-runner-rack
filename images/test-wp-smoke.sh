@@ -77,13 +77,18 @@ smoke() {
 		SDRR_POLYFILLS=/home/runner/_work/tools/polyfills php /home/runner/_work/tools/phpunit.phar
 		wp-test-setup stop")"
 	local rc=$?
-	printf '%s\n' "$out" | sed "s/^/  [$role php$php${flags:+ $flags}] /"
+	# Labelled without sed: a version name like WordPress/WordPress#x.y.z has a slash.
+	local label="$role php$php${flags:+ $flags}" line
+	while IFS= read -r line; do printf '  [%s] %s\n' "$label" "$line"; done <<< "$out"
 	if [ "$rc" = 0 ] && grep -qE '^OK \(6 tests, [0-9]+ assertions\)$' <<< "$out"; then ok; else bad "$role on PHP $php${flags:+ ($flags)}: exit $rc"; fi
 }
 
 smoke latest 8.3
 smoke previous 8.5
 smoke minimum 8.0
+# The golden E2E matrix's pinned versions, one in its own form.
+smoke 7.0.4 8.3
+smoke WordPress/WordPress#6.9.7 8.2
 smoke latest 8.3 --no-native-aio
 # Multisite: the bootstrap runs its own installer (offline) for the network.
 smoke minimum 8.3 --multisite
