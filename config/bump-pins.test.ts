@@ -271,6 +271,49 @@ test("images.yml: the publish matrix builds exactly PUBLISHED_IMAGES, each leg s
   assert.match(wf, /DIGESTS: \$\{\{ toJSON\(needs\.publish\.outputs\) \}\}/);
 });
 
+test("end to end against fakes: the real bump's patch passes open-pin-pr.sh's value-only check and is pushed to the bot branch", async () => {
+  const dir = tempRoot();
+  const git = (...a: string[]) => {
+    const r = spawnSync("git", a, { cwd: dir, encoding: "utf8", env: { ...process.env, ...GIT_ENV } });
+    assert.equal(r.status, 0, `git ${a.join(" ")}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  const GIT_ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  try {
+    // Make the published rack.json case too: version 1, so the re-publish lines are checked as well.
+    const wrangler = INPUTS.wrangler.replace(/"REPLACE_WITH_[A-Z0-9_]+"/g, '"123456"');
+    writeFileSync(join(dir, INPUT_FILES.wrangler), wrangler);
+    const pub = await publishRack({ brokerUrl: "https://rack-broker.saturday-drive.dev", draftText: TEXTS.draft, currentText: TEXTS.rack, flavorsText: TEXTS.flavors, dockerfileText: INPUTS.dockerfile, wranglerText: wrangler });
+    assert.ok(pub.ok);
+    if (!pub.ok) return;
+    writeFileSync(join(dir, PIN_FILES.rack), pub.value.text);
+    const lagging = TEXTS.flavors.replace('"runnerVersion": "2.338.2"', '"runnerVersion": "2.339.0"');
+    writeFileSync(join(dir, PIN_FILES.flavors), lagging);
+    spawnSync("git", ["init", "-q", "--bare", "-b", "main", join(dir, "remote.git")]);
+    git("init", "-q", "-b", "main"); git("remote", "add", "origin", join(dir, "remote.git"));
+    writeFileSync(join(dir, ".gitignore"), "remote.git/\nbin/\n");
+    git("add", "-A"); git("commit", "-q", "-m", "main"); git("push", "-q", "origin", "main");
+    // The digests, body and patch live next to the checkout, like $RUNNER_TEMP.
+    const io = { out: () => {}, err: () => {} };
+    const digests = join(dir, "..", `${dir.split("/").pop()}-digests.json`), body = join(dir, "..", `${dir.split("/").pop()}-body.md`);
+    writeFileSync(digests, outputs(NEW));
+    assert.equal(await main(["digests", "--digests", digests, "--run-url", RUN_URL, "--sha", SHA, "--body", body], io, dir), 0);
+    const patch = join(dir, "..", `${dir.split("/").pop()}.patch`);
+    writeFileSync(patch, git("diff", "--binary") + "\n");
+    git("checkout", "-q", "--", ".");
+    // A fake gh that accepts everything.
+    mkdirSync(join(dir, "bin"));
+    writeFileSync(join(dir, "bin", "gh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const r = spawnSync("bash", [join(REPO, "images", "open-pin-pr.sh"), patch, body, "99"], {
+      cwd: dir, encoding: "utf8", env: { ...process.env, ...GIT_ENV, PATH: `${join(dir, "bin")}:${process.env.PATH}`, GH_TOKEN: "fake", REPO: "Saturday-Drive/sd-runner-rack" },
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const pushed = spawnSync("git", ["--git-dir", join(dir, "remote.git"), "diff", "--name-only", "main", "bot/image-digests"], { encoding: "utf8" }).stdout.trim().split("\n").sort();
+    assert.deepEqual(pushed, Object.values(PIN_FILES).slice().sort(), "every pin file moved, nothing else");
+    for (const f of [digests, body, patch]) rmSync(f, { force: true });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("images/open-pin-pr.sh allows exactly PIN_FILES (the token job's own copy of the list)", () => {
   const r = spawnSync("bash", [join(REPO, "images", "open-pin-pr.sh"), "--pin-files"], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);

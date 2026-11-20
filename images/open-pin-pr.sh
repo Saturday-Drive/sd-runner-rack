@@ -20,13 +20,20 @@
 # PIN_FILES; config/bump-pins.test.ts checks they agree). Anything else
 # changed, or any untracked file, is refused (exit 1) before any commit.
 #
+# Within those files only pin VALUES may change: each removed line must
+# equal its added line once digests, x.y.z versions and rack_config_version
+# are blanked. So a bad patch can't touch code, add lines or loosen the 6.3
+# cosign loop; the PR body ends with the fixed verify identity from here.
+#
 # No change: says so and exits 0. Otherwise it commits the pin files on top
 # of the checked-out commit of main (hooks off), pushes bot/image-digests (a
 # new branch, or, when it differs, a rewrite leased on the sha it just saw:
-# refused if anyone else pushed in between), then edits the open PR or
-# creates one. If Actions may not create PRs here, it keeps ONE open issue
-# current instead. It never pushes main: pins reach main only when a person
-# merges the PR.
+# refused if anyone else pushed in between), then edits the bot's open PR or
+# creates one. A rewrite never steps back to an older main (a late, older
+# run leaves the branch alone) and never replaces digests under an approved
+# review (it comments instead). If Actions may not create PRs here, it keeps
+# ONE open bot issue current instead. It never pushes main: pins reach main
+# only when a person merges the PR. Needs full history (fetch-depth: 0).
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -71,12 +78,37 @@ untracked="$(git ls-files --others --exclude-standard)"
 [ -z "$untracked" ] || die "untracked files after the patch: $(tr '\n' ' ' <<< "$untracked")"
 [ -s "$tmp/changed" ] || { echo "the patch changes nothing: pins already match"; exit 0; }
 
+# And what changed in them: only pin values. Every removed line must equal its
+# added line once digests (sha256:<64 hex>), x.y.z versions and the
+# rack_config_version number are blanked, in order, per file. So the patch
+# can't add or drop a line, touch code in catalog.ts, or change the 6.3
+# cosign loop's identity or issuer: the check the reviewer relies on.
+normalize() { sed -E 's/sha256:[0-9a-f]{64}/<DIGEST>/g; s/[0-9]+\.[0-9]+\.[0-9]+/<VERSION>/g; s/("rack_config_version": )[0-9]+/\1<N>/'; }
+while read -r f; do
+	git diff -U0 --no-color -- "$f" | awk '/^-/ && !/^--- / { print substr($0, 2) }' | normalize > "$tmp/removed"
+	git diff -U0 --no-color -- "$f" | awk '/^\+/ && !/^\+\+\+ / { print substr($0, 2) }' | normalize > "$tmp/added"
+	cmp -s "$tmp/removed" "$tmp/added" \
+		|| die "$f: the patch changes more than pin values (digests, versions, rack_config_version): $(diff "$tmp/removed" "$tmp/added" | head -4 | tr '\n' ' ')"
+done < "$tmp/changed"
+
 title="images: pin the digests published by run $run_id"
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 git switch -q -c "$branch"
 xargs -a "$tmp/changed" git add --
 git commit -q --no-verify -m "$title"
+
+# The reviewer's check, from this trusted script, not from the patch's body
+# or the patch's copy of the doc.
+cp "$body" "$tmp/body.md"; body="$tmp/body.md"
+cat >> "$body" <<'MD'
+
+---
+Verify with exactly this identity and issuer (fixed in images/open-pin-pr.sh, not taken from this PR's diff): `--certificate-identity 'https://github.com/Saturday-Drive/sd-runner-rack/.github/workflows/images.yml@refs/heads/main' --certificate-oidc-issuer https://token.actions.githubusercontent.com`. The bot checked that this PR changes only digests, versions and `rack_config_version`, in the pin files.
+MD
+
+# Only the bot's own PR (a fork can use the same branch name).
+pr="$(gh pr list --repo "$REPO" --head "$branch" --base main --state open --author app/github-actions --json number --jq '.[0].number // empty')"
 
 auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
 heads="$(git -c "http.extraheader=$auth" ls-remote --heads origin "refs/heads/$branch")"
@@ -87,8 +119,21 @@ if [ -z "$remote" ]; then
 else
 	git -c "http.extraheader=$auth" fetch -q --no-tags origin "$remote"
 	if git diff --quiet "$remote" HEAD; then
-		echo "$branch already holds exactly this change on this commit"
+		echo "$branch already has the same tree"
 	else
+		# Never step back: an older publish (of an older main) finishing late
+		# must not replace pins built from a newer main.
+		base="$(git rev-parse "$remote^")"
+		if ! git merge-base --is-ancestor "$base" HEAD; then
+			echo "$branch is built on $base, which isn't in this run's history (an older run finishing late): leaving it"
+			exit 0
+		fi
+		# Never swap digests under an approval: say so on the PR instead.
+		if [ -n "$pr" ] && [ "$(gh pr view "$pr" --repo "$REPO" --json reviewDecision --jq '.reviewDecision')" = "APPROVED" ]; then
+			gh pr comment "$pr" --repo "$REPO" --body "Run $run_id published newer digests, but this PR is approved, so the branch was NOT rewritten. Merge it as approved (the next publish opens a new PR), or close it to get the newer pins."
+			echo "PR #$pr is approved: not rewriting $branch"
+			exit 0
+		fi
 		# The bot owns this branch: rebuild it on this commit of main. The
 		# lease refuses if anyone else pushed to it since ls-remote.
 		git -c "http.extraheader=$auth" push -q --force-with-lease="refs/heads/$branch:$remote" origin "HEAD:refs/heads/$branch"
@@ -96,7 +141,6 @@ else
 	fi
 fi
 
-pr="$(gh pr list --repo "$REPO" --head "$branch" --base main --state open --json number --jq '.[0].number // empty')"
 if [ -n "$pr" ]; then
 	gh pr edit "$pr" --repo "$REPO" --title "$title" --body-file "$body"
 	echo "updated PR #$pr"
@@ -106,7 +150,7 @@ else
 	# Actions may not create PRs in this repo: one open issue, kept current.
 	cp "$body" "$tmp/issue.md"
 	printf '\nBranch %s is pushed; open the PR by hand (Actions may not create PRs in this repo: docs/MANUAL-CHECKLIST.md 6.4).\n' "$branch" >> "$tmp/issue.md"
-	issue="$(gh issue list --repo "$REPO" --state open --search 'in:title "Pin image digests"' --json number --jq '.[0].number // empty')"
+	issue="$(gh issue list --repo "$REPO" --state open --author app/github-actions --search 'in:title "Pin image digests"' --json number --jq '.[0].number // empty')"
 	if [ -n "$issue" ]; then
 		gh issue edit "$issue" --repo "$REPO" --body-file "$tmp/issue.md"
 		echo "updated issue #$issue"

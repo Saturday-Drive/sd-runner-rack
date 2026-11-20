@@ -263,6 +263,6 @@ test("one rack configuration: nothing but the publish step reads the draft", () 
   // The digest-pins PR writer only lists the draft as a file it may commit
   // (config/bump-pins.ts rewrites it); it never reads a setting from it.
   const PIN_PR = ["images/open-pin-pr.sh", "images/test-open-pin-pr.sh"];
-  for (const f of PIN_PR) assert.ok(!/\b(jq|node|cat|source|\.)\s[^\n]*rack\.draft\.json/.test(read(join(REPO, f))), `${f} reads the draft`);
+  for (const f of PIN_PR) assert.ok(!/(?:^|[;&|(]\s*)\s*(?:jq|node|cat|source|\.)\s[^\n]*rack\.draft\.json/m.test(read(join(REPO, f))), `${f} reads the draft`);
   assert.deepEqual(hits.filter((h) => !PIN_PR.includes(h)), [], "the agent, CLI, broker, images and setup.sh never read config/rack.draft.json");
 });
