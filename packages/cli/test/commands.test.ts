@@ -221,6 +221,10 @@ test("update --claude: the same attended check (negative case: no Claude Code ab
   const r = await run(["update", "--claude"], root, { enrollProbes: { ...ATTENDED, ancestors: [] } });
   assert.equal(r.code, EXIT.refused, r.err);
   assert.match(r.err, /not started from a Claude Code session/);
+  // Without --claude, Claude Code's shell (no TTY) is refused by the terminal rule, even with Claude Code above it.
+  const t = await run(["update"], root, { enrollProbes: ATTENDED });
+  assert.equal(t.code, EXIT.refused, t.err);
+  assert.match(t.err, /not running in a terminal/);
 }));
 
 test("enroll: there is no --yes (usage error, exit 2); unknown flags too", () => withTmp(async (root) => {

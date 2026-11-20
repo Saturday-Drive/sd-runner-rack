@@ -15,7 +15,7 @@
  * ones the broker would derive from them.
  */
 
-import { deriveLabels, hardwareFacts, ramTierGb, type Arch, type HardwareFacts } from "@sdrr/shared";
+import { MIN_RAM_GIB, RACK_LABEL, RACK_LABEL_SMALL, deriveLabels, hardwareFacts, memoryTier, ramTierGb, type Arch, type HardwareFacts } from "@sdrr/shared";
 import { benchDir, type Sys } from "../sys.ts";
 import { macosVerdict, otherLinuxVerdict, ubuntuVerdict, windowsVerdict, wslVerdict, type OsVerdict, type Status } from "./os-support.ts";
 import {
@@ -119,8 +119,16 @@ export async function runDoctor(sys: Sys, opts: DoctorOptions = {}): Promise<Doc
   // ---- Memory
   const ramGib = (linux ? parseMeminfoGib(sys.readFile("/proc/meminfo") ?? "") : null) ?? Math.round((sys.totalmemBytes / 2 ** 30) * 10) / 10;
   const tier = ramTierGb(ramGib);
-  add(tier < 4
-    ? { id: "ram", status: "fail", title: "RAM", detail: `${ramGib} GiB: below the 4 GB minimum.`, fix: "Add memory (4 GB minimum, 8 GB recommended)." }
+  // The same tier the broker and agent use (shared labels.ts memoryTier).
+  const memTier = memoryTier(ramGib);
+  add(memTier === "too-small"
+    ? { id: "ram", status: "fail", title: "RAM", detail: `${ramGib} GiB: below the ${MIN_RAM_GIB} GiB minimum.`, fix: "Add memory (4 GB for a standard rack machine, 8 GB recommended)." }
+    : memTier === "small"
+    ? {
+      id: "ram", status: "warn", title: "RAM",
+      detail: `${ramGib} GiB: a low-memory machine. One small job slot, labelled ${RACK_LABEL_SMALL} instead of ${RACK_LABEL} (only jobs that ask for it land here), no package mirrors.`,
+      fix: "4 GB makes it a standard rack machine; 8 GB is recommended.",
+    }
     : tier < 8
       ? { id: "ram", status: "warn", title: "RAM", detail: `${ramGib} GiB: one job slot, tight.`, fix: "8 GB+ is recommended." }
       : { id: "ram", status: "ok", title: "RAM", detail: `${ramGib} GiB: ${tier >= 16 ? "room for two job slots" : "one job slot"}` });

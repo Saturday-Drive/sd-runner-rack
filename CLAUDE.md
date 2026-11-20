@@ -2,7 +2,7 @@
 
 sd-runner-rack pools spare team computers (Ubuntu, macOS, Windows) into an org-level rack of ephemeral, self-hosted GitHub Actions runners for Saturday-Drive private repos.
 
-**Status:** the v1 code (CLI, agent, broker, mirrors, images, `setup.sh`) is built across PRs #1–#8 and tested in CI against fakes. **Nothing has run on a real machine yet.** The manual steps are Nico's, in order, in `docs/MANUAL-CHECKLIST.md`: the GitHub App and runner group, the broker deploy, publishing `config/rack.json`, the images, then the s5 checks (`./setup.sh`, isolation, real jobs, remove). Until a step there is done, say "tested against fakes", never "works". The docs remain the design spec; `docs/ROADMAP.md` has the milestones.
+**Status:** the v1 code (CLI, agent, broker, mirrors, images incl. the `wp` flavor, the cache-mirror and tool-cache images, the digest-pin bot, the `wp/workflows` rack-unit and rack-integration templates, the low-memory tier, `setup.sh` with the attended Claude Code path and `/join-rack`) is built across PRs #1–#24 and tested in CI against fakes. **Nothing has run on a real machine yet.** The manual steps are Nico's, in order, in `docs/MANUAL-CHECKLIST.md`: the GitHub App and runner group, the broker deploy, publishing `config/rack.json`, the images, then the s5 checks (`./setup.sh`, isolation, real jobs, remove). Until a step there is done, say "tested against fakes", never "works". The docs remain the design spec; `docs/ROADMAP.md` has the milestones.
 
 ## Code map
 Details, trust boundaries, where each rule is enforced and the code change map: skill `sdrr-code`.
@@ -10,15 +10,17 @@ Details, trust boundaries, where each rule is enforced and the code change map: 
 | Path | What |
 |---|---|
 | `packages/shared` | The contract: broker API types + validators, request signing, agent IPC, status file, rack config hash, constants. Runtime-neutral (Node and Worker) |
-| `packages/cli` | The `sdrr` command a person runs |
+| `packages/cli` | The `sdrr` command a person runs (`bin/sdrr.mjs`: refuses a Node without TypeScript support in one line) |
 | `packages/agent` | Root `sdrr-agent` (nft, engine, jobs), `sdrr-agent-net` (machine key, broker client), the socket between them, enroll/remove with an undo manifest |
 | `packages/isolation` | nftables rules + verifier, hardened container args + checker, rack engine, runtimes (never runc), self-test gate and probe |
 | `packages/mirrors` | Flavors contract, cache mirrors, sdrr-svc network, cache purge |
 | `packages/scanner` | `sdrr scan` (ported from New0/deviceRack), person-only guards |
 | `broker/` | Cloudflare Worker + D1 + R2: enrollment, approval, JIT, watchdog. The only place the App key exists |
-| `images/` | Job image flavors, verified toolchain fetch, pinned release keys, mirror images, runner pin bumps |
+| `images/` | Job image flavors, verified toolchain fetch, pinned release keys, mirror images, runner pin bumps, the digest-pins PR writer |
+| `images/wp` | The `wp` flavor's parts: MariaDB on a socket baked at build, pinned WP core and test library, `wp-test-setup`, smoke suite (`images/test-wp-*.sh`) |
 | `config/` | `rack.json` (the one rack configuration) and `runner-group.json` (what the watchdog enforces), with tests |
-| `setup.sh` | Guided per-machine setup (bash); tests in `test-setup.sh` |
+| `setup.sh` | Guided per-machine setup (bash; `--claude` for an attended Claude Code session, `node` for the guard's Node); tests in `test-setup.sh` |
+| `wp/workflows` | Reusable rack workflow templates for nf-workflows (`rack-unit.yml`, `rack-integration.yml`), an example caller, and `check-rack-workflow.ts` (refuses a workflow breaking WP-TESTING 2.2) |
 | `test/e2e` | CLI + both agent processes + the real broker, fake GitHub and machine |
 | `bench/` | The M2 benchmark harness (skill `sdrr-bench`) |
 

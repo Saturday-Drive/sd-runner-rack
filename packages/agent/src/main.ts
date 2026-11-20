@@ -20,7 +20,7 @@ import { readFileSync, statfsSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { printable } from "@sdrr/isolation";
 import { mirrorCatalog } from "@sdrr/mirrors";
-import { IPC_SOCKET, NET_USER, PATHS, slotsFor, type AgentStatus, type AgentVersions, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "@sdrr/shared";
+import { IPC_SOCKET, MIN_RAM_GIB, NET_USER, PATHS, rackLabelFor, slotsFor, type AgentStatus, type AgentVersions, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "@sdrr/shared";
 import { accountProblems, groupEntry } from "./account.ts";
 import { Agent, type AgentDeps } from "./agent.ts";
 import { checkRules } from "./checks.ts";
@@ -59,6 +59,10 @@ export function mutex(): <T>(fn: () => Promise<T>) => Promise<T> {
 export function slotCount(memTotalGib: number, configured: number, log: (m: string) => void): number {
   const ram_gib = Math.round(memTotalGib * 10) / 10;
   const n = slotsFor({ ram_gib });
+  if (n === 0) {
+    log(`this machine has ${ram_gib} GiB, below the rack's ${MIN_RAM_GIB} GiB minimum: no job slots, it takes no jobs (add memory, then ./setup.sh remove and ./setup.sh)`);
+    return 0;
+  }
   if (configured !== n) log(`agent.json says ${configured} slot(s); the rack contract gives this machine (${ram_gib} GiB) ${n}: running ${n}`);
   return n;
 }
@@ -97,16 +101,18 @@ export function buildAgent(loaded: LoadedConfig, paths: AgentPaths, o: BuildOpti
   const gatewayIp = c.network.job_subnet.replace(/\.\d+\/\d+$/, ".1");
   const memTotalGib = o.memTotalGib ?? totalmem() / 2 ** 30;
   const slots = slotCount(memTotalGib, c.slots, log);
-  const limits = { ...jobLimits(c.limits, slots, memTotalGib, o.cpuCount ?? cpus().length), pids: c.limits.pids };
+  // No slot (below the RAM floor): no slot loop runs, so no /jit. The limits
+  // are still sized for one slot so the self-test gets real values, never Infinity.
+  const limits = { ...jobLimits(c.limits, Math.max(1, slots), memTotalGib, o.cpuCount ?? cpus().length), pids: c.limits.pids };
   const config: JobConfig = {
     runtime: c.runtime, runnerDeadline: c.runner_deadline, probeNode: c.probe_node, dnsIp: c.network.dns_cache_ip,
     mirrors: spec.mirrors, resolvers: spec.resolvers, limits, diskFloorBytes: c.disk_floor_gib * 2 ** 30,
-    jobMaxMs: c.job_max_hours * 3_600_000, spec,
+    jobMaxMs: c.job_max_hours * 3_600_000, spec, rackLabel: rackLabelFor(Math.round(memTotalGib * 10) / 10),
   };
   // The quota watchdog restarts a mirror only with the rules loaded as the
   // last preflight applied them (config.spec, which every preflight updates).
   const rulesOk = () => checkRules(exec, config.spec);
-  const mirrors = new MirrorManager({ exec, docker, log, options: mirrorOptions(c.runtime), dockerDataDir: PATHS.dockerDataDir, rulesOk }, mirrorCatalog());
+  const mirrors = new MirrorManager({ exec, docker, log, options: mirrorOptions(c.runtime, memTotalGib), dockerDataDir: PATHS.dockerDataDir, rulesOk }, mirrorCatalog());
   const deps: AgentDeps = {
     mirrors, jobEnv: () => mirrors.jobEnv(),
     exec, docker, registry: newRegistry(), images,
