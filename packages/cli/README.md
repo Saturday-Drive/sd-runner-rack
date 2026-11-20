@@ -1,6 +1,6 @@
 # @sdrr/cli
 
-The `sdrr` command a person runs (docs/INSTALL.md). On a rack machine, `./setup.sh` runs it with the verified system-wide Node. Scan and enroll refuse to run without a TTY or inside CI (THREAT-MODEL rule 6); `enroll --claude` and `update --claude` (run by `./setup.sh --claude`) accept no TTY only when the process table shows an attended interactive Claude Code session above them (`packages/agent/src/attended.ts`), and `enroll --claude` prints the plan instead of asking for `yes`. Scan has no such mode.
+The `sdrr` command a person runs (docs/INSTALL.md). On a rack machine, `./setup.sh` runs it with the verified system-wide Node. Scan and enroll refuse to run without a TTY or inside CI (THREAT-MODEL rule 6); `enroll --claude` and `update --claude` (run by `./setup.sh --claude`) accept no TTY only when the process table shows an attended interactive Claude Code session above them (`packages/agent/src/attended.ts`), and `enroll --claude` prints the plan instead of asking for `yes`. Scan has no such mode. Run it as `npx sdrr` or `node packages/cli/bin/sdrr.mjs`: that plain-JavaScript shim checks first that this Node can run TypeScript (Ubuntu's `nodejs` package can't, issue #20) and says so in one line instead of a stack trace. `./setup.sh` returns two more exit codes of its own (4 and 5, `./setup.sh help`).
 
 | Command | Root | What it does |
 |---------|------|--------------|

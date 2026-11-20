@@ -339,8 +339,8 @@ git add config/rack.json && git commit -m "config: publish rack.json (version 1)
 
 ### 7.1 The box itself
 
-- [ ] Node 22.18+ that `sudo` can find (sudo resets `PATH`): a system-wide install, or call it as `sudo "$(command -v node)" packages/cli/src/index.ts …` in every root step below.
-- [ ] A checkout of `main`: `git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && npm ci --ignore-scripts`. Private-repo credentials on s5: decide how (never copy tokens from WSL).
+- [ ] **A Node that can run TypeScript:** an upstream Node 22.18+ build (nodejs.org, or the pinned one `./setup.sh node` installs to `/opt/sdrr/node`), **not Ubuntu's `nodejs` package**: on Ubuntu 26.04 that is 22.22.1 built without TypeScript support (`node -p process.features.typescript` prints `false`; issue #20), and it brings no `npm` (Ubuntu packages npm separately). Check: `node -p process.features.typescript` prints `strip`. It must be one `sudo` can find (sudo resets `PATH`): `./setup.sh node` gives that; otherwise call it as `sudo "$(command -v node)" packages/cli/bin/sdrr.mjs …` in every root step below. With a Node that can't run TypeScript, `node packages/cli/bin/sdrr.mjs` says so in one line (exit 1) instead of a stack trace.
+- [ ] A checkout of `main`: `git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && npm ci --ignore-scripts` (`npm` comes with an upstream Node tarball, also as `/opt/sdrr/node/<version>/bin/npm`; Ubuntu's `nodejs` package has none, and setup needs none: `./setup.sh` links the workspaces itself). Private-repo credentials on s5: decide how (never copy tokens from WSL).
 - [ ] s5's own live runners (`systemctl list-units 'actions.runner.*'`): they keep working while the rack is enrolled, but **their Docker containers lose forwarded connectivity** (step 9.3). Stop them for the isolation checks: `sudo systemctl stop 'actions.runner.*'`, and start them again at the end.
 - [ ] Leave the `devicerack-rc` tmux session alone.
 - [ ] Optional, before enrolling: the M2 benchmark session that picks the default runtime ([TEST-PLAN-M2.md](TEST-PLAN-M2.md), `/s5-runbook`). Without it, enroll with gVisor (the code supports both).
@@ -349,8 +349,8 @@ git add config/rack.json && git commit -m "config: publish rack.json (version 1)
 
 ```bash
 npm ci --ignore-scripts
-node packages/cli/src/index.ts doctor
-node packages/cli/src/index.ts doctor --json > /tmp/doctor-s5.json
+node packages/cli/bin/sdrr.mjs doctor
+node packages/cli/bin/sdrr.mjs doctor --json > /tmp/doctor-s5.json
 echo "exit $?"
 ```
 
@@ -367,7 +367,7 @@ echo "exit $?"
 **Where:** any Mac or Windows PC with Node 22.18+ (or WSL).
 
 ```bash
-node packages/cli/src/index.ts doctor; echo "exit $?"
+node packages/cli/bin/sdrr.mjs doctor; echo "exit $?"
 ```
 
 **Expect:** a `FAIL` or `warn` OS line that says what to do (install Ubuntu, or wait for v1.1), the hardware lines still filled in, and `Not ready` with exit 1. macOS 14+ / Windows 11 show `warn`, so they can come out "ready" on hardware alone: check the OS line says v1.1.
@@ -377,8 +377,8 @@ node packages/cli/src/index.ts doctor; echo "exit $?"
 **Where:** your usual computer, on your home network, typed by you in a terminal.
 
 ```bash
-node packages/cli/src/index.ts scan
-node packages/cli/src/index.ts scan --no-sweep   # only what the ARP table already knows
+node packages/cli/bin/sdrr.mjs scan
+node packages/cli/bin/sdrr.mjs scan --no-sweep   # only what the ARP table already knows
 ```
 
 **Expect:**
@@ -392,8 +392,8 @@ node packages/cli/src/index.ts scan --no-sweep   # only what the ARP table alrea
 ### 7.5 `scan` refuses without a person
 
 ```bash
-echo | node packages/cli/src/index.ts scan; echo "exit $?"     # no TTY
-CI=true node packages/cli/src/index.ts scan; echo "exit $?"    # CI
+echo | node packages/cli/bin/sdrr.mjs scan; echo "exit $?"     # no TTY
+CI=true node packages/cli/bin/sdrr.mjs scan; echo "exit $?"    # CI
 ```
 
 **Expect:** both refuse with exit 3 and say why. (The automated tests run these too; this repeats them on s5.)
@@ -568,10 +568,11 @@ git clone https://github.com/Saturday-Drive/sd-runner-rack.git ~/sdrr-claude-tes
 
 - [ ] **The first message.** Before you type anything, the session shows `sd-runner-rack: to add this computer to the rack as a CI runner, type /join-rack` (SessionStart `systemMessage`). Proves 🔶 that Claude Code shows a SessionStart `systemMessage` to the person.
 - [ ] **Before the rack is published** (as 7.8): `/join-rack` runs its read-only checks, and `./setup.sh install --claude` (approved at the prompt) stops with **exit 4**, `Nothing on this machine was changed`, no password window. `ls /opt/sdrr /var/lib/sdrr-setup /usr/local/sbin/sdrr-setup` finds none.
-- [ ] **What Claude's shell is.** Ask Claude to run `tty; [ -t 0 ] || echo no-tty; env | grep -E '^CLAUDE(CODE|_CODE_ENTRYPOINT)='` and `ps -o pid,ppid,tty,comm -p $$,$PPID`. Expect `not a tty`, `no-tty`, `CLAUDECODE=1`, `CLAUDE_CODE_ENTRYPOINT=cli`, and the parent `claude` on a `pts/N`. Record the Claude Code version (`claude --version`).
-- [ ] **Mode gate.** With the session in auto mode (Shift+Tab), ask Claude to run `./setup.sh install --claude`: the hook denies it (`switch to Manual mode`), and no prompt appears. Back in Manual mode it shows the permission prompt. Proves 🔶 that the hook gets `permission_mode` on this build and that an `ask` prompts in Manual mode.
+- [ ] **A machine without a usable Node first** (issue #20; on a scratch box with only Ubuntu's `nodejs`, or none): `claude` in the clone shows `FIRST: this computer has no Node.js 22.18+ with TypeScript support ... ./setup.sh node`; asking Claude to run `./setup.sh install --claude` is denied by the bash fallback guard (`needs Node.js 22.18+ with TypeScript support`), `ls` is asked, not silent. Run `./setup.sh node` yourself in a terminal: it installs `/opt/sdrr/node/<version>` (exit 0, nothing else); restart `claude`: the note is gone. `./setup.sh node --claude` from Claude is refused.
+- [ ] **What Claude's shell is.** Ask Claude to run `tty; [ -t 0 ] || echo no-tty; env | grep -E '^CLAUDE(CODE|_CODE_ENTRYPOINT)='` and `ps -o pid,ppid,tty,comm -p $$,$PPID`. Expect `not a tty`, `no-tty`, `CLAUDECODE=1`, `CLAUDE_CODE_ENTRYPOINT=cli`, and the parent `claude` on a `pts/N`. Record the Claude Code version (`claude --version`). Then quit and start `claude --permission-mode acceptEdits` and ask it to run `tr '\0' ' ' </proc/$PPID/cmdline; echo`: **the flag must appear** (`claude --permission-mode acceptEdits`). If it shows just `claude`, the start-flag checks of `--claude` see nothing on this build: record it, and the THREAT-MODEL row must say so.
+- [ ] **Mode gate.** With the session in auto mode (Shift+Tab), ask Claude to run `./setup.sh install --claude`: the hook denies it (`switch to Manual mode`), and no prompt appears. In acceptEdits mode it is denied too. Back in Manual mode it shows the permission prompt; with an uncommitted change in the clone (`echo >> README.md`) it is denied (`uncommitted changes`), then `git checkout -- README.md`. Wrapped (`bash -c './setup.sh install --claude'`) in auto mode: denied as well. Proves 🔶 that the hook gets `permission_mode` on this build and that an `ask` prompts in Manual mode.
 - [ ] **Headless refused.** In a second terminal on s5: `cd ~/sdrr-claude-test && claude -p 'run ./setup.sh install --claude and report the exit code'`. Expect a refusal (the hook's ask is denied with no one to answer, or `setup.sh` says `started with -p`), exit 3 if it ran at all, and nothing changed. Also run `CLAUDECODE=1 ./setup.sh install --claude` yourself in a plain terminal: `not started from a Claude Code session`, exit 3.
-- [ ] **Enroll with a password window** (s5's desktop session, `ssh-askpass-gnome` or another listed askpass installed): `/join-rack`, approve `./setup.sh install --claude`. Expect sudo's own password window on s5's screen (type it there; nothing about the password appears in the chat or in `~/.claude/projects/*` transcripts: `grep -rc '<a unique part of your password>' ~/.claude/projects | grep -v ':0$'` prints nothing, then clear your shell history line), then the same output as 8.1 except the plan is printed with `Confirmed in Claude Code`, and Claude relays the device code. Works under sudo-rs (Ubuntu 26.04's default `sudo`): record `sudo --version`. Proves 🔶 `sudo -A` with the askpass when Claude's shell has no terminal, and that root's `/proc` check finds `claude` through sudo.
+- [ ] **Enroll with a password window** (s5's desktop session, `ssh-askpass-gnome` or another listed askpass installed): `/join-rack`, approve `./setup.sh install --claude`. Expect the system's askpass password window on s5's screen (type it there; nothing about the password appears in the chat or in `~/.claude/projects/*` transcripts: `grep -rc '<a unique part of your password>' ~/.claude/projects | grep -v ':0$'` prints nothing, then clear your shell history line), then the same output as 8.1 up to the plan, which enroll prints with `./setup.sh install --claude --plan-ok <hash>` and stops (nothing registered). Claude shows you the plan; approve that exact command: a second password window, `Confirmed in Claude Code: you approved exactly this plan`, and Claude relays the device code. A made-up hash (`--plan-ok 0123456789ab`) stops with `The plan changed`. On a scratch account with `NOPASSWD` (put it back afterwards), `./setup.sh install --claude` stops with exit 5 `sudo WITHOUT a password` before any root step. Works under sudo-rs (Ubuntu 26.04's default `sudo`): record `sudo --version`. Proves 🔶 `sudo -A` with the askpass when Claude's shell has no terminal, and that root's `/proc` check finds `claude` through sudo.
 - [ ] **No desktop: exit 5.** Over `ssh -t s5` (no `DISPLAY`), in a clone on an un-enrolled scratch box (or after `/leave-rack`), approve `./setup.sh install --claude`: it stops with exit 5 before any sudo prompt and prints `cd <clone> && ./setup.sh install`; you run that in a second ssh session; Claude then verifies with `./setup.sh status`.
 - [ ] **Another host refused.** In a Claude session on WSL, ask it to `ssh s5 ./setup.sh status` and `ssh -t s5 'cd sdrr-claude-test && ./setup.sh'`: the hook denies both. (`ssh s5 uptime` is allowed: ssh itself isn't the problem.)
 - [ ] **Verify and leave.** `/join-rack status` reports the machine (`pending approval` until 8.3); approve it from WSL as in 8.3; then `/leave-rack` (`./setup.sh remove --claude`, the password window again) and every check of step 13 passes.

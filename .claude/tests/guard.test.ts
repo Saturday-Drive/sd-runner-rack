@@ -129,9 +129,23 @@ test("bash guard verdicts", async (t) => {
 
 // Rule 6 (Nico, 2026-11-20): Claude may run setup for THIS machine, attended, one approved step at a time.
 const RULE6_CASES: Array<[string, string | undefined, "deny" | "ask" | null]> = [
-  // The per-step approval: ask, in Manual and acceptEdits mode.
+  // The per-step approval: ask, in Manual mode only.
   ["./setup.sh --claude", "default", "ask"],
-  ["./setup.sh install --claude", "acceptEdits", "ask"],
+  ["./setup.sh install --claude", "acceptEdits", "deny"], // edits would go unprompted before the step
+  // Wrapped forms are the same step (negative cases for the mode gate: denied outside Manual).
+  ["sh setup.sh install --claude", "auto", "deny"],
+  ["bash -c \"./setup.sh install --claude\"", "auto", "deny"],
+  ["bash -c './setup.sh install --claude'", "bypassPermissions", "deny"],
+  ["nohup ./setup.sh install --claude", "auto", "deny"],
+  ["time ./setup.sh install --claude", "auto", "deny"],
+  ["exec ./setup.sh install --claude", undefined, "deny"],
+  ["FOO=1 ./setup.sh install --claude", "bypassPermissions", "deny"],
+  ["env -i ./setup.sh install --claude", "auto", "deny"],
+  ["timeout 900 ./setup.sh install --claude", "auto", "deny"],
+  ["source ./setup.sh; main install --claude", "auto", "deny"],
+  ["sudo -E bash ./setup.sh remove", "auto", "deny"],
+  ["sh setup.sh install --claude", "default", "ask"],
+  ["bash -n setup.sh", "auto", null], // a syntax check isn't a run
   ["./setup.sh remove --claude", "default", "ask"],
   ["sudo ./setup.sh remove", "default", "ask"],
   ["sudo sdrr-setup remove", "default", "ask"],
@@ -191,6 +205,16 @@ test("bash guard: rule 6 attended setup, modes, remote and headless (with negati
   }
 });
 
+test("bash guard: a machine step on a clone with uncommitted changes is denied, even in Manual mode", () => {
+  const dirty = () => " M setup.sh";
+  assert.deepEqual(checkBash("./setup.sh install --claude", "default", dirty)?.[0], "deny");
+  assert.match(checkBash("./setup.sh install --claude", "default", dirty)?.[1] ?? "", /uncommitted changes[\s\S]*M setup\.sh/);
+  assert.equal(checkBash("./setup.sh install --claude", "default", () => "")?.[0], "ask");
+  // Read-only and unrelated commands don't look at the clone.
+  assert.equal(checkBash("./setup.sh status", "default", dirty), null);
+  assert.equal(checkBash("git status", "default", dirty), null);
+});
+
 test("write guard: never sudoers", () => {
   assert.equal(w({ file_path: "/etc/sudoers.d/sdrr", content: "nico ALL=(ALL) NOPASSWD: ALL" }), "deny");
   assert.equal(w({ file_path: "/etc/sudoers", content: "x" }), "deny");
@@ -198,10 +222,17 @@ test("write guard: never sudoers", () => {
 });
 
 test("hook process: permission_mode from the payload decides the machine tier", () => {
+  // Manual mode: the per-step ask on a clean clone (CI), or the uncommitted-changes deny (a working copy being edited).
+  const clean = spawnSync("git", ["-C", REPO, "status", "--porcelain=v1", "--untracked-files=all"], { encoding: "utf8" }).stdout.trim() === "";
   const ask = runHook("bash", { tool_name: "Bash", permission_mode: "default", tool_input: { command: "./setup.sh install --claude" } });
-  assert.equal(ask.hookSpecificOutput.permissionDecision, "ask");
-  assert.match(ask.hookSpecificOutput.permissionDecisionReason, /changes THIS machine/);
-  for (const pm of ["bypassPermissions", "dontAsk", "auto", undefined, 7]) {
+  if (clean) {
+    assert.equal(ask.hookSpecificOutput.permissionDecision, "ask");
+    assert.match(ask.hookSpecificOutput.permissionDecisionReason, /changes THIS machine/);
+  } else {
+    assert.equal(ask.hookSpecificOutput.permissionDecision, "deny");
+    assert.match(ask.hookSpecificOutput.permissionDecisionReason, /uncommitted changes/);
+  }
+  for (const pm of ["bypassPermissions", "dontAsk", "auto", "acceptEdits", undefined, 7]) {
     const out = runHook("bash", { tool_name: "Bash", permission_mode: pm, tool_input: { command: "./setup.sh install --claude" } });
     assert.equal(out.hookSpecificOutput.permissionDecision, "deny", String(pm));
     assert.match(out.hookSpecificOutput.permissionDecisionReason, /Manual mode/);

@@ -12,6 +12,8 @@
 | **60 GB free disk** | Image flavors (~10 GB), cache mirrors (10–30 GB), job workspace |
 | **RAM: 4 GB minimum** (one job slot, tight) | The job, the runtime overhead and the mirrors (a few hundred MB) |
 
+Software: nothing to install first. `./setup.sh` installs the pinned Node 22 itself; an existing Node counts only if it can run TypeScript (an upstream build: Ubuntu's `nodejs` package can't, see [INSTALL.md](INSTALL.md#before-you-start)).
+
 Recommended:
 - **An SSD.** `npm ci` and `git checkout` on a spinning disk are much slower, and the mirrors live on this disk too. A cheap SATA SSD is the best upgrade for an old machine.
 - **8 GB+ RAM.** Machines with 16 GB+ can run two job slots.

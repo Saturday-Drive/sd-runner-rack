@@ -115,6 +115,26 @@ test("session-context: on a spare computer the person is told about /join-rack; 
   }
 });
 
+test("session-context: without a Node that can run TypeScript, the person is told to run ./setup.sh node first (issue #20)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sdrr-nodes-"));
+  try {
+    const noTs = join(dir, "node-no-ts");
+    writeFileSync(noTs, `#!/bin/sh\nexec "${process.execPath}" --no-experimental-strip-types "$@"\n`, { mode: 0o755 });
+    for (const nodes of ["", noTs]) {
+      const r = run(SCRIPT, { SDRR_SESSION_ROLE: "machine", SDRR_SESSION_NODES: nodes });
+      assert.equal(r.status, 0);
+      assert.match(r.msg ?? "", /^FIRST: this computer has no Node\.js 22\.18\+ with TypeScript support.*\.\/setup\.sh node.*type \/join-rack/);
+      assert.match(r.out, /guard Node: MISSING/);
+    }
+    // With this (TypeScript-capable) Node: no such note.
+    const ok = run(SCRIPT, { SDRR_SESSION_ROLE: "machine", SDRR_SESSION_NODES: process.execPath });
+    assert.doesNotMatch(ok.msg ?? "", /FIRST:/);
+    assert.match(ok.out, /guard Node: ok/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("session-context: the JSON survives quotes, backslashes, tabs and control characters in git output", () => {
   const { root, script } = fakeRepo({ "package.json": "{}" });
   try {

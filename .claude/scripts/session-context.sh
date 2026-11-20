@@ -103,7 +103,28 @@ machine_state() {
 	local r="${SDRR_SESSION_ROOT:-}"
 	if [ -e "$r/usr/local/sbin/sdrr-setup" ] || [ -e "$r/etc/sd-runner-rack/agent.json" ]; then echo enrolled; else echo new; fi
 }
+# A Node that can run the project guard (.claude/hooks/sdrr-guard.sh has the
+# same check): 22.18+ with TypeScript support. Ubuntu's nodejs package lacks
+# it (issue #20). SDRR_SESSION_NODES replaces the candidates (tests).
+guard_node_ok() {
+	local n v a b ts
+	while IFS= read -r n; do
+		[ -n "$n" ] && [ -x "$n" ] || continue
+		v="$("$n" --version 2>/dev/null </dev/null)" || continue
+		v="${v#v}"; IFS=. read -r a b _ <<<"$v"
+		[[ "$a" =~ ^[0-9]+$ ]] && [[ "${b:-}" =~ ^[0-9]+$ ]] || continue
+		(( a > 22 || (a == 22 && b >= 18) )) || continue
+		ts="$("$n" -p 'process.features.typescript' 2>/dev/null </dev/null)" || continue
+		{ [ "$ts" = strip ] || [ "$ts" = transform ]; } && return 0
+	done < <(if [ -n "${SDRR_SESSION_NODES+x}" ]; then printf '%s\n' $SDRR_SESSION_NODES; else command -v node; printf '%s\n' /usr/bin/node /usr/local/bin/node /opt/sdrr/node/v*/bin/node; fi)
+	return 1
+}
+node_note() {
+	guard_node_ok && return 0
+	echo "FIRST: this computer has no Node.js 22.18+ with TypeScript support (Ubuntu's nodejs package doesn't have it), which the project's safety guard needs; until it does, Claude refuses every setup step. In a terminal here, run: ./setup.sh node (installs a signature-verified Node in /opt/sdrr/node; ./setup.sh remove undoes it), then restart claude. "
+}
 join_message() {
+	node_note | tr -d '\n'
 	if [ "$(machine_state)" = enrolled ]; then
 		echo "sd-runner-rack: this computer is in the rack. Type /join-rack status to check it, or /leave-rack to remove it. Claude asks you before every change, and you type the sudo password yourself (never into the chat)."
 	else
@@ -113,8 +134,10 @@ join_message() {
 join_context() {
 	echo
 	echo "### This machine"
+	if guard_node_ok; then echo "- guard Node: ok (22.18+ with TypeScript)."
+	else echo "- guard Node: MISSING (no Node 22.18+ with TypeScript support): the guard runs as its bash fallback, which denies every setup, sudo, ssh and scan command and asks for everything else. The person runs \`./setup.sh node\` in their own terminal first (never Claude), then restarts claude."; fi
 	echo "- role: $(machine_role), rack state: $(machine_state). Join a spare computer: \`/join-rack\` (check: \`/join-rack status\`; remove: \`/leave-rack\`)."
-	echo "- Rule 6: Claude runs \`./setup.sh <cmd> --claude\` only for THIS machine, attended, in Manual mode, one approved step at a time; the person types the sudo password into sudo's own window or their own terminal. Never another host, never headless."
+	echo "- Rule 6: Claude runs \`./setup.sh <cmd> --claude\` only for THIS machine, attended, in Manual mode, one approved step at a time; the person types the sudo password into the system askpass window or their own terminal. Never another host, never headless."
 }
 
 # JSON-escape stdin as one string (control characters other than tab and newline are dropped).

@@ -74,20 +74,37 @@ const HOST_ROOTS = String.raw`(?:/|/var/run|/run|/etc|/root|/home|/proc|/sys|/de
 const MACHINE_STEP = String.raw`(?:(?:\S*/)?setup\.sh\b(?!\s+(?:status|help)\b)|(?:\S*/)?sdrr-setup\b(?!\s+(?:status|help)\b)|(?:npx\s+)?sdrr\s+(?:enroll|update|remove)\b|node\s+\S*cli/src/index\.ts\s+(?:enroll|update|remove)\b)`;
 // Mentions of a machine step anywhere in a command (for the remote/headless denies).
 const MACHINE_WORDS = String.raw`(?:setup\.sh|sdrr-setup|sdrr\s+(?:enroll|update|remove)|index\.ts\s+(?:enroll|update|remove)|join-rack|leave-rack)`;
+// What may stand between a command word and the machine step and still run it:
+// VAR=value assignments, sudo with its options, exec-style wrappers (env, nohup,
+// time, exec, nice, setsid, timeout N, xargs, watch, script, command, eval,
+// source / .), and a shell with options (but not `bash -n`, a syntax check),
+// including `sh -c '...'`. A guardrail against the obvious wrappings, not a parser.
+const EXEC_PREFIX = String.raw`(?:` + [
+  String.raw`[A-Za-z_][A-Za-z0-9_]*=\S*\s+`,
+  String.raw`sudo(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+`,
+  String.raw`(?:env|nohup|time|exec|nice|ionice|setsid|stdbuf|chrt|taskset|command|builtin|eval|xargs|watch|unbuffer|script|source|\.)(?:\s+-\S+)*\s+`,
+  String.raw`timeout\s+(?:-\S+\s+)*\S+\s+`,
+  String.raw`(?:ba|da|z|k|fi)?sh\s+(?:-(?!n\b)[A-Za-z]+\s+)*`,
+  String.raw`['"]`,
+].join("|") + String.raw`)*`;
 
 /**
  * Rule tiers that depend on the session's live permission mode (the hook
  * input's `permission_mode`; documented values: default, plan, acceptEdits,
  * auto, dontAsk, bypassPermissions):
  *   machine  a step that changes this machine for the rack: allowed (as an
- *            `ask`, the person's per-step approval) only in Manual
- *            ("default") or acceptEdits mode; denied in any other mode, and
- *            when the mode is missing (fail closed). THREAT-MODEL rule 6.
+ *            `ask`, the person's per-step approval) only in Manual mode
+ *            ("default"), where every Bash command and every edit is
+ *            prompted too (acceptEdits would let Claude change setup.sh or
+ *            this hook unprompted before the step); denied in any other
+ *            mode, when the mode is missing (fail closed), and when the
+ *            clone has uncommitted changes (what the person approves must
+ *            be the reviewed commit). THREAT-MODEL rule 6.
  *   root     sudo: denied when prompts are skipped (bypassPermissions) or
  *            auto-answered (dontAsk), else `ask` as before.
  */
 type Tier = "machine" | "root";
-const MACHINE_MODES = ["default", "acceptEdits"];
+const MACHINE_MODES = ["default"];
 const NO_PROMPT_MODES = ["bypassPermissions", "dontAsk"];
 
 const BASH_RULES: Array<[Decision, RegExp, string, Tier?]> = [
@@ -102,7 +119,7 @@ const BASH_RULES: Array<[Decision, RegExp, string, Tier?]> = [
   // Root is authenticated by the person; Claude never handles the password and never removes the need for one.
   ["deny", rx(String.raw`\bsudo\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*(?:-[A-Za-z]*[SA][A-Za-z]*\b|--stdin\b|--askpass\b)|\bSUDO_ASKPASS=`),
     "Feeding sudo a password (sudo -S / --stdin) or choosing its askpass program (sudo -A, SUDO_ASKPASS) from Claude is " +
-    "not allowed: the person types the sudo password themselves, into sudo's own window or their own terminal " +
+    "not allowed: the person types the sudo password themselves, into the system askpass window or their own terminal " +
     "(THREAT-MODEL rule 6). `./setup.sh <cmd> --claude` picks the root-owned askpass itself."],
   ["deny", rx(String.raw`\bNOPASSWD\b(?=.*(?:sudoers|\btee\b|>|\bsed\s+-i|\bcp\b|\binstall\b))|(?:^|[\s;&|(])(?:sudoers|/etc/sudoers)\S*(?=.*(?:\btee\b|>|\bsed\s+-i|\bcp\b|\bmv\b|\binstall\b|\bln\b|\bchmod\b|\bchown\b))|\b(?:tee|cp|mv|install|ln|chmod|chown|dd)\b[^;&|]*/etc/sudoers|>\s*/etc/sudoers|` + CMD + String.raw`visudo\b`),
     "Changing sudoers (NOPASSWD, visudo, writing /etc/sudoers*) is never done by an agent (THREAT-MODEL rule 6): root stays authenticated by the person."],
@@ -165,11 +182,11 @@ const BASH_RULES: Array<[Decision, RegExp, string, Tier?]> = [
   // itself with sudo). Only `status` and `help` are read-only. Its tests
   // (bash test-setup.sh) and a syntax check (bash -n setup.sh) are not matched.
   // This `ask` IS the person's per-step approval of rule 6 (/join-rack), so it
-  // comes before the sudo rule and only stands in Manual/acceptEdits mode.
-  ["ask", rx(CMD + String.raw`(?:sudo\s+(?:-\S+\s+)*)?(?:bash\s+)?` + MACHINE_STEP),
-    "This changes THIS machine for the rack (install, enroll, update, remove; root is authenticated by you, in sudo's " +
-    "own password window or your own terminal, never through Claude). Approve only if you are at this machine and " +
-    "want this step now (THREAT-MODEL rule 6). On s5 Nico runs it himself at the terminal.", "machine"],
+  // comes before the sudo rule and only stands in Manual mode.
+  ["ask", rx(CMD + EXEC_PREFIX + MACHINE_STEP),
+    "This changes THIS machine for the rack (install, enroll, update, remove; root is authenticated by you, in the " +
+    "system askpass window that appears right after you approve, or in your own terminal, never through Claude). " +
+    "Approve only if you are at this machine and want this step now (THREAT-MODEL rule 6). On s5 Nico runs it himself at the terminal.", "machine"],
   ["ask", rx(CMD + String.raw`sudo\b`),
     "sudo on this machine: Nico normally runs root steps himself (`! sudo ...`). Approve only if intended.", "root"],
 
@@ -190,8 +207,10 @@ const BASH_RULES: Array<[Decision, RegExp, string, Tier?]> = [
 /**
  * The verdict for one Bash command. `mode` is the hook input's
  * permission_mode (undefined = not sent: the machine tier fails closed).
+ * `cloneChanges` returns the clone's uncommitted changes ("" = clean); the
+ * hook passes git status, tests a fake.
  */
-export function checkBash(cmd: string, mode?: string): Verdict {
+export function checkBash(cmd: string, mode?: string, cloneChanges?: () => string): Verdict {
   if (!cmd) return null;
   const secret = findSecret(cmd);
   if (secret) return ["deny", `The command contains ${secret}. Never put credentials on a command line.`];
@@ -202,7 +221,15 @@ export function checkBash(cmd: string, mode?: string): Verdict {
     if (tier === "machine" && !MACHINE_MODES.includes(mode ?? "")) {
       return ["deny", `This step changes this machine for the rack, and this session is in ${mode ? `'${mode}'` : "an unknown"} ` +
         "permission mode: it runs only where a person approves each step at the prompt (THREAT-MODEL rule 6). " +
-        "Switch to Manual mode (Shift+Tab; not auto, dontAsk or bypass) and try again, or run it yourself in a terminal on this machine."];
+        "Switch to Manual mode (Shift+Tab until it reads Manual; not acceptEdits, auto, dontAsk or bypass) and try again, " +
+        "or run it yourself in a terminal on this machine."];
+    }
+    if (tier === "machine") {
+      const dirty = cloneChanges?.() ?? "";
+      if (dirty) {
+        return ["deny", "This clone has uncommitted changes, so the step wouldn't run the reviewed commit (THREAT-MODEL rule 6):\n" +
+          `${dirty.split("\n").slice(0, 8).join("\n")}\nLook at them with git diff; discard what you didn't make on purpose (git checkout -- <file>), then try again.`];
+      }
     }
     if (tier === "root" && NO_PROMPT_MODES.includes(mode ?? "")) {
       return ["deny", `sudo in '${mode}' mode: nobody would be asked. Root steps need a person (THREAT-MODEL rule 6).`];
@@ -373,7 +400,11 @@ export function main(mode: string, stdin: string): void {
   let verdict: Verdict = null;
   if (mode === "bash") {
     const pm = typeof payload?.permission_mode === "string" ? payload.permission_mode : undefined;
-    verdict = checkBash(ti.command ?? "", pm);
+    verdict = checkBash(ti.command ?? "", pm, () => {
+      // Fail closed: if git can't answer, say so (the step is refused).
+      const r = spawnSync("git", ["-C", REPO, "status", "--porcelain=v1", "--untracked-files=all"], { encoding: "utf8", timeout: 10_000 });
+      return r.status === 0 ? r.stdout.trim() : "(git status failed: can't tell whether the clone is clean)";
+    });
   }
   else if (mode === "write") verdict = checkWrite(ti);
   else if (mode === "post") {

@@ -12,6 +12,7 @@
 #   ./setup.sh test       verify the isolation rules + the full self-test
 #   ./setup.sh update     fast-forward to origin/main, refresh, self-test, restart
 #   ./setup.sh remove     undo everything (the enrollment, then what this script added)
+#   ./setup.sh node       only the verified Node (for Claude Code's project guard; any time)
 #   ./setup.sh help
 #
 # Bash on purpose: it runs before Node exists. Everything after the checks
@@ -92,10 +93,11 @@ SAFE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # own terminal (EXIT_ROOT_STEP). A guardrail, not proof that a person is
 # there: the permission prompt and the person-typed password are the gates.
 ATTENDED=""                 # "claude" with --claude
+PLAN_OK=""                  # --plan-ok <hash>: the enroll plan the person approved (install --claude only)
 PROC_ROOT="/proc"           # the process table (tests: a fake one)
 SELF_PID=""                 # where the ancestor walk starts ("" = $$; tests set it)
 # Same lists as packages/agent/src/attended.ts (test-setup.sh checks they match).
-CLAUDE_REFUSED_FLAGS="--print --dangerously-skip-permissions --allow-dangerously-skip-permissions --permission-prompt-tool --input-format --output-format --sdk-url"
+CLAUDE_REFUSED_FLAGS="--print --dangerously-skip-permissions --allow-dangerously-skip-permissions --permission-prompt-tool --input-format --output-format --sdk-url --settings --setting-sources --allowedTools --allowed-tools"
 CLAUDE_REFUSED_MODES="bypassPermissions dontAsk auto"
 # Askpass helpers sudo may run (root-owned system programs only, never a file
 # from the clone: whoever controls the clone could make it keep the password).
@@ -225,7 +227,25 @@ check_attended() {
 	fi
 	p="$(claude_problems)"
 	[ -z "$p" ] || refuse "$p" "$fix"
+	# Settings that switch the project hook (the per-step prompt) off, or skip
+	# prompts from the start, without a flag on the command line. A text check
+	# of the files Claude Code reads: a guardrail, like the rest.
+	local s
+	for s in "${HOME:-/nonexistent}/.claude/settings.json" "$REPO/.claude/settings.local.json" "$R/etc/claude-code/managed-settings.json"; do
+		[ -r "$s" ] || continue
+		if grep -qE '"disableAllHooks"[[:space:]]*:[[:space:]]*true' "$s"; then
+			refuse "$s turns Claude Code's hooks off (disableAllHooks), so no step would be put to you for approval" "Remove that setting (or run ./setup.sh yourself in a terminal), then try again."
+		fi
+		if grep -qE '"defaultMode"[[:space:]]*:[[:space:]]*"(bypassPermissions|dontAsk)"' "$s"; then
+			refuse "$s starts Claude Code in a mode that skips or auto-answers prompts (defaultMode)" "Remove that setting (or run ./setup.sh yourself in a terminal), then try again."
+		fi
+	done
 }
+
+# The account can use sudo without a password (NOPASSWD, or a cached
+# credential sudo -k doesn't ignore): then Claude would get root without the
+# person typing anything, so --claude refuses to use sudo itself.
+sudo_needs_no_password() { sudo -n -k true >/dev/null 2>&1 </dev/null; }
 
 # The askpass helper sudo shows its password window with (--claude): a
 # root-owned system program, every directory above it root's alone, and a
@@ -250,11 +270,15 @@ find_askpass() {
 # root (nothing changed) and say exactly what the person runs themselves.
 root_step_for_person() {
 	{
-		printf '\nsetup.sh: stopped before root: this step needs your sudo password, and Claude Code\x27s shell has no terminal to ask for it in (Claude never handles your password). Nothing was changed.\n'
+		if [ "${2:-}" = nopasswd ]; then
+			printf '\nsetup.sh: stopped before root: this account can use sudo WITHOUT a password, so Claude would get root without you typing anything (THREAT-MODEL rule 6: you authenticate root). Nothing was changed.\n'
+		else
+			printf '\nsetup.sh: stopped before root: this step needs your sudo password, and Claude Code\x27s shell has no terminal to ask for it in (Claude never handles your password). Nothing was changed.\n'
+		fi
 		printf '  Run this step yourself, in a terminal on this machine (another terminal window, or another ssh session into it):\n'
 		printf '    cd %q && ./setup.sh %s\n' "$REPO" "$1"
 		printf '  Then tell Claude it is done: it checks the result with ./setup.sh status.\n'
-		printf '  (For a password window instead, on a machine with a desktop: an askpass helper such as ssh-askpass-gnome, then ./setup.sh %s --claude again.)\n' "$1"
+		[ "${2:-}" = nopasswd ] || printf '  (For a password window instead, on a machine with a desktop: an askpass helper such as ssh-askpass-gnome, then ./setup.sh %s --claude again.)\n' "$1"
 	} >&2
 	exit "$EXIT_ROOT_STEP"
 }
@@ -276,10 +300,13 @@ ensure_root() {
 	[ "$(my_uid)" = 0 ] && return 0
 	say "This step changes the system (services, a locked system user, firewall rules), so it needs root."
 	if [ "$ATTENDED" = claude ]; then
-		local ap
+		local ap extra=(--claude)
+		[ -z "$PLAN_OK" ] || extra+=(--plan-ok "$PLAN_OK")
 		ap="$(find_askpass)" || root_step_for_person "$1"
-		say "Running it again with sudo: a password window opens on this machine's screen. Type your password there yourself (Claude never sees it)."
-		exec env SUDO_ASKPASS="$ap" sudo -A -- "$SETUP_SH" "$@" --claude
+		! sudo_needs_no_password || root_step_for_person "$1" nopasswd
+		say "Running it again with sudo: the system's password window (askpass) opens on this machine's screen now. Type your password there yourself (Claude never sees it)."
+		# -k: never a cached credential; the person types the password for this step.
+		exec env SUDO_ASKPASS="$ap" sudo -k -A -- "$SETUP_SH" "$@" "${extra[@]}"
 	fi
 	say "Running it again with sudo: you may be asked for your password."
 	exec sudo -- "$SETUP_SH" "$@"
@@ -611,8 +638,9 @@ use_installed() {
 	if [ "$ATTENDED" = claude ]; then
 		local ap
 		ap="$(find_askpass)" || root_step_for_person "$cmd"
-		say "This needs root: running the installed copy ($ENTRY_REL) with sudo, not this clone. A password window opens on this machine's screen: type your password there yourself (Claude never sees it)."
-		hand_over env SUDO_ASKPASS="$ap" sudo -A -- "$e" "$cmd" --claude
+		! sudo_needs_no_password || root_step_for_person "$cmd" nopasswd
+		say "This needs root: running the installed copy ($ENTRY_REL) with sudo, not this clone. The system's password window (askpass) opens on this machine's screen now: type your password there yourself (Claude never sees it)."
+		hand_over env SUDO_ASKPASS="$ap" sudo -k -A -- "$e" "$cmd" --claude
 		return 0
 	fi
 	say "This needs root: running the installed copy ($ENTRY_REL) with sudo, not this clone. You may be asked for your password."
@@ -968,11 +996,20 @@ cmd_install() {
 	fi
 	show_commit
 	local rc=0
-	# --claude: enroll checks the attended session itself again (from /proc), and prints the plan instead of asking "yes" (no terminal).
-	if [ "$ATTENDED" = claude ]; then sdrr enroll --claude || rc=$?; else sdrr enroll || rc=$?; fi
+	# --claude: enroll checks the attended session itself again (from /proc). With
+	# no terminal to type "yes" in, it prints the plan and a hash and stops; the
+	# person approves a second step with --plan-ok <that hash> (commands.ts).
+	if [ "$ATTENDED" = claude ]; then
+		local eargs=(enroll --claude); [ -z "$PLAN_OK" ] || eargs+=(--plan-ok "$PLAN_OK")
+		sdrr "${eargs[@]}" || rc=$?
+	else
+		sdrr enroll || rc=$?
+	fi
 	case "$rc" in
 		0) ;;
-		3) die "enroll stopped before registering this machine (see above)" "Fix the cause and run ./setup.sh again: it resumes. To undo what was installed: ./setup.sh remove." ;;
+		3) [ "$ATTENDED" = claude ] && die "enroll stopped before registering this machine (see above)" \
+			"If it printed its plan and a './setup.sh install --claude --plan-ok <hash>' line, that is expected: read the plan, and approve that command to go ahead with exactly it. Otherwise fix the cause and run ./setup.sh install --claude again: it resumes. To undo what was installed: ./setup.sh remove --claude."
+			die "enroll stopped before registering this machine (see above)" "Fix the cause and run ./setup.sh again: it resumes. To undo what was installed: ./setup.sh remove." ;;
 		*) die "enroll didn't finish (see above)" "Fix the cause and run ./setup.sh again: it resumes where it stopped. To undo everything: ./setup.sh remove." ;;
 	esac
 
@@ -980,6 +1017,36 @@ cmd_install() {
 	install_entry
 	say "This machine waits for a runner-rack-admins approval; it gets no job before that."
 	say "Check it:  ./setup.sh status     Undo it:  ./setup.sh remove"
+}
+
+# ---------------------------------------------------------------- node
+
+# `./setup.sh node`: only the verified system-wide Node (step 2 of install),
+# at any time, the rack published or not. It is what the project's Claude
+# Code guard (.claude/hooks/sdrr-guard.sh -> sdrr-guard.ts) needs to run on
+# a fresh machine, so /join-rack can be used safely. A person runs it at the
+# terminal: never --claude (without this Node the guard can't check Claude's
+# steps). Recorded in the setup manifest; `./setup.sh remove` undoes it.
+cmd_node() {
+	from_clone_only node
+	[ "$ATTENDED" != claude ] || refuse "./setup.sh node is the step that makes the project's safety guard work, so it can't be run by Claude" \
+		"Run it yourself, in a terminal on this machine: cd $REPO && ./setup.sh node, then restart claude."
+	step 1 2 "Check this machine (a person at a terminal, not CI, Ubuntu 24.04/26.04 x86_64) and the clone"
+	check_person
+	check_os
+	if [ "$(my_uid)" != 0 ]; then
+		node_pins
+		if find_node; then say "  This machine already has a usable system-wide Node: $NODE ($("$NODE" --version)). Nothing to do."; return 0; fi
+	fi
+	ensure_root node
+	check_person
+	check_clone
+	check_clean
+	make_snapshot
+	show_commit
+	step 2 2 "Node.js $NODE_MIN+ (system-wide, signature and checksum verified)"
+	ensure_node
+	say "Done: $NODE. Claude Code's project guard can run now: restart claude in this clone and type /join-rack. Undo: ./setup.sh remove."
 }
 
 # ---------------------------------------------------------------- update
@@ -1102,6 +1169,10 @@ sd-runner-rack setup, run on the machine that becomes a runner.
   ./setup.sh update     Fast-forward this clone to origin/main (no local changes),
                         refresh the agent, self-test, restart.
   ./setup.sh remove     Revoke this machine and undo everything setup added.
+  ./setup.sh node       Only the verified system-wide Node (any time, the rack
+                        published or not): what Claude Code's project guard
+                        needs on a fresh machine before /join-rack. You run
+                        it, never Claude. ./setup.sh remove undoes it.
   ./setup.sh help       This text.
 
 Root runs only a root-owned copy of one commit (/opt/sdrr/src/<commit>),
@@ -1115,11 +1186,15 @@ stops with exit 4 before sudo, installing or changing anything.
   --claude              Only from an attended Claude Code session on this
                         machine (/join-rack): you approve each step at
                         Claude Code's prompt, and type the sudo password
-                        into sudo's own password window, never into Claude.
+                        into the system's askpass window, never into Claude.
                         Refused in CI, headless (claude -p), a bypass or
                         auto mode, or without Claude Code above it. With no
-                        password window possible, it stops (exit 5) and you
-                        run that one step yourself in a terminal.
+                        password window possible, or sudo without a password
+                        on this account, it stops (exit 5) and you run that
+                        one step yourself in a terminal.
+  --plan-ok <hash>      install --claude only: enroll prints its plan and a
+                        hash and stops; approving the same command with
+                        --plan-ok <that hash> goes ahead with exactly that plan.
 
 Exit codes: 0 ok, 1 failed (the message says how to fix it), 2 usage,
 3 refused by a safety guard, 4 the rack isn't published yet (nothing changed),
@@ -1154,17 +1229,23 @@ cmd_local() {
 }
 
 main() {
-	# [command] [--claude], in either order; nothing else.
+	# [command] [--claude [--plan-ok <hash>]], in any order; nothing else.
 	local cmd="" a
-	for a in "$@"; do
+	while [ "$#" -gt 0 ]; do
+		a="$1"; shift
 		case "$a" in
 			--claude) ATTENDED=claude ;;
+			--plan-ok)
+				[ "$#" -gt 0 ] && [[ "$1" =~ ^[0-9a-f]{12}$ ]] || { usage >&2; exit 2; }
+				PLAN_OK="$1"; shift ;;
 			-h|--help|help) [ -z "$cmd" ] && cmd=help || { usage >&2; exit 2; } ;;
 			-*) usage >&2; exit 2 ;;
 			*) [ -z "$cmd" ] && cmd="$a" || { usage >&2; exit 2; } ;;
 		esac
 	done
 	cmd="${cmd:-install}"
+	# --plan-ok only answers enroll's plan, so only with install --claude.
+	[ -z "$PLAN_OK" ] || { [ "$ATTENDED" = claude ] && [ "$cmd" = install ]; } || { usage >&2; exit 2; }
 	# Running as the installed copy (a snapshot has the marker and no .git).
 	if [ -f "$REPO/$SNAP_MARK" ] && [ ! -e "$REPO/.git" ]; then
 		SNAP="$REPO" COMMIT="$(head -c 40 "$REPO/$SNAP_MARK")"
@@ -1176,6 +1257,7 @@ main() {
 		install) cmd_install ;;
 		status|pause|resume|test) use_installed "$cmd" || cmd_local "$cmd" ;;
 		update) cmd_update ;;
+		node) cmd_node ;;
 		remove) use_installed remove || cmd_remove ;;
 		help|-h|--help) usage ;;
 		*) usage >&2; exit 2 ;;

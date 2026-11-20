@@ -49,6 +49,10 @@ test("refusedClaudeFlags: headless and no-prompt flags, in every spelling (negat
     assert.deepEqual(refusedClaudeFlags(["claude", `--permission-mode=${mode}`]), [`--permission-mode ${mode}`]);
   }
   for (const flag of CLAUDE_REFUSED_FLAGS) assert.deepEqual(refusedClaudeFlags(["claude", flag]), [flag], flag);
+  // The ones that can switch the hook or the prompt off without a mode flag.
+  assert.deepEqual(refusedClaudeFlags(["claude", "--settings", '{"disableAllHooks":true}']), ["--settings"]);
+  assert.deepEqual(refusedClaudeFlags(["claude", "--setting-sources=user"]), ["--setting-sources"]);
+  assert.deepEqual(refusedClaudeFlags(["claude", "--allowedTools", "Bash(./setup.sh:*)"]), ["--allowedTools"]);
   // After "--" it's the prompt text, not a flag.
   assert.deepEqual(refusedClaudeFlags(["claude", "--", "-p"]), []);
 });

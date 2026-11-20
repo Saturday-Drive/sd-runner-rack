@@ -76,7 +76,7 @@ On the spare Ubuntu 24.04/26.04 machine itself, in a terminal:
 git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && claude
 ```
 
-Then type `/join-rack`. Claude checks the machine (read-only), explains each step, and runs `./setup.sh --claude` once you approve it at the prompt; you type the sudo password into sudo's own window (or, with no desktop, run that one step in your terminal), never into the chat. Without Claude Code, run `./setup.sh` instead of `claude`. See [docs/INSTALL.md](docs/INSTALL.md).
+Then type `/join-rack`. Claude checks the machine (read-only), explains each step, and runs `./setup.sh --claude` once you approve it at the prompt; you type the sudo password into the system askpass window (or, with no desktop, run that one step in your terminal), never into the chat. Without Claude Code, run `./setup.sh` instead of `claude`. See [docs/INSTALL.md](docs/INSTALL.md).
 
 `./setup.sh` checks the machine, installs a signature-verified Node 22 if needed, runs `sdrr doctor`, then guides you through `sdrr enroll` (one confirmation, a GitHub sign-in). A rack admin then approves the machine. Afterwards:
 

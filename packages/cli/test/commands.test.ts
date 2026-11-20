@@ -16,6 +16,7 @@ import { isolatedIO } from "../../agent/test/fakehost.ts";
 import { seedAccounts, withTmp } from "../../agent/test/helpers.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
 import { canRead } from "../src/machine.ts";
+import { planHash } from "../src/commands.ts";
 import { PERSON, TEST_STEPS_WITH_NFT, fakeMachine, rackSettings, scriptedWeb, type FakeMachineOptions } from "./machine.ts";
 import { DOCKER_FORWARD_DROP, nftChains } from "../../agent/test/fakehost.ts";
 import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
@@ -149,16 +150,43 @@ const ATTENDED = {
   ancestors: [{ pid: 20, comm: "bash", ttyNr: 0, argv: ["/bin/bash"] }, { pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude"] }],
 };
 
-test("enroll --claude: from an attended Claude Code session, no TTY: the plan is shown, never asked, enrolls", () => withTmp(async (root) => {
+test("enroll --claude: the plan first (nothing changed), then enrolls only with --plan-ok of exactly that plan", () => withTmp(async (root) => {
   seed(root);
-  const web = scriptedWeb();
-  const r = await run(["enroll", "--claude"], root, { fetch: web.fetch, enrollProbes: ATTENDED });
+  // Step 1: no --plan-ok: the plan and its hash, then stop (exit 3) before anything is installed or sent.
+  let web = scriptedWeb();
+  const first = await run(["enroll", "--claude"], root, { fetch: web.fetch, enrollProbes: ATTENDED });
+  assert.equal(first.code, EXIT.refused, first.err);
+  assert.match(first.out, /1\. Create the locked system user sdrr-agent/, "the real plan is printed");
+  const m = first.out.match(/approve:\n {2}\.\/setup\.sh install --claude --plan-ok ([0-9a-f]{12})\n/);
+  assert.ok(m, first.out);
+  assert.deepEqual(first.m.asked, [], "no terminal question (there is no terminal)");
+  assert.deepEqual(web.seen, [], "nothing sent anywhere");
+  assert.ok(!existsSync(join(root, MANIFEST)), "nothing installed");
+  // The hash is of the printed plan text.
+  const planText = first.out.slice(first.out.indexOf("This sets up the machine"), first.out.indexOf("Nothing was changed by enroll"));
+  assert.equal(planHash(planText), m![1]!);
+  // A wrong (or stale) hash: stops again, says so (negative case).
+  web = scriptedWeb();
+  const stale = await run(["enroll", "--claude", "--plan-ok", "0123456789ab"], root, { fetch: web.fetch, enrollProbes: ATTENDED });
+  assert.equal(stale.code, EXIT.refused);
+  assert.match(stale.out, /The plan changed since --plan-ok 0123456789ab was approved/);
+  assert.deepEqual(web.seen, []);
+  // Step 2: the approved hash: enrolls.
+  web = scriptedWeb();
+  const r = await run(["enroll", "--claude", "--plan-ok", m![1]!], root, { fetch: web.fetch, enrollProbes: ATTENDED });
   assert.equal(r.code, EXIT.ok, r.err);
-  assert.match(r.out, /1\. Create the locked system user sdrr-agent/, "the plan is still printed");
-  assert.match(r.out, /Confirmed in Claude Code: you approved `\.\/setup\.sh --claude` and typed the sudo password yourself/);
-  assert.deepEqual(r.m.asked, [], "no terminal question (there is no terminal)");
+  assert.match(r.out, new RegExp(`Confirmed in Claude Code: you approved exactly this plan \\(--plan-ok ${m![1]!}\\)`));
+  assert.deepEqual(r.m.asked, []);
   assert.match(r.out, /Code: {2}WDJB-MJHT/, "the device code is printed for Claude to relay");
   assert.match(r.out, /waiting for a runner-rack-admins approval/);
+}));
+
+test("enroll --plan-ok: only with --claude, only a 12-hex hash (usage errors, negative cases)", () => withTmp(async (root) => {
+  for (const args of [["enroll", "--plan-ok", "0123456789ab"], ["enroll", "--claude", "--plan-ok", "yes"], ["enroll", "--claude", "--plan-ok", "0123456789AB"]]) {
+    const r = await run(args, root, { enrollProbes: ATTENDED });
+    assert.equal(r.code, EXIT.usage, args.join(" "));
+    assert.ok(!existsSync(join(root, "etc")));
+  }
 }));
 
 test("enroll --claude: refused without an attended Claude Code session, and still in CI or not root (negative cases)", () => withTmp(async (root) => {

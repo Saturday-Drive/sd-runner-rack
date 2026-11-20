@@ -17,9 +17,12 @@ export { realMachine, RACK_SETTINGS_FILE, type Machine } from "./machine.ts";
 export { formatDoctor, profileOf, runDoctor, type DoctorReport } from "./doctor/index.ts";
 export { realSys, type Sys } from "./sys.ts";
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exitCode = await main(process.argv.slice(2), realSys, {
+/** Run the CLI on the real system (this file run directly, or bin/sdrr.mjs). */
+export async function runCli(argv: string[]): Promise<void> {
+  process.exitCode = await main(argv, realSys, {
     out: (s) => process.stdout.write(s),
     err: (s) => process.stderr.write(s),
   });
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await runCli(process.argv.slice(2));

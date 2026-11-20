@@ -25,7 +25,7 @@
  * process can be named `claude`, and the mode can be switched inside the
  * session after start (the PreToolUse hook checks the live mode). The real
  * gates are the person: the permission prompt for each step, and the
- * password they type into sudo's own askpass window (or their own terminal).
+ * password they type into the system askpass window (or their own terminal).
  *
  * The same rules are in setup.sh (claude_problems); test-setup.sh checks the
  * flag lists match.
@@ -45,6 +45,10 @@ export interface ProcInfo { pid: number; comm: string; ttyNr: number; argv: stri
 export const CLAUDE_REFUSED_FLAGS = [
   "--print", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
   "--permission-prompt-tool", "--input-format", "--output-format", "--sdk-url",
+  // These can switch the prompt or the project hook off without a visible mode:
+  // inline settings (defaultMode, disableAllHooks), leaving out the project
+  // settings (no sdrr-guard), or pre-approving tools.
+  "--settings", "--setting-sources", "--allowedTools", "--allowed-tools",
 ] as const;
 
 /** --permission-mode values that skip or auto-answer prompts. Same list as setup.sh CLAUDE_REFUSED_MODES. */

@@ -109,7 +109,7 @@ export const realEnrollProbes = (): EnrollProbes => ({
  * (the default); "claude" = an attended Claude Code session on this machine
  * (`./setup.sh <cmd> --claude`, THREAT-MODEL rule 6), where the person
  * approves each step at Claude Code's permission prompt and types the sudo
- * password into sudo's own askpass window. Claude Code's shell has no TTY,
+ * password into the system askpass window. Claude Code's shell has no TTY,
  * so that one check is replaced by attendedClaudeProblems; everything else
  * (no CI, root) stays.
  */
