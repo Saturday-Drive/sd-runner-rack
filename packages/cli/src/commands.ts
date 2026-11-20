@@ -31,7 +31,7 @@ import {
   AGENT_UNIT, BrokerClient, CONFIG_FILE, Docker, ENROLL_PHASES, EnrollRefused, INSTALL_STEPS, KEY_PATH, NET_UNIT, agentCodeStep, agentStep, applyPlan,
   buildAgentConfig as buildFromRack, cachePurge, checkRules, defaultPaths, enroll, enrollHostProblems, githubDeviceFlow, installedAgentDir, installedRackFile,
   isolateTest, jobLimits, loadAgentConfig, loadManifest, loadMachineKey, newRegistry, nftStep, passwdEntry, pauseMachine, realEnrollProbes, removeMachine,
-  MirrorManager, mirrorOptions, realMirrorFiles, resumeMachine, rulesetSpec, rulesetSpecNow, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type EnrollPhase,
+  MirrorLock, MirrorManager, mirrorOptions, mirrorsLockPath, realLockFs, realMirrorFiles, releaseOnSignal, resumeMachine, rulesetSpec, rulesetSpecNow, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type EnrollPhase,
   type InstallCtx, type InstallInput, type LoadedConfig, type PersonMode, type Step,
 } from "@sdrr/agent";
 import { DEFAULT_NETWORK, mirrorCatalog } from "@sdrr/mirrors";
@@ -114,11 +114,23 @@ async function fullSelftest(m: Machine, c: AgentConfig, spec: RulesetSpec): Prom
  * (its quota watchdog has to measure them first). Problems = it isn't running.
  */
 async function ensureDnsCache(m: Machine, c: AgentConfig, spec: RulesetSpec): Promise<string[]> {
-  const mm = new MirrorManager({
+  return await cliMirrors(m, c, spec, "sdrr isolate --test / enroll").ensure({ pullNow: true, only: new Set(["dns"]) });
+}
+
+/** The CLI waits this long for the mirrors lock (the agent holds it only briefly), then refuses, naming the holder (#27). */
+export const CLI_MIRRORS_LOCK_WAIT_MS = 120_000;
+
+/**
+ * The agent's own MirrorManager, from the CLI: the same options, config
+ * path, network plan and the same cross-process mirrors lock (#27).
+ */
+function cliMirrors(m: Machine, c: AgentConfig, spec: RulesetSpec, what: string): MirrorManager {
+  return new MirrorManager({
     exec: m.exec, docker: new Docker(m.exec), log: m.log, options: mirrorOptions(c.runtime, m.memTotalGib, m.paths.stateDir),
     dockerDataDir: PATHS.dockerDataDir, rulesOk: () => checkRules(m.exec, spec), net: DEFAULT_NETWORK, files: realMirrorFiles,
+    lock: new MirrorLock({ fs: realLockFs, path: mirrorsLockPath(m.paths.runDir), what, log: m.log, sleep: m.sleep, now: () => m.now().getTime(), onSignal: m.onSignal ?? releaseOnSignal }),
+    lockWaitMs: CLI_MIRRORS_LOCK_WAIT_MS,
   }, mirrorCatalog(DEFAULT_NETWORK));
-  return await mm.ensure({ pullNow: true, only: new Set(["dns"]) });
 }
 
 /**
@@ -454,14 +466,18 @@ export async function cacheCmd(rest: string[], sys: Sys, io: Out, help: string):
     throw new GuardRefused(`the isolation rules aren't loaded as generated, so no mirror is (re)started:\n  - ${rules.problems.map((p) => safe(p)).join("\n  - ")}\n` +
       "Nothing was purged. Check with ./setup.sh test (the agent re-applies the rules before its next job)");
   }
-  // The same purge the agent's quota watchdog uses: each mirror's container
+  // Under the mirrors lock the agent respects (#27): each mirror's container
   // and its data volume (sdrr-mirror-<name>-data) go, and the mirrors that
-  // may run start again empty. A mirror that isn't there isn't an error
-  // (runPurge tolerates "no such container/volume"); anything else is.
-  const mirrors = mirrorCatalog();
-  const failed = await cachePurge(new Docker(m.exec), mirrors, mirrorOptions(c.runtime, m.memTotalGib));
+  // may run start again empty, the way the agent starts them (config, spec
+  // label). A mirror that isn't there isn't an error (runPurge tolerates
+  // "no such container/volume"); anything else is.
+  const mirrors = mirrorCatalog(DEFAULT_NETWORK);
+  const r = await cachePurge(cliMirrors(m, c, spec, "sdrr cache purge"));
+  // Nothing removed at all: say so, and never "cache emptied" (C9: a person purging a suspect cache must not be misled).
+  if (!r.purged) { io.err(`sdrr cache purge: nothing was purged: ${safe(r.why)}\nTry again once that's fixed or done.\n`); return EXIT_PROBLEM; }
+  const failed = r.failed;
   for (const x of mirrors) if (!failed.some((e) => e.startsWith(`${x.name}:`))) io.out(`- ${x.name}: cache emptied\n`);
-  if (failed.length) { io.err(`sdrr cache purge: failed:\n  - ${failed.map((e) => safe(e)).join("\n  - ")}\n`); return EXIT_PROBLEM; }
+  if (failed.length) { io.err(`sdrr cache purge: failed (those mirrors stay stopped; jobs use the public registries):\n  - ${failed.map((e) => safe(e)).join("\n  - ")}\n`); return EXIT_PROBLEM; }
   io.out("Cache purged.\n");
   return EXIT_OK;
 }

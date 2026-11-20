@@ -41,6 +41,8 @@ export interface Machine {
   /** Ask the person at the terminal; resolves to their answer, or null without a terminal. */
   ask: (prompt: string) => Promise<string | null>;
   sleep: (ms: number) => Promise<void>;
+  /** Release a held mirrors lock on SIGINT/SIGTERM (default: mirror-lock releaseOnSignal; tests: none). */
+  onSignal?: (release: () => void) => () => void;
   now: () => Date;
   /** Progress lines from the install and remove steps. */
   log: (m: string) => void;

@@ -514,7 +514,7 @@ test("cache purge: usage, root, enrolled; wipes each mirror; uninstalled mirrors
   // Nothing installed yet: "no such container/volume" is fine.
   // (stop/rm/volume rm say "no such ..."; the start of a mirror that may run still works).
   const missing = await run(["cache", "purge"], root, { extraExec: (c) => (c.cmd !== "docker" ? undefined
-    : c.args.includes("run") ? {} : { code: 1, stderr: "Error response from daemon: No such container: x" }) });
+    : c.args.includes("run") || c.args.includes("pull") ? {} : { code: 1, stderr: "Error response from daemon: No such container: x" }) });
   assert.equal(missing.code, EXIT.ok, missing.err);
   // A real failure (the engine is down while removing a volume) exits 1 and names it.
   const broken = await run(["cache", "purge"], root, { extraExec: (c) => (c.cmd === "docker" && c.args.includes("volume") ? { code: 1, stderr: "Cannot connect to the Docker daemon" } : c.cmd === "docker" ? {} : undefined) });
@@ -588,4 +588,25 @@ test("#25: the rack DNS cache that won't start fails isolate --test and enroll, 
   assert.match(iso.err, /Isolation FAILED[\s\S]*mirrors: the rack DNS cache isn't running/);
   assert.match(iso.out + iso.err, /FAIL {2}the rack DNS cache is running/);
   assert.ok(!dockerRuns(iso.m.exec.calls).some((c) => c.args.join(" ").includes("sdrr-job-st-")));
+}));
+
+test("#27: cache purge waits for the mirrors lock, then refuses (exit 1), naming the holder, and purges nothing; a stale lock is cleared", () => withTmp(async (root) => {
+  seed(root);
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok);
+  const lock = join(root, "run/sdrr/mirrors.lock");
+  // The agent holds it (a live pid: 1 always exists).
+  writeFileSync(lock, JSON.stringify({ pid: 1, started: "", nonce: "n", what: "the agent", since: "2026-11-19T10:00:00.000Z" }));
+  const calls: string[][] = [];
+  const held = await run(["cache", "purge"], root, { extraExec: (c) => (c.cmd === "docker" ? (calls.push(c.args), {}) : undefined) });
+  assert.equal(held.code, EXIT.problem);
+  assert.match(held.err, /sdrr cache purge: nothing was purged: mirrors are locked by the agent \(pid 1, since 2026-11-19T10:00:00\.000Z\)\nTry again once/);
+  assert.doesNotMatch(held.out, /cache emptied|Cache purged/, "never says a cache was emptied when nothing was purged (review S2)");
+  assert.ok(!calls.some((a) => a.includes("volume") || a.includes("run")), "nothing removed or started");
+  assert.ok(existsSync(lock), "someone else's lock is never removed");
+  // Its holder is gone: stale, cleared, and the purge runs (and releases the lock).
+  writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 4321, started: "1", nonce: "n", what: "the agent", since: "x" }));
+  const ok = await run(["cache", "purge"], root, { extraExec: (c) => (c.cmd === "docker" ? {} : undefined) });
+  assert.equal(ok.code, EXIT.ok, ok.err);
+  assert.match(ok.out, /Cache purged/);
+  assert.ok(!existsSync(lock), "released");
 }));

@@ -50,7 +50,8 @@ export const engineStep: Step = {
     const p = join(ctx.root, ENGINE_CONFIG_FILE);
     mkdirSync(join(p, ".."), { recursive: true });
     writeFileSync(p, JSON.stringify(rackDaemonConfig({ runtime: "gvisor", paths: { runsc: "/opt/sdrr/runtimes/gvisor/runsc" } })));
-    return [{ op: "rm", path: ENGINE_CONFIG_FILE }, { op: "cmd", cmd: "systemctl", args: ["disable", "--now", "sdrr-docker.service"], tolerate: true }];
+    // Undone like the real engine step: its run dir too (where the mirrors lock lives, #27).
+    return [{ op: "rm-tree", path: "/run/sdrr" }, { op: "rm", path: ENGINE_CONFIG_FILE }, { op: "cmd", cmd: "systemctl", args: ["disable", "--now", "sdrr-docker.service"], tolerate: true }];
   },
 };
 
@@ -165,7 +166,7 @@ export function fakeMachine(root: string, o: FakeMachineOptions = {}): Machine &
     root, paths: pathsUnder(root), exec, fetch: scriptedWeb().fetch,
     uid: () => 0, enrollProbes: PERSON,
     ask: async (q: string) => { asked.push(q); return queue.length ? queue.shift()! : null; },
-    sleep: async () => undefined, now: () => new Date("2026-11-19T10:00:00Z"), log: (s: string) => { logs.push(s); },
+    sleep: async () => undefined, onSignal: () => () => undefined, now: () => new Date("2026-11-19T10:00:00Z"), log: (s: string) => { logs.push(s); },
     rackSettings: () => rackSettings(), readable: () => true, keyFile: (p: string) => ({ ...readRegularFileNoFollow(p), mode: 0o100600, uid: 0 }),
     controls: async (_ip: string, ports?: readonly number[]) => (ports ? [...ports].slice(0, 1) : [22]),
     hostFacts: async () => HOST_FACTS, chown: null, memTotalGib: 7.1, cpuCount: 4,

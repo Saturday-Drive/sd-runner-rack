@@ -724,6 +724,17 @@ ps -eo args | grep -E 'runsc|containerd-shim|docker' | grep -c -- jitconfig   # 
 
 **Proves:** the DNS cache exists without anyone running a purge, the self-test's `dns_rack_cache` control works on a real host, and its OOM protection applies under the chosen runtime (CACHING "DNS cache" 🔶).
 
+### 9.7c Cache purge while the agent runs
+
+*From: issue #27.* Use the installed copy, as in INSTALL "Day to day".
+
+- [ ] Note the volume ids: `$D volume ls -q --filter name=sdrr-mirror-`, plus `$D volume inspect -f '{{.CreatedAt}}' sdrr-mirror-npm-data`. With a job running, run `sudo <node> /opt/sdrr/src/<commit>/packages/cli/src/index.ts cache purge`.
+  **Expect:** `Cache purged.` and exit 0. Every `sdrr-mirror-*-data` volume has a new `CreatedAt`. While it ran, `npx sdrr status` showed `mirrors: the rack DNS cache can't be checked: mirrors are locked by sdrr cache purge`. Afterwards the next preflight is healthy again, and `/run/sdrr/mirrors.lock` is gone.
+- [ ] Straight after: the mirror containers keep their ids across the next preflight (`$D ps -q --filter name=^sdrr-mirror-`), so there's no double restart, and each has a `sdrr.spec` label.
+- [ ] Hold the lock yourself: `sudo sh -c 'echo "{\"pid\":1,\"what\":\"a manual test\",\"since\":\"now\"}" > /run/sdrr/mirrors.lock'`, then run the purge again. **Expect:** after 2 minutes, exit 1 with `nothing was purged: mirrors are locked by a manual test (pid 1, since now)`, and the volumes are unchanged. `sudo rm /run/sdrr/mirrors.lock` afterwards.
+
+**Proves:** a purge really wipes every volume on a running machine (C9), the agent stays out of the way while it runs, and nothing is restarted twice (CACHING "DNS cache" 🔶).
+
 ### 9.8 A container that won't go away blocks jobs
 
 Hard to force on purpose. If `docker rm -f` ever fails on s5 (for example a hung runtime): `sdrr status` shows `container ... couldn't be removed`, its `/var/lib/sdrr/scratch/<id>` is still there, and no `/jit` request follows until it's gone. After an agent restart with the rack engine stopped (`sudo systemctl stop sdrr-docker && sudo systemctl restart sdrr-agent`), the agent stays `unhealthy` (start-up sweep failed) and starts no slot until the engine answers. Start `sdrr-docker` again afterwards.

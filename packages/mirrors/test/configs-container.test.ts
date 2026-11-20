@@ -200,3 +200,14 @@ test("#25: only the DNS cache gets a negative OOM score (-500, like the agent an
     } else assert.equal(i, -1, `${m.name} keeps the default score`);
   }
 });
+
+test("#27: purgePlan with start:false wipes the same way but starts nothing; it still refuses a plan that couldn't start (runc) before removing anything", () => {
+  const o = () => ({ runtime: "runsc", configHostPath: "/var/lib/sdrr/mirrors/c", resolvers: RESOLVERS });
+  const full = purgePlan(mirrorCatalog(), o);
+  const wipe = purgePlan(mirrorCatalog(), o, { start: false });
+  assert.deepEqual(wipe, full.filter((s) => s.kind !== "start"), "the same stop / rm / rm-volume steps, in order");
+  assert.equal(wipe.filter((s) => (s.kind as string) === "start").length, 0);
+  for (const start of [true, false]) {
+    assert.throws(() => purgePlan(mirrorCatalog(), () => ({ ...o(), runtime: "runc" }), { start }), /never allowed/, `start: ${start}`);
+  }
+});

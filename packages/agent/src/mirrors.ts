@@ -51,9 +51,10 @@ import { NETWORK, PATHS, memoryTier } from "@sdrr/shared";
 import { DOCKER_RUNTIME_NAME, printable, type RackRuntime } from "@sdrr/isolation";
 import {
   AGENT_ENFORCED_QUOTAS, containerName, jobEnvOverrides, mirrorRunArgs, notRunnable, purgePlan, renderConfig, runPurge, volumeName,
-  type MirrorRunOptions, type MirrorSpec, type NetworkPlan,
+  type MirrorRunOptions, type MirrorSpec, type NetworkPlan, type PurgeStep,
 } from "@sdrr/mirrors";
 import type { Docker } from "./docker.ts";
+import type { MirrorLock } from "./mirror-lock.ts";
 import type { Exec } from "./sys.ts";
 
 /** How often the quota watchdog measures (ms). */
@@ -91,6 +92,13 @@ export interface MirrorDeps {
   net: NetworkPlan;
   /** Where ensure() reads and writes each mirror's generated config. */
   files: MirrorFiles;
+  /**
+   * The cross-process mirrors lock (mirror-lock.ts, #27): ensure(), every
+   * quota round and purgeAll() hold it while they touch mirror containers.
+   */
+  lock: MirrorLock;
+  /** How long to wait for another holder (the agent: briefly; the CLI: minutes, a person is waiting). */
+  lockWaitMs: number;
 }
 
 /** The mirror config files, under /var/lib/sdrr/mirrors (removed with /var/lib/sdrr by `sdrr remove`). */
@@ -165,6 +173,9 @@ export async function stopMirror(d: MirrorDeps, m: MirrorSpec): Promise<boolean>
   return rm.code === 0 || /no such container/i.test(rm.stderr);
 }
 
+/** What `sdrr cache purge` did: nothing at all (and why), or a purge with these per-mirror failures. */
+export type PurgeResult = { purged: false; why: string } | { purged: true; failed: string[] };
+
 /** The container label that records which spec a mirror was started from. */
 export const SPEC_LABEL = "sdrr.spec";
 
@@ -198,8 +209,11 @@ export async function containerRunning(d: MirrorDeps, m: MirrorSpec): Promise<bo
   }
 }
 
-/** One quota check for one mirror (see the file comment). Never throws. */
-export async function checkQuota(d: MirrorDeps, m: MirrorSpec): Promise<QuotaOutcome> {
+/**
+ * One quota check of one mirror (see the file comment; never throws). Over quota means a purge, then a start
+ * through `restart`: the manager passes its own startMirror (config, spec label).
+ */
+export async function checkQuota(d: MirrorDeps, m: MirrorSpec, restart: (m: MirrorSpec) => Promise<string | null>): Promise<QuotaOutcome> {
   const stopped = async (why: string): Promise<QuotaOutcome> => {
     const ok = await stopMirror(d, m).catch(() => false);
     const reason = ok ? why : `${why}; stopping it failed too`;
@@ -226,13 +240,55 @@ export async function checkQuota(d: MirrorDeps, m: MirrorSpec): Promise<QuotaOut
   d.log(`mirror ${m.name}: over its quota (${over}): purging it`);
   let failed: string;
   try {
-    const r = await runPurge(purgePlan([m], d.options), (args) => d.docker.raw(args, 300_000));
-    if (r.ok) return { kind: "purged", mirror: m.name, ...sizes };
-    failed = r.failed.map((f) => `${f.step.kind}: ${printable(f.error, 200)}`).join("; ");
+    // Wipe, then start it the one way (config + spec label, #27): no
+    // label-less container for the next ensure() to replace.
+    const r = await runPurge(purgePlan([m], d.options, { start: false }), (args) => d.docker.raw(args, 300_000));
+    if (r.ok) {
+      const why = await restart(m);
+      if (why === null) return { kind: "purged", mirror: m.name, ...sizes };
+      failed = `start: ${why}`;
+    } else failed = r.failed.map((f) => `${f.step.kind}: ${printable(f.error, 200)}`).join("; ");
   } catch (e) {
     failed = printable(String((e as Error).message ?? e), 300);
   }
   return stopped(`over its quota (${over}) and the purge failed (${failed})`);
+}
+
+/**
+ * THE way a mirror is started (#25, #27): ensure(), the quota watchdog's
+ * purge and `sdrr cache purge` all come here, so every container gets its
+ * generated config and its `sdrr.spec` label. null when it runs on its
+ * current spec, else why not. A missing image is pulled now (`pull:
+ * "now"`) or handed to `pull` to fetch in the background.
+ */
+export async function startMirror(d: MirrorDeps, m: MirrorSpec, o: MirrorRunOptions, catalog: readonly MirrorSpec[],
+  pull: "now" | ((image: string) => void)): Promise<string | null> {
+  let config: string;
+  try {
+    config = renderConfig(m, d.net, [...catalog]);
+    if (d.files.read(o.configHostPath) !== config) d.files.write(o.configHostPath, config);
+  } catch (e) {
+    return `couldn't write its config ${o.configHostPath}: ${printable(String((e as Error).message ?? e), 200)}`;
+  }
+  let args: string[];
+  try { args = mirrorRunArgs(m, o); } catch (e) { return `refused to start it: ${printable(String((e as Error).message ?? e), 200)}`; }
+  const spec = mirrorSpecHash(args, config);
+  if ((await runningSpec(d, m)) === spec) return null;
+  const image = args.find((a) => /@sha256:[0-9a-f]{64}$/.test(a));
+  if (!image) return "refused to start it: no image pinned by digest in its arguments";
+  if (!(await imagePresent(d, image))) {
+    if (pull !== "now") {
+      pull(image);
+      return `its image is being pulled in the background (${image})`;
+    }
+    try { await d.docker.pull(image); } catch (e) { return `couldn't pull its image ${image}: ${printable(String((e as Error).message ?? e), 200)}`; }
+  }
+  // Any old container (exited, or on an older spec) goes; its volume stays.
+  await d.docker.raw(["rm", "-f", containerName(m)], 60_000);
+  const r = await d.docker.raw(["run", "-d", "--label", `${SPEC_LABEL}=${spec}`, ...args.slice(2)], 300_000);
+  if (r.code !== 0) return `couldn't start it: ${printable(r.stderr.trim(), 300)}`;
+  d.log(`mirror ${m.name}: started (spec ${spec.slice(0, 12)})`);
+  return null;
 }
 
 /**
@@ -303,7 +359,54 @@ export class MirrorManager {
    * (C9 still checked), and the next ensure() tries again.
    */
   ensure(o: { pullNow?: boolean; only?: ReadonlySet<string> } = {}): Promise<string[]> {
-    return this.serial(() => this.ensureNow(o));
+    return this.serial(() => this.d.lock.with(this.d.lockWaitMs, () => this.ensureNow(o), (why) => {
+      // Someone else is changing the mirrors (a purge): none counts as up,
+      // and without a verified DNS cache no job starts (fail closed).
+      for (const m of this.catalog) if (!o.only || o.only.has(m.name)) this.startFailed.set(m.name, why);
+      return [`the rack DNS cache can't be checked: ${why}`];
+    }));
+  }
+
+  /**
+   * `sdrr cache purge` (C9, #27): under the mirrors lock, so no agent
+   * preflight can start a mirror on its old volume halfway through. Stops
+   * every mirror, removes its container and its data volume, then starts
+   * each one that may run the one way (startMirror: config, spec label,
+   * its image pulled now). The volumes are new, so a quota-evicted mirror
+   * doesn't wait for a quota round.
+   *
+   * `purged: false` = nothing at all was removed (the lock is held, the rules
+   * aren't loaded as generated, or the plan can't be built, e.g. plain runc).
+   * Otherwise `failed` has one "<mirror>: <step> failed: <why>" per failure
+   * ([] = all done). A mirror whose wipe failed is NOT started again: it
+   * could come back on its old volume (C9). It is stopped and stays down
+   * (jobs use the public registry) until a purge succeeds.
+   */
+  purgeAll(): Promise<PurgeResult> {
+    return this.serial(() => this.d.lock.with<PurgeResult>(this.d.lockWaitMs, async () => {
+      let rules: { ok: boolean; problems: string[] };
+      try { rules = await this.d.rulesOk(); } catch (e) { rules = { ok: false, problems: [`couldn't check them: ${printable(String((e as Error).message ?? e), 200)}`] }; }
+      if (!rules.ok) return { purged: false, why: `the isolation rules aren't loaded as generated: ${printable(rules.problems.join("; "), 300)}` };
+      let plan: PurgeStep[];
+      try { plan = purgePlan([...this.catalog], this.d.options, { start: false }); } catch (e) { return { purged: false, why: `its plan can't be built: ${printable(String((e as Error).message ?? e), 300)}` }; }
+      const r = await runPurge(plan, (args) => this.d.docker.raw(args, 300_000));
+      const nameOf = (s: PurgeStep) => this.catalog.find((m) => (s.kind === "rm-volume" ? volumeName(m) === s.volume : s.kind !== "start" && containerName(m) === s.container))?.name ?? "?";
+      const failed = r.failed.map((f) => `${nameOf(f.step)}: ${f.step.kind} failed: ${printable(f.error, 300)}`);
+      const notWiped = new Set(r.failed.map((f) => nameOf(f.step)));
+      for (const m of this.catalog) { this.stopped.delete(m.name); this.startFailed.delete(m.name); }
+      for (const m of this.catalog) {
+        if (notWiped.has(m.name)) {
+          await stopMirror(this.d, m).catch(() => false);
+          this.startFailed.set(m.name, "its purge failed: not started again on its old volume");
+          continue;
+        }
+        const o = this.d.options(m);
+        if (notRunnable(m, o.enabled ?? m.enabledByDefault) !== null) continue;
+        const why = await this.ensureOne(m, o, true);
+        if (why !== null) { this.startFailed.set(m.name, why); failed.push(`${m.name}: start failed: ${why}`); }
+      }
+      return { purged: true, failed };
+    }, (why) => ({ purged: false, why })));
   }
 
   private async ensureNow(opt: { pullNow?: boolean; only?: ReadonlySet<string> }): Promise<string[]> {
@@ -334,33 +437,8 @@ export class MirrorManager {
   }
 
   /** null when the mirror runs on its current spec, else why not. */
-  private async ensureOne(m: MirrorSpec, o: MirrorRunOptions, pullNow: boolean): Promise<string | null> {
-    let config: string;
-    try {
-      config = renderConfig(m, this.d.net, [...this.catalog]);
-      if (this.d.files.read(o.configHostPath) !== config) this.d.files.write(o.configHostPath, config);
-    } catch (e) {
-      return `couldn't write its config ${o.configHostPath}: ${printable(String((e as Error).message ?? e), 200)}`;
-    }
-    let args: string[];
-    try { args = mirrorRunArgs(m, o); } catch (e) { return `refused to start it: ${printable(String((e as Error).message ?? e), 200)}`; }
-    const spec = mirrorSpecHash(args, config);
-    if ((await runningSpec(this.d, m)) === spec) return null;
-    const image = args.find((a) => /@sha256:[0-9a-f]{64}$/.test(a));
-    if (!image) return "refused to start it: no image pinned by digest in its arguments";
-    if (!(await imagePresent(this.d, image))) {
-      if (!pullNow) {
-        this.pullInBackground(image);
-        return `its image is being pulled in the background (${image})`;
-      }
-      try { await this.d.docker.pull(image); } catch (e) { return `couldn't pull its image ${image}: ${printable(String((e as Error).message ?? e), 200)}`; }
-    }
-    // Any old container (exited, or on an older spec) goes; its volume stays.
-    await this.d.docker.raw(["rm", "-f", containerName(m)], 60_000);
-    const r = await this.d.docker.raw(["run", "-d", "--label", `${SPEC_LABEL}=${spec}`, ...args.slice(2)], 300_000);
-    if (r.code !== 0) return `couldn't start it: ${printable(r.stderr.trim(), 300)}`;
-    this.d.log(`mirror ${m.name}: started (spec ${spec.slice(0, 12)})`);
-    return null;
+  private ensureOne(m: MirrorSpec, o: MirrorRunOptions, pullNow: boolean): Promise<string | null> {
+    return startMirror(this.d, m, o, this.catalog, pullNow ? "now" : (image) => this.pullInBackground(image));
   }
 
   private pullInBackground(image: string): void {
@@ -393,11 +471,15 @@ export class MirrorManager {
    * finds it under quota AND its container running (restarted by a purge).
    */
   checkQuotas(): Promise<QuotaOutcome[]> {
-    return this.serial(async () => {
+    return this.serial(() => this.d.lock.with(this.d.lockWaitMs, async () => {
       const out = await this.checkQuotasNow();
       this.quotaRoundDone = true;
       return out;
-    });
+    }, (why) => {
+      // A purge is wiping the volumes anyway; measure again next round.
+      this.d.log(`quota round skipped: ${why}`);
+      return [];
+    }));
   }
 
   private async checkQuotasNow(): Promise<QuotaOutcome[]> {
@@ -412,7 +494,7 @@ export class MirrorManager {
       if (!ok) out.push({ kind: "stopped", mirror: m.name, reason: "turned off on this machine, but still running (docker stop and rm failed)" });
     }
     for (const m of this.watched()) {
-      const o = await checkQuota(this.d, m);
+      const o = await checkQuota(this.d, m, (x) => this.ensureOne(x, this.d.options(x), true));
       if (o.kind === "stopped") this.stopped.set(m.name, o.reason);
       else if (this.stopped.has(m.name)) {
         if (!(await containerRunning(this.d, m))) { out.push({ kind: "stopped", mirror: m.name, reason: this.stopped.get(m.name)! }); continue; }

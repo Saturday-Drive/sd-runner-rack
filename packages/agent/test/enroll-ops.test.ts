@@ -10,12 +10,13 @@ import type { InstallCtx } from "../src/install/ctx.ts";
 import { loadManifest } from "../src/install/manifest.ts";
 import { removeAll } from "../src/install/run.ts";
 import type { Step } from "../src/install/steps.ts";
-import { mirrorCatalog, volumeName } from "@sdrr/mirrors";
-import { mirrorOptions } from "../src/mirrors.ts";
+import { DEFAULT_NETWORK, mirrorCatalog, volumeName } from "@sdrr/mirrors";
+import { MirrorManager, mirrorOptions } from "../src/mirrors.ts";
+import { MirrorLock } from "../src/mirror-lock.ts";
 import { cachePurge, isolateTest, pauseMachine, removeMachine, resumeMachine, status } from "../src/ops.ts";
 import { pathsUnder, writeStatus } from "../src/state.ts";
 import { spec } from "../../isolation/test/fixtures.ts";
-import { fakeExec, quietLog, withTmp } from "./helpers.ts";
+import { fakeExec, memLockFs, quietLog, withTmp } from "./helpers.ts";
 
 /** A scripted GitHub + broker. */
 function webFake(over: { token?: Array<Record<string, unknown>> } = {}) {
@@ -160,28 +161,26 @@ test("isolate --test: rules first, then the full self-test; either failing fails
   assert.deepEqual(await isolateTest(async () => ok, async () => ({ ok: false, problems: ["check arp_table failed"] })), { ok: false, problems: ["self-test: check arp_table failed"] });
 });
 
-test("cache purge removes each mirror's Docker volume (the mirrors package's plan) and restarts what may run; no host dir is touched", async () => {
-  const pinned = mirrorCatalog().map((m) => ({ ...m, image: { ...m.image, digest: `sha256:${"d".repeat(64)}` } }));
-  // A mirror never started: stop/rm say "No such container", which is fine.
-  const exec = fakeExec((c) => (c.args[2] === "stop" || c.args[2] === "rm" ? { code: 1, stderr: "Error: No such container: x" } : undefined));
-  assert.deepEqual(await cachePurge(new Docker(exec), pinned, mirrorOptions("gvisor", 7.1)), []);
+test("cache purge is the locked purgeAll (#27): it wipes and restarts through the MirrorManager, and refuses while another process holds the mirrors lock", async () => {
+  const exec = fakeExec((c) => (c.args[2] === "stop" || (c.args[2] === "rm" && c.args[3] === "-f") ? { code: 1, stderr: "Error: No such container: x" } : undefined));
+  const lockFs = memLockFs();
+  const files = new Map<string, string>();
+  const mm = new MirrorManager({
+    exec, docker: new Docker(exec), log: quietLog(), options: mirrorOptions("gvisor", 7.1), dockerDataDir: "/var/lib/sdrr/docker",
+    rulesOk: async () => ({ ok: true, problems: [] }), net: DEFAULT_NETWORK,
+    files: { read: (p) => files.get(p) ?? null, write: (p, c) => { files.set(p, c); } },
+    lock: new MirrorLock({ fs: lockFs, path: "/run/sdrr/mirrors.lock", what: "sdrr cache purge", log: quietLog(), pid: 555, sleep: async () => {} }), lockWaitMs: 0,
+  }, mirrorCatalog(DEFAULT_NETWORK));
+  assert.deepEqual(await cachePurge(mm), { purged: true, failed: [] });
   const calls = exec.calls.map((c) => c.args.slice(2));
   assert.ok(exec.calls.every((c) => c.cmd === "docker"), "only the rack engine: no rm of /var/lib/sdrr/mirrors/<name>");
-  for (const m of pinned) assert.ok(calls.some((a) => a.join(" ") === `volume rm -f ${volumeName(m)}`), m.name);
-  // Every volume gone before any start; only runnable mirrors start (dns, npm, pypi here: apt/cache are off).
-  const firstRun = calls.findIndex((a) => a[0] === "run");
-  assert.ok(calls.findLastIndex((a) => a[0] === "volume") < firstRun);
-  assert.deepEqual(calls.filter((a) => a[0] === "run").map((a) => a[a.indexOf("--name") + 1]), ["sdrr-mirror-dns", "sdrr-mirror-npm", "sdrr-mirror-pypi"]);
-  // Failures are reported per mirror (negative cases).
-  const busy = fakeExec((c) => (c.args[2] === "volume" && c.args.at(-1) === "sdrr-mirror-npm-data" ? { code: 1, stderr: "volume is in use" } : undefined));
-  assert.deepEqual(await cachePurge(new Docker(busy), pinned, mirrorOptions("gvisor", 7.1)), ["npm: rm-volume failed: volume is in use"]);
-  const noStart = fakeExec((c) => (c.args[2] === "run" && c.args.includes("sdrr-mirror-pypi") ? { code: 125, stderr: "boom" } : undefined));
-  assert.deepEqual(await cachePurge(new Docker(noStart), pinned, mirrorOptions("gvisor", 7.1)), ["pypi: start failed: boom"]);
-  // A plan that can't be built (runc) runs nothing.
-  const none = fakeExec();
-  const e = await cachePurge(new Docker(none), pinned, (m) => ({ ...mirrorOptions("gvisor", 7.1)(m), runtime: "runc" }));
-  assert.match(e[0]!, /purge plan: .*never allowed/);
-  assert.equal(none.calls.length, 0);
+  for (const m of mirrorCatalog(DEFAULT_NETWORK)) assert.ok(calls.some((a) => a.join(" ") === `volume rm -f ${volumeName(m)}`), m.name);
+  assert.ok(calls.filter((a) => a[0] === "run").every((a) => /^sdrr\.spec=[0-9a-f]{64}$/.test(a[a.indexOf("--label") + 1]!)), "every restart carries its spec label");
+  await new MirrorLock({ fs: lockFs, path: "/run/sdrr/mirrors.lock", what: "the agent", log: quietLog(), pid: 556 }).acquire(0);
+  const n = exec.calls.length;
+  const refused = await cachePurge(mm);
+  assert.match(refused.purged ? "" : refused.why, /^mirrors are locked by the agent \(pid 556/);
+  assert.equal(exec.calls.length, n, "nothing ran");
 });
 
 test("remove: revokes with the broker, stops the agent, undoes the manifest; an unreachable broker doesn't stop the cleanup", () => withTmp(async (root) => {

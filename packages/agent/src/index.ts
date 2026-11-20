@@ -17,6 +17,7 @@
  *   spool.ts      redacted _diag spool and background upload
  *   images.ts     digest-pinned images, background pulls, runner deadline
  *   mirrors.ts    jobs' registry overrides; the mirror quota watchdog
+ *   mirror-lock.ts the cross-process lock around every mirror start, quota round and purge (#27)
  *   registry.ts  leftovers sweep and signal cleanup
  *   hostfacts.ts  host network facts and controls for the self-test
  *   config.ts     agent.json and machine.key, strictly validated
@@ -40,6 +41,7 @@ export * from "./hostfacts.ts";
 export * from "./images.ts";
 export * from "./job.ts";
 export * from "./mirrors.ts";
+export * from "./mirror-lock.ts";
 export * from "./ops.ts";
 export * from "./redact.ts";
 export * from "./safe-read.ts";
