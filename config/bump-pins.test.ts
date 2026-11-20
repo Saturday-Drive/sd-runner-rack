@@ -91,6 +91,39 @@ test("parseDigests: malformed, partial, unknown and duplicate sets are refused (
   }
 });
 
+test("parseDigests: only an unpinned image may be missing (its leg may fail alone); every pinned one must be there (negative cases)", () => {
+  const { wp: _w, ...noWp } = JSON.parse(outputs(NEW)) as Record<string, string>;
+  const ok = parseDigests(JSON.stringify(noWp), ["sdrr-wp"]);
+  assert.ok(ok.ok && !("sdrr-wp" in ok.value) && ok.value["sdrr-php"] === NEW["sdrr-php"], ok.ok ? "" : ok.error);
+  const empty = parseDigests(JSON.stringify({ ...noWp, wp: "" }), ["sdrr-wp"]);
+  assert.ok(empty.ok, "an empty output (the wp leg failed) is the same as missing");
+  // Without saying wp is unpinned (it was pinned by then), a missing wp refuses the set.
+  const pinned = parseDigests(JSON.stringify(noWp));
+  assert.ok(!pinned.ok && /partial set, missing wp/.test(pinned.error), pinned.ok ? "accepted" : pinned.error);
+  // Unpinned wp never excuses a missing pinned image.
+  const { php: _p, ...noPhp } = JSON.parse(outputs(NEW)) as Record<string, string>;
+  const php = parseDigests(JSON.stringify(noPhp), ["sdrr-wp"]);
+  assert.ok(!php.ok && /partial set, missing php/.test(php.error), php.ok ? "accepted" : php.error);
+  // A present unpinned digest is still checked.
+  const bad = parseDigests(JSON.stringify({ ...noWp, wp: "sha256:short" }), ["sdrr-wp"]);
+  assert.ok(!bad.ok && /wp is not sha256/.test(bad.error));
+});
+
+test("CLI: a publish run whose wp leg failed still pins the others (wp unpinned), and lists no wp digest", async () => {
+  const dir = tempRoot();
+  try {
+    const { wp: _w, ...noWp } = JSON.parse(outputs(NEW)) as Record<string, string>;
+    writeFileSync(join(dir, "digests.json"), JSON.stringify({ ...noWp, wp: "" }));
+    const out: string[] = [], err: string[] = [];
+    const io = { out: (s: string) => { out.push(s); }, err: (s: string) => { err.push(s); } };
+    const args = ["digests", "--digests", join(dir, "digests.json"), "--run-url", RUN_URL, "--sha", SHA, "--body", join(dir, "body.md")];
+    assert.equal(await main(args, io, dir), 0, err.join(""));
+    assert.deepEqual(out, ["changed\n"]);
+    assert.doesNotMatch(readFileSync(join(dir, "body.md"), "utf8"), /sdrr-wp/);
+    assert.equal(parseFlavorContract(readFileSync(join(dir, PIN_FILES.flavors), "utf8")).flavors.find((f) => f.name === "wp")?.digest, null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("planBump: the digests already pinned are a no-op", async () => {
   const r = await planBump(TEXTS, INPUTS, currentDigests());
   assert.ok(r.ok, r.ok ? "" : r.error);

@@ -64,9 +64,14 @@ export function mariadbCnfProblems(text: string): string[] {
     ["innodb_flush_log_at_trx_commit", "2"], ["innodb_doublewrite", "OFF"], ["local_infile", "OFF"],
   ];
   for (const [k, v] of need) if (opts.get(k) !== v) p.push(`${k} must be ${v === "" ? "set" : v}`);
-  for (const k of ["port", "bind_address", "networking", "log_bin", "datadir", "socket", "tmpdir", "user", "plugin_load", "plugin_load_add"]) {
-    if (opts.has(k)) p.push(`${k} must not be set here (wp-db passes the per-job paths; no network, no binlog, no plugins)`);
-  }
+  // An allowlist, not a denylist: any other option (a port, a bind address,
+  // a binlog, a data or log directory that could sit on tmpfs, an init file,
+  // a plugin) is refused. wp-db passes the per-job paths on the command line.
+  const allowed = new Set([
+    ...need.map(([k]) => k), "skip_name_resolve", "innodb_log_file_size", "innodb_buffer_pool_size", "performance_schema",
+    "character_set_server", "collation_server", "max_allowed_packet",
+  ]);
+  for (const k of opts.keys()) if (!allowed.has(k)) p.push(`${k} is not an allowed option here (allowlist in wp-flavor.test.ts)`);
   return p;
 }
 
@@ -107,15 +112,20 @@ test("mariadb.cnf checker catches each problem (negative cases)", () => {
   const good = read("images/wp/mariadb.cnf");
   const cases: Array<[string, RegExp]> = [
     [good.replace(/^skip-networking$/m, ""), /skip_networking must be set/],
-    [`${good}port = 3306\n`, /port must not be set/],
-    [`${good}bind-address = 0.0.0.0\n`, /bind_address must not be set/],
-    [`${good}log-bin = mysql-bin\n`, /log_bin must not be set/],
-    [`${good}tmpdir = /dev/shm\n`, /tmpdir must not be set/],
-    [`${good}datadir = /dev/shm/db\n`, /datadir must not be set/],
+    [`${good}port = 3306\n`, /port is not an allowed option/],
+    [`${good}bind-address = 0.0.0.0\n`, /bind_address is not an allowed option/],
+    [`${good}extra-port = 3307\n`, /extra_port is not an allowed option/],
+    [`${good}log-bin = mysql-bin\n`, /log_bin is not an allowed option/],
+    [`${good}tmpdir = /dev/shm\n`, /tmpdir is not an allowed option/],
+    [`${good}datadir = /dev/shm/db\n`, /datadir is not an allowed option/],
+    [`${good}innodb_data_home_dir = /dev/shm\n`, /innodb_data_home_dir is not an allowed option/],
+    [`${good}innodb_log_group_home_dir = /dev/shm\n`, /innodb_log_group_home_dir is not an allowed option/],
+    [`${good}aria_log_dir_path = /dev/shm\n`, /aria_log_dir_path is not an allowed option/],
+    [`${good}init_file = /tmp/x.sql\n`, /init_file is not an allowed option/],
     [good.replace(/^innodb_doublewrite = OFF$/m, "innodb_doublewrite = ON"), /innodb_doublewrite must be OFF/],
     [good.replace(/^skip-log-bin$/m, ""), /skip_log_bin must be set/],
     [`${good}[client]\nuser = root\n`, /only a \[mysqld\] section/],
-    [`${good}plugin-load-add = auth_ed25519\n`, /plugin_load_add must not be set/],
+    [`${good}plugin-load-add = auth_ed25519\n`, /plugin_load_add is not an allowed option/],
   ];
   for (const [text, want] of cases) assert.ok(mariadbCnfProblems(text).some((x) => want.test(x)), String(want));
 });

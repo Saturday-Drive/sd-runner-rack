@@ -99,8 +99,11 @@ const no = <T>(error: string): Result<T> => ({ ok: false, error });
 /**
  * The publish job's outputs, checked: exactly one well-formed, distinct
  * digest per published image. Anything else is refused (fail closed).
+ * `unpinned` names the images with no pin yet (a new flavor): only those may
+ * be missing (their publish leg may fail without blocking the others,
+ * images.yml); the result then lacks them. Every pinned image must be there.
  */
-export function parseDigests(text: string): Result<Digests> {
+export function parseDigests(text: string, unpinned: readonly PublishedImage[] = []): Result<Digests> {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch { return no("digests: invalid JSON"); }
   if (!isObj(raw)) return no("digests: must be a JSON object of <image key>: <digest>");
@@ -108,15 +111,17 @@ export function parseDigests(text: string): Result<Digests> {
   const unknown = Object.keys(raw).filter((k) => !byKey.has(k));
   if (unknown.length) return no(`digests: unknown image ${unknown.map((k) => JSON.stringify(k.slice(0, 40))).join(", ")} (the publish job builds only ${[...byKey.keys()].join(", ")})`);
   // An empty output is how a failed or lost matrix leg looks: same as missing.
-  const missing = [...byKey.keys()].filter((k) => raw[k] === undefined || raw[k] === "");
-  if (missing.length) return no(`digests: partial set, missing ${missing.join(", ")}: every image must be published and signed before any pin moves`);
+  const absent = (v: unknown) => v === undefined || v === "";
+  const missing = [...byKey].filter(([k, i]) => absent(raw[k]) && !unpinned.includes(i)).map(([k]) => k);
+  if (missing.length) return no(`digests: partial set, missing ${missing.join(", ")}: every pinned image must be published and signed before any pin moves`);
   const out: Partial<Digests> = {};
   for (const [k, image] of byKey) {
     const v = raw[k];
+    if (absent(v) && unpinned.includes(image)) continue;
     if (typeof v !== "string" || !DIGEST.test(v)) return no(`digests: ${k} is not sha256:<64 hex> (got ${JSON.stringify(String(v).slice(0, 80))})`);
     out[image] = v;
   }
-  if (new Set(Object.values(out)).size !== PUBLISHED_IMAGES.length) return no("digests: two images have the same digest (a pasting or output mix-up): refusing");
+  if (new Set(Object.values(out)).size !== Object.keys(out).length) return no("digests: two images have the same digest (a pasting or output mix-up): refusing");
   return { ok: true, value: out as Digests };
 }
 
@@ -190,7 +195,8 @@ export async function planBump(texts: PinTexts, inputs: { dockerfile: string; wr
   if (JSON.stringify(inDoc) !== JSON.stringify(curRefs)) return no("docs/MANUAL-CHECKLIST.md 6.3's cosign loop doesn't name the current pins: fix it first");
 
   const rows: Row[] = PUBLISHED_IMAGES.filter((i) => cur.value[i] !== null && cur.value[i] !== digests[i]).map((i) => ({ image: i, from: cur.value[i]!, to: digests[i] }));
-  const unpinned = PUBLISHED_IMAGES.filter((i) => cur.value[i] === null).map((i) => ({ image: i, digest: digests[i] }));
+  // An unpinned image whose leg didn't publish (no digest) is simply not listed.
+  const unpinned = PUBLISHED_IMAGES.filter((i) => cur.value[i] === null && typeof digests[i] === "string").map((i) => ({ image: i, digest: digests[i] }));
   const runner = { from: flavors.pinnedRunnerVersion, to: flavors.runnerVersion };
   if (!rows.length && runner.from === runner.to) return { ok: true, value: { changed: false, texts, rows, runner, rack: null, unpinned } };
   // A new runner can only arrive in new images: same digests with a runner bump is a contradiction.
@@ -312,10 +318,14 @@ export async function main(argv: string[], io: { out: (s: string) => void; err: 
   if (!SHA.test(opt["--sha"])) return refuse("--sha must be a 40-hex commit SHA");
   let digestsText: string;
   try { digestsText = readFileSync(opt["--digests"], "utf8"); } catch { return refuse(`can't read ${opt["--digests"]}`); }
-  const digests = parseDigests(digestsText);
-  if (!digests.ok) return refuse(digests.error);
   const read = (p: string) => readFileSync(join(root, p), "utf8");
   const texts = Object.fromEntries(Object.entries(PIN_FILES).map(([k, p]) => [k, read(p)])) as PinTexts;
+  // Only a flavor with no pin today may lack a digest (its leg may fail alone).
+  let unpinned: PublishedImage[];
+  try { unpinned = parseFlavorContract(texts.flavors).flavors.filter((f) => f.digest === null).map((f) => f.image as PublishedImage); } catch (e) { return refuse((e as Error).message); }
+  if (unpinned.includes("sdrr-base")) return refuse("sdrr-base has no digest pinned: pin it by hand first (MANUAL-CHECKLIST 6.3)");
+  const digests = parseDigests(digestsText, unpinned);
+  if (!digests.ok) return refuse(digests.error);
   const plan = await planBump(texts, { dockerfile: read(INPUT_FILES.dockerfile), wrangler: read(INPUT_FILES.wrangler) }, digests.value);
   if (!plan.ok) return refuse(plan.error);
   if (!plan.value.changed) { io.out("no change\n"); io.err("bump-pins: every pin already matches the published digests.\n"); return 0; }

@@ -27,7 +27,7 @@
 # with the job's container.
 #
 # Test hooks (images/test-wp-db.sh uses fakes): SDRR_MARIADBD, SDRR_MARIADB,
-# SDRR_MARIADB_INSTALL_DB, SDRR_WP_DB_CNF. None of them can loosen a check.
+# SDRR_MARIADB_INSTALL_DB, SDRR_WP_DB_CNF. They are test seams, not a\n# boundary: a job controls its own environment (and could run its own\n# mariadbd) anyway. The tmpfs and root refusals don't read them.
 set -euo pipefail
 shopt -s inherit_errexit
 

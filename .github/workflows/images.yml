@@ -68,21 +68,13 @@ jobs:
 
       - name: Build the flavors (verifies every download during the build)
         run: |
-          for t in base node php wp; do
+          for t in base node php; do
             docker build -f images/flavors.Dockerfile --target "$t" -t "sdrr-flavor/$t:dev" images
           done
           docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' 'sdrr-flavor/*' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Run the flavors as jobs would (read-only, no caps, no network)
         run: bash images/test-flavors-runtime.sh sdrr-flavor/
-
-      # A real WP_UnitTestCase run against each baked WordPress and its
-      # pre-installed database, as a job would: read-only root, no caps, no
-      # network. PHPUnit and the PHPUnit Polyfills are fetched on this hosted
-      # runner first, each pinned by SHA-256 in the script (test-only, never
-      # baked into an image).
-      - name: WordPress integration smoke test (wp flavor)
-        run: bash images/test-wp-smoke.sh sdrr-flavor/wp:dev
 
       - name: Build our mirror images, pull the pinned third-party ones by digest
         run: |
@@ -96,12 +88,53 @@ jobs:
           npm ci --ignore-scripts
           npm test -w @sdrr/mirrors
 
+  # The wp flavor in its own job, so a wp failure (a codeload tarball whose
+  # bytes changed, a smoke-test download) can't hold back the security
+  # rebuilds of the flavors the rack runs: publish waits for it but only the
+  # wp leg depends on its result.
+  test-wp:
+    name: build and test the wp flavor
+    if: github.event.schedule != '41 5 * * *'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the wp flavor (verifies every download, WordPress included)
+        run: |
+          for t in base node php wp; do
+            docker build -f images/flavors.Dockerfile --target "$t" -t "sdrr-flavor/$t:dev" images
+          done
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' 'sdrr-flavor/wp' | tee -a "$GITHUB_STEP_SUMMARY"
+          docker history --format '{{.Size}}\t{{.CreatedBy}}' sdrr-flavor/wp:dev | head -14 | cut -c1-120
+
+      - name: Run it as jobs would (read-only, no caps, no network)
+        run: bash images/test-flavors-runtime.sh sdrr-flavor/
+
+      # A real WP_UnitTestCase run against each baked WordPress and its
+      # pre-installed database, as a job would: read-only root, no caps, no
+      # network. PHPUnit and the PHPUnit Polyfills are fetched on this hosted
+      # runner first, each pinned by SHA-256 in the script (test-only, never
+      # baked into an image).
+      - name: WordPress integration smoke test (wp flavor)
+        run: bash images/test-wp-smoke.sh sdrr-flavor/wp:dev
+
   publish:
     name: publish and sign
-    needs: test
+    # Every leg needs `test`. Only the wp leg needs `test-wp`: it refuses to
+    # build unless test-wp passed, and that leg alone may fail without failing
+    # the job (continue-on-error). Its digest output is then empty, which
+    # config/bump-pins.ts accepts ONLY for a flavor that has no pin yet; once
+    # sdrr-wp is pinned, a missing wp digest refuses the whole pin PR, like any
+    # other image (fail closed).
+    needs: [test, test-wp]
     if: >-
       github.ref == 'refs/heads/main' &&
+      !cancelled() && needs.test.result == 'success' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.schedule == '17 4 * * 1')
+    continue-on-error: ${{ matrix.key == 'wp' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -130,6 +163,12 @@ jobs:
           - { name: sdrr-apt-cacher-ng, key: apt_cacher_ng, file: images/mirrors/apt-cacher-ng.Dockerfile, target: "", context: images/mirrors }
           - { name: sdrr-verdaccio, key: verdaccio, file: images/mirrors/verdaccio.Dockerfile, target: "", context: images/mirrors }
     steps:
+      - name: The wp leg runs only after test-wp passed
+        if: matrix.key == 'wp'
+        env:
+          RESULT: ${{ needs.test-wp.result }}
+        run: '[ "$RESULT" = success ] || { echo "::error::test-wp is $RESULT: not publishing sdrr-wp"; exit 1; }'
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

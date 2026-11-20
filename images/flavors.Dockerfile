@@ -296,8 +296,13 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends mariadb-server-core mariadb-client-core; \
     rm -rf /var/lib/apt/lists/*; \
-    v="$(dpkg-query -W -f='${Version}' mariadb-server-core)"; \
-    echo "$v" | grep -qE '^1:10\.11\.[0-9]+-0ubuntu0\.24\.04\.[0-9]+$' || { echo "mariadb-server-core $v is not Ubuntu 24.04's"; exit 1; }; \
+    for p in mariadb-server-core mariadb-client-core mariadb-common libmariadb3; do \
+      v="$(dpkg-query -W -f='${Version}' "$p")"; \
+      echo "$v" | grep -qE '^1:10\.11\.[0-9]+-0ubuntu0\.24\.04\.[0-9]+$' || { echo "$p $v is not Ubuntu 24.04's"; exit 1; }; \
+    done; \
+    # And nothing but PHP carries a PHP PPA build (those versions say deb.sury.org).
+    others="$(dpkg-query -W -f='${Package} ${Version}\n' | grep -F deb.sury.org | grep -vE '^php' || true)"; \
+    [ -z "$others" ] || { echo "non-PHP packages from the PHP PPA: $others"; exit 1; }; \
     install -d -m 0755 /opt/wp; \
     dpkg-query -W -f='${Package}\t${Version}\n' mariadb-server-core mariadb-client-core mariadb-common libmariadb3 > /opt/wp/packages.txt
 COPY --from=fetch-wp /out/wordpress/ /opt/wp/
