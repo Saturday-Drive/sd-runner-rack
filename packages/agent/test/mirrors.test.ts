@@ -8,11 +8,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PATHS } from "@sdrr/shared";
 import { containerArgsProblems, jobContainerArgs, registryEnvProblem } from "@sdrr/isolation";
-import { AGENT_ENFORCED_QUOTAS, JOB_ENV, mirrorCatalog, notRunnable, purgePlan, volumeName, type MirrorSpec } from "@sdrr/mirrors";
+import { AGENT_ENFORCED_QUOTAS, DEFAULT_NETWORK, JOB_ENV, mirrorCatalog, mirrorRunArgs, notRunnable, purgePlan, renderConfig, volumeName, type MirrorSpec } from "@sdrr/mirrors";
 import { Agent, type AgentDeps } from "../src/agent.ts";
 import { Docker } from "../src/docker.ts";
-import { ENFORCED_BY_AGENT, MirrorManager, QUOTA_POLL_MS, SMALL_TIER_MIRRORS, checkQuota, measureVolume, mirrorOptions, type MirrorDeps } from "../src/mirrors.ts";
-import { TEST_VERSIONS, dockerCalls, fakeExec, quietLog, type Call } from "./helpers.ts";
+import { ENFORCED_BY_AGENT, MirrorManager, QUOTA_POLL_MS, SMALL_TIER_MIRRORS, checkQuota, measureVolume, mirrorOptions, mirrorSpecHash, realMirrorFiles, type MirrorDeps, type MirrorFiles } from "../src/mirrors.ts";
+import { TEST_VERSIONS, dockerCalls, fakeExec, quietLog, withTmp, type Call } from "./helpers.ts";
+import { readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 
 const GiB = 2 ** 30;
 const DATA = PATHS.dockerDataDir;
@@ -21,6 +23,12 @@ const catalog = () => mirrorCatalog().map(pin);
 const npm = () => catalog().find((m) => m.name === "npm")!;
 
 interface Knobs {
+  /** Pinned images present (default: all mirror images). */
+  images?: string[];
+  /** Mirror containers already running: name -> sdrr.spec label. */
+  running?: Record<string, string>;
+  /** Mirror config files already on disk (path -> content). */
+  files?: Record<string, string>;
   /** ALLOCATED bytes (`du -B1`) per volume name. */
   used?: Record<string, number>;
   /** Apparent bytes (`du -b`) per volume name: what the old, wrong measurement saw. Default: = used. */
@@ -33,8 +41,26 @@ interface Knobs {
   rules?: () => Promise<{ ok: boolean; problems: string[] }>;
 }
 
+
+/** In-memory MirrorFiles: what ensure() wrote, and a switch to make writes fail. */
+function memFiles(seed: Record<string, string> = {}) {
+  const store = new Map(Object.entries(seed));
+  const writes: string[] = [];
+  let failWrites = false;
+  const f: MirrorFiles & { store: Map<string, string>; writes: string[]; failWrites(on: boolean): void } = {
+    store, writes,
+    read: (p) => store.get(p) ?? null,
+    write: (p, c) => { if (failWrites) throw new Error("EROFS: read-only file system"); writes.push(p); store.set(p, c); },
+    failWrites: (on) => { failWrites = on; },
+  };
+  return f;
+}
 /** A fake rack engine + du. Volumes live where the rack engine keeps them. */
 function fakeEngine(k: Knobs = {}) {
+  /** Pinned images present locally (default: every mirror image, as after enroll). */
+  const images = new Set(k.images ?? mirrorCatalog().filter((m) => m.image.digest).map((m) => `${m.image.ref.replace(/:[^/]*$/, "")}@${m.image.digest}`));
+  /** Running mirror containers: name -> their sdrr.spec label. */
+  const running = new Map<string, string>(Object.entries(k.running ?? {}));
   const exec = fakeExec((c) => {
     const f = k.fail?.(c);
     if (f) return f;
@@ -49,14 +75,32 @@ function fakeEngine(k: Knobs = {}) {
     if (c.cmd === "docker") {
       const a = c.args.slice(2);
       if (a[0] === "volume" && a[1] === "inspect") return { stdout: `${DATA}/volumes/${a.at(-1)}/_data\n` };
+      // Mirror containers and images (#25): a tiny stateful engine.
+      if (a[0] === "image" && a[1] === "inspect") {
+        const ref = a.at(-1)!;
+        return images.has(ref) ? { stdout: JSON.stringify([ref]) } : { code: 1, stderr: `Error: No such image: ${ref}` };
+      }
+      if (a[0] === "pull") { images.add(a.at(-1)!); return {}; }
+      if (a[0] === "container" && a[1] === "inspect" && a[3]!.includes("sdrr.spec")) {
+        const label = running.get(a.at(-1)!);
+        return label === undefined ? { code: 1, stderr: "Error: No such container" } : { stdout: `true ${label}\n` };
+      }
+      if (a[0] === "rm" && a[1] === "-f") { running.delete(a[2]!); return {}; }
+      if (a[0] === "run") {
+        const name = a[a.indexOf("--name") + 1]!;
+        const label = a[a.indexOf("--label") + 1]?.replace(/^sdrr\.spec=/, "") ?? "";
+        running.set(name, label);
+        return { stdout: "cid\n" };
+      }
     }
     return undefined;
   });
   const log = quietLog();
   const rulesChecks: number[] = [];
   const rulesOk = async () => { rulesChecks.push(1); return k.rules ? await k.rules() : { ok: true, problems: [] }; };
-  const d: MirrorDeps = { exec, docker: new Docker(exec), log, options: mirrorOptions("gvisor", 7.1), dockerDataDir: DATA, rulesOk };
-  return { exec, d, log, rulesChecks };
+  const files = memFiles(k.files);
+  const d: MirrorDeps = { exec, docker: new Docker(exec), log, options: mirrorOptions("gvisor", 7.1), dockerDataDir: DATA, rulesOk, net: DEFAULT_NETWORK, files };
+  return { exec, d, log, rulesChecks, files, images, running };
 }
 
 // ---------------------------------------------------------------- the catalog declaration is real
@@ -374,3 +418,200 @@ test("a package mirror left running on a machine that is now small is stopped by
   await new MirrorManager({ ...std.d, options: mirrorOptions("gvisor", 7.1) }, mirrorCatalog()).checkQuotas();
   assert.ok(!std.log.lines.some((l) => /turned off on this machine/.test(l)));
 });
+
+// ---------------------------------------------------------------- ensure(): mirrors exist and run (issue #25)
+
+const OPTS = mirrorOptions("gvisor", 7.1);
+const specOf = (name: string) => mirrorCatalog().find((m) => m.name === name)!;
+const runnableNames = (opts = OPTS) =>
+  mirrorCatalog().filter((m) => notRunnable(m, opts(m).enabled ?? m.enabledByDefault) === null).map((m) => m.name);
+const runCalls = (calls: Call[]) => dockerCalls(calls).filter((a) => a[0] === "run");
+const runOf = (calls: Call[], name: string) => runCalls(calls).find((a) => a.includes(`sdrr-mirror-${name}`));
+const ranNames = (calls: Call[]) => runCalls(calls).map((a) => a[a.indexOf("--name") + 1]!.replace("sdrr-mirror-", ""));
+const confPath = (name: string) => OPTS(specOf(name)).configHostPath;
+/** A manager whose first quota round has run (as on a machine up for a while). */
+async function settled(d: MirrorDeps) { const mm = new MirrorManager(d, mirrorCatalog()); await mm.checkQuotas(); return mm; }
+
+test("ensure on a fresh machine: writes each runnable mirror's config, then starts it with its spec label; the DNS cache always", async () => {
+  const { d, exec, files } = fakeEngine();
+  const mm = await settled(d);
+  assert.deepEqual(await mm.ensure(), []);
+  const names = runnableNames();
+  assert.ok(names.includes("dns"));
+  assert.deepEqual(ranNames(exec.calls).sort(), [...names].sort(), "exactly the runnable mirrors start");
+  for (const name of names) {
+    const m = specOf(name);
+    const config = renderConfig(m, DEFAULT_NETWORK, mirrorCatalog());
+    assert.equal(files.store.get(confPath(name)), config, `${name}: generated config written`);
+    const run = runOf(exec.calls, name)!;
+    assert.ok(run.includes(`type=bind,src=${confPath(name)},dst=${m.configPath},readonly`), `${name} mounts the file just written`);
+    assert.ok(run.includes("runsc") && !run.includes("runc"), "the rack runtime, never runc");
+    // The label is the hash of exactly the hardened args (what mirrorRunArgs builds) and the config.
+    assert.equal(run[run.indexOf("--label") + 1], `sdrr.spec=${mirrorSpecHash(mirrorRunArgs(m, OPTS(m)), config)}`);
+    assert.deepEqual(run.filter((x, i) => !(x === "--label" || run[i - 1] === "--label")), mirrorRunArgs(m, OPTS(m)), `${name}: the hardened args, unchanged`);
+  }
+  assert.ok(mirrorCatalog().filter((m) => !names.includes(m.name)).every((m) => !files.store.has(confPath(m.name))), "nothing written for mirrors that may not run");
+});
+
+test("a running mirror is kept only on its exact spec: an image pin bump, a hardening change or a new config recreates it (volume kept)", async () => {
+  const eng = fakeEngine();
+  const mm = await settled(eng.d);
+  await mm.ensure();
+  const first = runCalls(eng.exec.calls).length;
+  assert.deepEqual(await mm.ensure(), []);
+  assert.equal(runCalls(eng.exec.calls).length, first, "same spec, running: nothing restarted");
+  // An older agent's container: same name, another spec (e.g. the old Unbound digest, or no --oom-score-adj).
+  eng.running.set("sdrr-mirror-dns", "0".repeat(64));
+  assert.deepEqual(await mm.ensure(), []);
+  assert.equal(runCalls(eng.exec.calls).length, first + 1);
+  assert.ok(runOf(eng.exec.calls.slice(-3), "dns"), "the DNS cache recreated on the current spec");
+  // A container without any label (started before this change, or by hand).
+  eng.running.set("sdrr-mirror-dns", "<no value>");
+  await mm.ensure();
+  assert.equal(runCalls(eng.exec.calls).length, first + 2);
+  // The config on disk changed (someone edited it): rewritten, recreated.
+  eng.files.store.set(confPath("dns"), "# edited\n");
+  await mm.ensure();
+  assert.equal(eng.files.store.get(confPath("dns")), renderConfig(specOf("dns"), DEFAULT_NETWORK, mirrorCatalog()));
+  assert.equal(runCalls(eng.exec.calls).length, first + 2, "the config is part of the spec: same content again, nothing to do");
+  assert.ok(!dockerCalls(eng.exec.calls).some((a) => a[0] === "volume" && a[1] === "rm"), "cache volumes are never removed by ensure");
+  assert.ok(!dockerCalls(eng.exec.calls).some((a) => a[0] === "rm" && !String(a.at(-1)).startsWith("sdrr-mirror-")), "only mirror containers are ever removed");
+});
+
+test("a missing mirror image is pulled in the background, never inside preflight; the DNS cache stays a problem until it's there", async () => {
+  const eng = fakeEngine({ images: [] });
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const pull = eng.d.docker.pull.bind(eng.d.docker);
+  eng.d.docker.pull = async (ref, t) => { await gate; return pull(ref, t); };
+  const mm = await settled(eng.d);
+  const p = await mm.ensure(); // returns while the pulls are still blocked
+  assert.ok(p.some((x) => /^the rack DNS cache isn't running: its image is being pulled in the background/.test(x)), p.join("\n"));
+  assert.ok(mm.pulling.size >= 1);
+  assert.deepEqual(runCalls(eng.exec.calls), [], "nothing runs without its image");
+  assert.equal(mm.jobEnv().NPM_CONFIG_REGISTRY, "https://registry.npmjs.org/", "npm not up: jobs go upstream");
+  await mm.ensure();
+  assert.equal(mm.pulling.size, runnableNames().length, "one pull per image, never twice");
+  release();
+  while (mm.pulling.size) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(await mm.ensure(), []);
+  assert.ok(runOf(eng.exec.calls, "dns"));
+  // pullNow (enroll, isolate --test): pulled first, then started, in one call.
+  const now = fakeEngine({ images: [] });
+  assert.deepEqual(await new MirrorManager(now.d, mirrorCatalog()).ensure({ pullNow: true, only: new Set(["dns"]) }), []);
+  assert.deepEqual(ranNames(now.exec.calls), ["dns"], "only the DNS cache");
+  assert.ok(dockerCalls(now.exec.calls).some((a) => a[0] === "pull"));
+  const failing = fakeEngine({ images: [], fail: (c) => (c.cmd === "docker" && c.args.includes("pull") ? { code: 1, stderr: "manifest unknown" } : undefined) });
+  const pf = await new MirrorManager(failing.d, mirrorCatalog()).ensure({ pullNow: true, only: new Set(["dns"]) });
+  assert.ok(pf.some((x) => /couldn't pull its image .*manifest unknown/.test(x)), pf.join("\n"));
+});
+
+test("after a restart, no quota-evicted mirror starts before the first quota round (its stop lived in memory); the DNS cache does", async () => {
+  const eng = fakeEngine();
+  const mm = new MirrorManager(eng.d, mirrorCatalog());
+  assert.deepEqual(await mm.ensure(), []);
+  const agentEvicted = mirrorCatalog().filter((m) => m.eviction === "agent" && runnableNames().includes(m.name)).map((m) => m.name);
+  assert.ok(agentEvicted.length >= 1);
+  for (const n of agentEvicted) {
+    assert.equal(runOf(eng.exec.calls, n), undefined, `${n} waits for the first quota round`);
+    assert.equal(mm.isUp(specOf(n)), false, `${n} isn't up: jobs go upstream`);
+  }
+  assert.ok(runOf(eng.exec.calls, "dns"));
+  // A round that finds npm over quota stops it: ensure then leaves it stopped.
+  const over = fakeEngine({ used: { [volumeName(npm())]: 1e15 }, fail: (c) => (c.cmd === "docker" && c.args.includes("volume") && c.args.includes("rm") ? { code: 1, stderr: "volume is in use" } : undefined) });
+  const mo = new MirrorManager(over.d, mirrorCatalog());
+  await mo.checkQuotas();
+  assert.ok(mo.stopped.has("npm"), "the round stopped it");
+  const before = over.exec.calls.length;
+  await mo.ensure();
+  // ensure's own runs carry the spec label (the purge's restart attempt, above, doesn't).
+  assert.ok(!runCalls(over.exec.calls.slice(before)).some((a) => a.includes("sdrr-mirror-npm")), "ensure doesn't bring a stopped mirror back");
+  assert.equal(mo.isUp(npm()), false);
+});
+
+test("ensure() and the quota watchdog never interleave (one chain): a quota round waits for an ensure in progress", async () => {
+  const eng = fakeEngine();
+  const order: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const raw = eng.d.docker.raw.bind(eng.d.docker);
+  eng.d.docker.raw = async (args, t, s) => {
+    if (args[0] === "run") { order.push("ensure:run"); await gate; }
+    if (args[0] === "volume" && args[1] === "inspect") order.push("quota:measure");
+    return raw(args, t, s);
+  };
+  const mm = await settled(eng.d);
+  order.length = 0;
+  eng.running.clear();
+  const e = mm.ensure();
+  await new Promise((r) => setImmediate(r));
+  const q = mm.checkQuotas();
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(order, ["ensure:run"], "the quota round hasn't started while ensure runs");
+  release();
+  await Promise.all([e, q]);
+  assert.ok(order.indexOf("quota:measure") > order.lastIndexOf("ensure:run"), order.join(","));
+});
+
+test("the DNS cache not starting stops jobs (fail closed); a package mirror not starting only sends jobs upstream, and is retried", async () => {
+  let failNpm = true;
+  const failRun = (name: string, on: () => boolean) => (c: Call) =>
+    (c.cmd === "docker" && c.args.includes("run") && c.args.includes(`sdrr-mirror-${name}`) && on() ? { code: 125, stderr: "Error response from daemon: boom" } : undefined);
+  const dns = fakeEngine({ fail: failRun("dns", () => true) });
+  const p = await (await settled(dns.d)).ensure();
+  assert.equal(p.length, 1);
+  assert.match(p[0]!, /^the rack DNS cache isn't running: couldn't start it: Error response from daemon: boom/);
+  const eng = fakeEngine({ fail: failRun("npm", () => failNpm) });
+  const mm = await settled(eng.d);
+  assert.deepEqual(await mm.ensure(), [], "npm failing is not a reason to stop jobs");
+  assert.match(mm.startFailed.get("npm") ?? "", /couldn't start it/);
+  assert.equal(mm.jobEnv().NPM_CONFIG_REGISTRY, "https://registry.npmjs.org/", "jobs go to the public registry meanwhile");
+  failNpm = false;
+  assert.deepEqual(await mm.ensure(), []);
+  assert.equal(mm.startFailed.has("npm"), false, "retried and up");
+  assert.equal(mm.jobEnv().NPM_CONFIG_REGISTRY, undefined);
+});
+
+test("ensure: an unwritable config, args the mirror checker refuses (runc), or a DNS cache that may not run here never start it", async () => {
+  const ro = fakeEngine();
+  ro.files.failWrites(true);
+  const p = await (await settled(ro.d)).ensure();
+  assert.ok(p.some((x) => /^the rack DNS cache isn't running: couldn't write its config .*EROFS/.test(x)), p.join("\n"));
+  assert.deepEqual(runCalls(ro.exec.calls), []);
+  const runc = fakeEngine();
+  const p2 = await (await settled({ ...runc.d, options: (m) => ({ ...OPTS(m), runtime: "runc" }) })).ensure();
+  assert.ok(p2.some((x) => /DNS cache isn't running: refused to start it: .*runc/.test(x)), p2.join("\n"));
+  assert.deepEqual(runCalls(runc.exec.calls), [], "plain runc is never started");
+  const off = fakeEngine();
+  const p3 = await (await settled({ ...off.d, options: (m) => ({ ...OPTS(m), enabled: m.name === "dns" ? false : undefined }) })).ensure();
+  assert.ok(p3.some((x) => /^the rack DNS cache may not run here/.test(x)), p3.join("\n"));
+});
+
+test("ensure on a small machine starts only the DNS cache; a mirror the quota watchdog stopped stays stopped", async () => {
+  const small = fakeEngine();
+  assert.deepEqual(await (await settled({ ...small.d, options: mirrorOptions("gvisor", 3.2) })).ensure(), []);
+  assert.deepEqual(ranNames(small.exec.calls), ["dns"]);
+  const q = fakeEngine();
+  const mm = await settled(q.d);
+  mm.stopped.set("npm", "over its quota and the purge failed");
+  await mm.ensure();
+  assert.equal(runOf(q.exec.calls, "npm"), undefined, "stays stopped until a purge");
+  assert.ok(runOf(q.exec.calls, "dns"));
+});
+
+test("realMirrorFiles: missing reads as null; writes are atomic and 0644 (the mirror's non-root uid reads it) even under the agent's UMask 0077", () => withTmp((dir) => {
+  const p = join(dir, "mirrors", "dns", "unbound.conf");
+  assert.equal(realMirrorFiles.read(p), null);
+  const old = process.umask(0o077);
+  try {
+    realMirrorFiles.write(p, "server:\n");
+    realMirrorFiles.write(p, "server:\n  verbosity: 0\n");
+  } finally { process.umask(old); }
+  assert.equal(realMirrorFiles.read(p), "server:\n  verbosity: 0\n");
+  assert.equal(statSync(p).mode & 0o777, 0o644);
+  assert.equal(statSync(join(dir, "mirrors", "dns")).mode & 0o777, 0o755);
+  assert.equal(statSync(join(dir, "mirrors")).mode & 0o777, 0o755);
+  assert.deepEqual(readdirSync(join(dir, "mirrors", "dns")), ["unbound.conf"], "no temp file left behind");
+  // A read error other than "missing" is not mistaken for "no config yet".
+  assert.throws(() => realMirrorFiles.read(dir), /EISDIR/);
+}));

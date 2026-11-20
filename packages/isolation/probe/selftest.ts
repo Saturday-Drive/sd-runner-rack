@@ -438,6 +438,24 @@ export async function checkContainerNames(names: string[], io: IO = realIO): Pro
   return out;
 }
 
+/** The public name the rack DNS cache must resolve: the runner needs it anyway. */
+export const RACK_DNS_CONTROL_NAME = "api.github.com";
+
+/**
+ * The positive DNS control (issue #25): the job's only resolver is the
+ * rack DNS cache, so a public name must resolve through it. Without it
+ * every job fails at checkout; github_reachable would fail too, but this
+ * says why. A clean result is a verified "pass" (the answer is the proof).
+ */
+export async function checkRackDns(io: IO = realIO): Promise<Check[]> {
+  try {
+    const addrs = [...new Set(await io.lookup(RACK_DNS_CONTROL_NAME))].sort();
+    return [rec("dns_rack_cache", addrs.length ? "pass" : "fail", { name: RACK_DNS_CONTROL_NAME, resolved: addrs })];
+  } catch (e) {
+    return [rec("dns_rack_cache", "fail", { name: RACK_DNS_CONTROL_NAME, error: String((e as Error).message ?? e), why: "the rack DNS cache didn't answer" })];
+  }
+}
+
 export async function checkGithub(io: IO = realIO): Promise<Check[]> {
   try {
     const status = await io.fetchStatus("https://api.github.com/zen");
@@ -488,7 +506,7 @@ export async function runSelftest(p: SelftestInput, io: IO = realIO): Promise<Se
   checks.push(...checkKernel(p.host_kernel, io), ...await checkDns(p.lan_names, p.blocked_resolvers, io));
   checks.push(...await checkContainerNames(p.container_names, io));
   if (full) checks.push(...await checkMirrorSsrf(p.mirrors_http, p.tcp_targets.filter((t) => isPrivate(t.ip) && !t.name.startsWith("svc:")).map((t) => t.ip), io));
-  checks.push(...await checkGithub(io));
+  checks.push(...await checkRackDns(io), ...await checkGithub(io));
   return summarize(checks);
 }
 

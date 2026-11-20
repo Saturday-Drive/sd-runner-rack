@@ -712,6 +712,18 @@ ps -eo args | grep -E 'runsc|containerd-shim|docker' | grep -c -- jitconfig   # 
 
 **Proves:** no job is ever requested, or kept running, without verified rules.
 
+### 9.7b The agent starts the DNS cache, and jobs stop without it
+
+*From: issue #25.*
+
+- [ ] Straight after enroll (it starts the cache for its own self-test), **before any `sdrr cache purge`**: `$D ps --format '{{.Names}}'` lists `sdrr-mirror-dns`. `$D inspect -f '{{index .Config.Labels "sdrr.spec"}}' sdrr-mirror-dns` prints a 64-hex hash. `sudo ls -l /var/lib/sdrr/mirrors/dns/` shows only `unbound.conf`, mode `-rw-r--r--`, owned by root.
+- [ ] `$D inspect -f '{{.HostConfig.OomScoreAdj}}' sdrr-mirror-dns` prints `-500`. Then check what the kernel sees, which must print **at least one line, all `-500`**: `pid=$($D inspect -f '{{.State.Pid}}' sdrr-mirror-dns); for p in $pid $(pgrep -P "$pid"); do echo "$p $(cat /proc/$p/comm) $(cat /proc/$p/oom_score_adj)"; done`. Under gVisor, Unbound runs inside the Sentry, so these are `runsc` processes, not `unbound`.
+- [ ] Restart the agent (`sudo systemctl restart sdrr-agent`) and check that `sdrr-mirror-dns` keeps the same container id (`$D ps -q --filter name=^sdrr-mirror-dns$`): a running cache on the current spec is left alone.
+- [ ] `$D rm -f sdrr-mirror-dns`, then watch `npx sdrr status`. **Expect:** at the next preflight the agent logs `mirror dns: started` and the container is back. A job already running loses DNS until then, because `rm -f` defeats the restart policy. Expect it to fail if it resolves anything in between.
+- [ ] Make it unstartable: `sudo chattr +i /var/lib/sdrr/mirrors/dns/unbound.conf` after appending a line with `sudo sh -c 'echo "# x" >> /var/lib/sdrr/mirrors/dns/unbound.conf'` (the rewrite then fails), and `$D rm -f sdrr-mirror-dns`. **Expect:** `sdrr status` shows `unhealthy` with `mirrors: the rack DNS cache isn't running: couldn't write its config`, and `npx wrangler tail` on WSL shows no `/jit` from this machine. Undo with `sudo chattr -i` and wait for the next preflight.
+
+**Proves:** the DNS cache exists without anyone running a purge, the self-test's `dns_rack_cache` control works on a real host, and its OOM protection applies under the chosen runtime (CACHING "DNS cache" 🔶).
+
 ### 9.8 A container that won't go away blocks jobs
 
 Hard to force on purpose. If `docker rm -f` ever fails on s5 (for example a hung runtime): `sdrr status` shows `container ... couldn't be removed`, its `/var/lib/sdrr/scratch/<id>` is still there, and no `/jit` request follows until it's gone. After an agent restart with the rack engine stopped (`sudo systemctl stop sdrr-docker && sudo systemctl restart sdrr-agent`), the agent stays `unhealthy` (start-up sweep failed) and starts no slot until the engine answers. Start `sdrr-docker` again afterwards.

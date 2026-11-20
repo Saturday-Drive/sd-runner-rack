@@ -94,7 +94,7 @@ test("enroll: doctor, plan, confirm, install, full self-test, key, device flow, 
   // The device code, impossible to miss.
   assert.match(r.out, /\+-+\+\n {2}\| {2}Open: {2}https:\/\/github\.com\/login\/device +\|\n {2}\| {2}Code: {2}WDJB-MJHT +\|/);
   // The self-test as a PASS/FAIL list.
-  assert.match(r.out, /Self-test: PASS\n {2}PASS {2}isolation rules loaded exactly as generated\n {2}PASS {2}tcp:/);
+  assert.match(r.out, /Self-test: PASS\n {2}PASS {2}isolation rules loaded exactly as generated\n {2}PASS {2}the rack DNS cache is running\n {2}PASS {2}tcp:/);
   assert.doesNotMatch(r.out, /^ {2}FAIL/m);
   // The summary: who, what, what happens next, how to check and undo.
   assert.match(r.out, /machine id: +abcdefghij\n {2}owner: +nico\n {2}labels: +self-hosted, sd-rack, linux[^\n]*\n {2}slots: +1\n[\s\S]*waiting for a runner-rack-admins approval[\s\S]*Check it: +\.\/setup\.sh status\nUndo it: +\.\/setup\.sh remove/);
@@ -113,8 +113,11 @@ test("enroll: doctor, plan, confirm, install, full self-test, key, device flow, 
   assert.match(readFileSync(join(root, "etc/passwd"), "utf8"), /^sdrr-agent:x:998:998:.*:\/nonexistent:\/usr\/sbin\/nologin$/m);
   // The full self-test ran in a job container, after the rules were verified.
   assert.ok(r.m.exec.calls.some((c) => c.cmd === "nft" && c.args.join(" ") === "list table inet sdrr"));
-  assert.equal(dockerRuns(r.m.exec.calls).length, 1);
-  assert.match(dockerRuns(r.m.exec.calls)[0]!.args.join(" "), /--name sdrr-job-st-[0-9a-f]{10} /);
+  // #25: first the rack DNS cache (enroll is before the agent, so nothing else starts it), then the self-test.
+  assert.equal(dockerRuns(r.m.exec.calls).length, 2);
+  assert.match(dockerRuns(r.m.exec.calls)[0]!.args.join(" "), /--label sdrr\.spec=[0-9a-f]{64} .*--name sdrr-mirror-dns .*--oom-score-adj -500 /);
+  assert.match(dockerRuns(r.m.exec.calls)[1]!.args.join(" "), /--name sdrr-job-st-[0-9a-f]{10} /);
+  assert.ok(existsSync(join(root, "var/lib/sdrr/mirrors/dns/unbound.conf")), "its config written under the machine's state dir");
   // Device flow before /enroll/finish; the user token is sent once and never written.
   assert.deepEqual(web.seen.map((s) => s.url.replace(/^https:\/\/[^/]+/, "")), ["/enroll/start", "/login/device/code", "/login/oauth/access_token", "/login/oauth/access_token", "/enroll/finish"]);
   assert.equal(web.seen.at(-1)!.headers["authorization"], "Bearer gho_scripted_user_token");
@@ -570,4 +573,19 @@ test("an enrolled key is a real Ed25519 key the broker client can sign with", ()
   assert.equal((await run(["enroll"], root)).code, EXIT.ok);
   const k = JSON.parse(readFileSync(join(root, KEY), "utf8"));
   assert.equal(k.public_key.length, (await generateMachineKey()).publicKey.length);
+}));
+
+test("#25: the rack DNS cache that won't start fails isolate --test and enroll, before any self-test container (negative cases)", () => withTmp(async (root) => {
+  const noDns = { extraExec: (c: { cmd: string; args: string[] }) => (c.cmd === "docker" && c.args.includes("run") && c.args.includes("sdrr-mirror-dns") ? { code: 125, stderr: "Error response from daemon: unknown runtime" } : undefined) };
+  seed(root);
+  const enrolled = await run(["enroll"], root, noDns);
+  assert.notEqual(enrolled.code, EXIT.ok, "no machine is registered without its DNS cache");
+  assert.match(enrolled.out + enrolled.err, /mirrors: the rack DNS cache isn't running: couldn't start it: Error response from daemon: unknown runtime/);
+  assert.ok(!dockerRuns(enrolled.m.exec.calls).some((c) => c.args.join(" ").includes("sdrr-job-st-")), "the self-test never ran");
+  assert.equal((await run(["enroll"], root)).code, EXIT.ok, "with a working engine it enrolls");
+  const iso = await run(["isolate", "--test"], root, noDns);
+  assert.equal(iso.code, EXIT.problem);
+  assert.match(iso.err, /Isolation FAILED[\s\S]*mirrors: the rack DNS cache isn't running/);
+  assert.match(iso.out + iso.err, /FAIL {2}the rack DNS cache is running/);
+  assert.ok(!dockerRuns(iso.m.exec.calls).some((c) => c.args.join(" ").includes("sdrr-job-st-")));
 }));

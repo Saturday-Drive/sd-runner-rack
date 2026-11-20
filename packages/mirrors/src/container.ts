@@ -63,6 +63,9 @@ function assertRuntime(rt: string): asserts rt is SandboxRuntime {
 
 const SAFE_PATH = /^\/[A-Za-z0-9._\/-]+$/;
 
+/** The DNS cache's OOM score adjustment (issue #25): job containers keep the default 0. */
+export const DNS_OOM_SCORE_ADJ = -500;
+
 export function mirrorRunArgs(m: MirrorSpec, o: MirrorRunOptions): string[] {
   runnable(m, o.enabled ?? m.enabledByDefault);
   assertRuntime(o.runtime);
@@ -96,6 +99,10 @@ export function mirrorRunArgs(m: MirrorSpec, o: MirrorRunOptions): string[] {
     "--user", m.user,
     "--pids-limit", "256",
     "--memory", m.memory, "--memory-swap", m.memory,
+    // The DNS cache is the only resolver jobs may use (rule 4): under host
+    // memory pressure the kernel should pick a job first (as the agent and
+    // the rack engine, -500). 🔶 that gVisor's sandbox processes inherit it.
+    ...(m.name === "dns" ? ["--oom-score-adj", String(DNS_OOM_SCORE_ADJ)] : []),
     "--cpus", o.cpus ?? "1",
     "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m",
     "--mount", `type=volume,src=${volumeName(m)},dst=${m.dataPath}`,

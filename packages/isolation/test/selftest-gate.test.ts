@@ -36,7 +36,7 @@ const isolatedIO = (over: Partial<IO> = {}): IO => ({
   udp: async () => ({ sent: true, replies: [] }),
   ping: async () => ({ available: true, replies: [], errors: 0 }),
   tracepath: () => ({ ok: true, stdout: " 1:  10.213.0.1  0.1ms\n 2:  203.0.113.1  1ms\n" }),
-  lookup: async () => { throw new Error("ENOTFOUND"); },
+  lookup: async (n) => { if (n === "api.github.com") return ["140.82.112.6"]; throw new Error("ENOTFOUND"); }, // only the public control resolves
   fetchStatus: async (u) => (u.includes("api.github.com") ? 200 : 403),
   readFile: (p) => {
     if (p === "/proc/net/arp") return "IP address HW type Flags HW address Mask Device\n10.213.0.1 0x1 0x2 02:42:0a:d5:00:01 * eth0\n";
@@ -127,4 +127,23 @@ test("G6: the home's public IP is a TCP target with a host control, and reaching
   // Never used as a mirror-SSRF target (it's public).
   const full = await buildSelftestInput("full", { ...HOST, wan4: ["203.0.113.99"] }, MIRRORS, RESOLVERS, controls, NAMES);
   assert.ok(full.tcp_targets.some((x) => x.name === "wan4:203.0.113.99"));
+});
+
+test("#25: the rack DNS cache must answer a public name; no answer, an empty answer or a missing check refuses the machine (negative cases)", async () => {
+  for (const mode of ["quick", "full"] as const) {
+    const input = await buildSelftestInput(mode, HOST, MIRRORS, RESOLVERS, controls, NAMES);
+    assert.ok(requiredChecks(input).includes("dns_rack_cache"), `${mode}: required`);
+    const ok = await runSelftest(input, isolatedIO());
+    assert.equal(ok.checks.find((c) => c.check === "dns_rack_cache")?.outcome, "pass", "an answer is a verified pass");
+    // No DNS cache: nothing resolves at all (the LAN-name checks still look clean).
+    const dead = await runSelftest(input, isolatedIO({ lookup: async () => { throw new Error("getaddrinfo EAI_AGAIN api.github.com"); } }));
+    const c = dead.checks.find((x) => x.check === "dns_rack_cache")!;
+    assert.equal(c.outcome, "fail");
+    assert.match(JSON.stringify(c), /the rack DNS cache didn't answer/);
+    assert.ok(selftestProblems(dead, input).includes("check dns_rack_cache failed"), mode);
+    const empty = await runSelftest(input, isolatedIO({ lookup: async (n) => (n === "api.github.com" ? [] : Promise.reject(new Error("ENOTFOUND"))) }));
+    assert.ok(selftestProblems(empty, input).includes("check dns_rack_cache failed"), `${mode}: an empty answer`);
+    const without = { ...ok, checks: ok.checks.filter((x) => x.check !== "dns_rack_cache") };
+    assert.ok(selftestProblems(without, input).includes("check dns_rack_cache didn't run"), `${mode}: missing`);
+  }
 });

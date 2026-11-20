@@ -21,7 +21,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -193,7 +193,15 @@ test("e2e: enroll -> pending -> approve -> one job end to end -> status -> pause
   // Preflight really ran: rules applied and verified, the quick self-test container came and went.
   const slotCalls = exec.calls.slice(callsBefore);
   assert.ok(slotCalls.some((c) => c.cmd === "nft" && c.args[0] === "-f"));
-  const runs = slotCalls.filter((c) => c.cmd === "docker" && c.args[2] === "run");
+  const allRuns = slotCalls.filter((c) => c.cmd === "docker" && c.args[2] === "run");
+  // #25: the agent itself started the rack DNS cache at start-up, from the config it wrote (nobody ran a
+  // purge), labelled with its spec; this slot's preflight found it running on that spec and left it alone.
+  const dnsRuns = exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run" && c.args.includes("sdrr-mirror-dns"));
+  assert.equal(dnsRuns.length, 1, "the DNS cache was started by the agent, once");
+  assert.ok(dnsRuns[0]!.args.some((x) => /^sdrr\.spec=[0-9a-f]{64}$/.test(x)), "with its spec label");
+  assert.ok(!allRuns.some((c) => c.args.includes("sdrr-mirror-dns")), "not restarted while it runs on the current spec");
+  assert.ok(existsSync(join(paths.stateDir, "mirrors/dns/unbound.conf")), "its config was written by the agent");
+  const runs = allRuns.filter((c) => !c.args.join(" ").includes("sdrr-mirror-"));
   assert.equal(runs.length, 2, "the self-test container, then the job container");
   assert.match(runs[0]!.args.join(" "), /--name sdrr-job-st-/);
   // The JIT config reached docker ONLY through the environment, never any argv.
@@ -391,13 +399,13 @@ test("e2e negative: the broker is on another rack config -> /jit outdated; the a
   assert.equal((await w.req("POST", `/machines/${key.machine_id}/approve`, { headers: { authorization: "Bearer tok-admin" } })).status, 200);
   await w.tick();
   await firstMinute(agent, w);
-  const runsBefore = exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run" && !c.args.join(" ").includes("sdrr-job-st-")).length;
+  const runsBefore = exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run" && !/sdrr-job-st-|sdrr-mirror-/.test(c.args.join(" "))).length;
   const r = await agent.slotOnce(0, 0);
   assert.equal(r.outcome.kind, "broker_error");
   assert.equal(r.outcome.kind === "broker_error" && r.outcome.code, "outdated");
   assert.equal(r.waitMs, OUTDATED_POLL_MS);
   assert.ok(brokerCalls.includes("POST /jit"));
-  assert.equal(exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run" && !c.args.join(" ").includes("sdrr-job-st-")).length, runsBefore, "no job container");
+  assert.equal(exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run" && !/sdrr-job-st-|sdrr-mirror-/.test(c.args.join(" "))).length, runsBefore, "no job container");
   assert.equal(w.gh.runners.size, 0, "nothing minted at GitHub");
   await flushStatus(agent, link);
   const st = await sdrr(["status"], root, { uid: () => 1000, readable: canRead });
@@ -419,5 +427,5 @@ test("e2e negative: the net side is down -> root can't reach the broker, so no j
   assert.match(r.outcome.kind === "broker_error" ? r.outcome.error : "", /isn't connected: no broker calls, so no jobs/);
   assert.equal(r.outcome.kind === "broker_error" && r.outcome.code, null, "no broker answer: back off and retry");
   assert.equal(brokerCalls.length, before, "root never reached the broker itself");
-  assert.ok(!exec.calls.some((c) => c.cmd === "docker" && c.args[2] === "run" && !c.args.join(" ").includes("sdrr-job-st-")), "no job container");
+  assert.ok(!exec.calls.some((c) => c.cmd === "docker" && c.args[2] === "run" && !/sdrr-job-st-|sdrr-mirror-/.test(c.args.join(" "))), "no job container");
 }));

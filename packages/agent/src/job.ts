@@ -94,6 +94,12 @@ export interface JobDeps {
    */
   jobEnv: () => Record<string, string>;
   /**
+   * Make the mirrors that may run exist and run (MirrorManager.ensure).
+   * Runs in every preflight once the rules and the engine are verified;
+   * returns the problems that stop jobs (the DNS cache not running).
+   */
+  ensureMirrors: () => Promise<string[]>;
+  /**
    * Whether the rules carry the foreign-forward drop right now
    * (forward.ts decideForwardDrop: the install manifest AND the host's
    * firewall). Unset means drop (fail closed). Must not throw; if it does,
@@ -194,6 +200,10 @@ export async function preflight(d: JobDeps, c: JobConfig): Promise<CheckResult> 
   const engine = await checkEngine(d.docker, d.paths.engineConfig, c.runtime, c.spec);
   if (!engine.ok) problems.push(...engine.problems.map((p) => `engine: ${p}`));
   if (problems.length || !base) return { ok: false, problems };
+  // Only now (rules and engine verified) may a mirror be (re)started (#25).
+  let mirrorProblems: string[];
+  try { mirrorProblems = await d.ensureMirrors(); } catch (e) { mirrorProblems = [`couldn't check them: ${printable(String((e as Error).message ?? e), 200)}`]; }
+  if (mirrorProblems.length) return { ok: false, problems: mirrorProblems.map((p) => `mirrors: ${p}`) };
   const st = await runSelftest({ docker: d.docker, registry: d.registry, scratch: d.scratch, controls: d.controls, newId: d.newId }, {
     mode: "quick", runtime: c.runtime, image: base, probeNode: c.probeNode, dnsIp: c.dnsIp, host: await d.host(),
     mirrors: c.mirrors, resolvers: c.resolvers, limits: c.limits, probeDir: d.paths.probeDir,

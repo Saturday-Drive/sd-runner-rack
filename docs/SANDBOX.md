@@ -83,6 +83,7 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 | DNS over TCP 53 and DNS-over-TLS (853) to any server other than the rack DNS cache (its own upstreams included) | fail |
 | TCP to the home's public IP (each `network.wan4` address: hairpin NAT) | fail |
 | Resolving the self-test's own container name and every live job's (Docker's embedded DNS) | no answer |
+| Resolving `api.github.com` through the rack DNS cache (`dns_rack_cache`: without the cache every job fails at checkout) | an answer |
 | `https://api.github.com` | success |
 
 **Quick mode** (before every job) runs everything above **except** the slow checks: the mDNS/SSDP/LLMNR/NetBIOS broadcasts, the LAN ping sweep, `traceroute`, the public IPv6 connect and the mirror fetch (SSRF) probes. `sdrr isolate --test` and enrollment run the **full** test.

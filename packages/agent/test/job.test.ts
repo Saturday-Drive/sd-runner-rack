@@ -63,6 +63,7 @@ async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { 
     diskPollMs: 5,
     ...over,
     jobEnv: over.jobEnv ?? (() => ({})),
+    ensureMirrors: over.ensureMirrors ?? (async () => []),
   };
   return { d, host, jitCalls, log };
 }
@@ -650,4 +651,26 @@ test("a runner whose rack label isn't this machine's live tier is never started 
   const ok = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: ["self-hosted", "sd-rack-small", "linux", "x64"] }) });
   const r4 = await runOneJob(ok.d, { ...CONFIG, rackLabel: "sd-rack-small" }, 0);
   assert.equal(r4.kind, "done", JSON.stringify(r4));
+}));
+
+test("#25: the DNS cache not running stops jobs before the self-test and before any /jit; mirrors are ensured only after the rules verify", () => withTmp(async (dir) => {
+  const order: string[] = [];
+  const down = await setup(dir, {}, { ensureMirrors: async () => { order.push("ensure"); return ["the rack DNS cache isn't running: couldn't start it: boom"]; } });
+  const r = await runOneJob(down.d, CONFIG, 0);
+  assert.deepEqual(r, { kind: "unhealthy", problems: ["mirrors: the rack DNS cache isn't running: couldn't start it: boom"] });
+  assert.deepEqual(down.jitCalls, [], "no /jit");
+  assert.equal(down.host.containers.size, 0, "not even the self-test container ran");
+  // ensure() throwing is a problem too (fail closed), never a crash.
+  const boom = await setup(dir, {}, { ensureMirrors: async () => { throw new Error("engine went away"); } });
+  const r2 = await runOneJob(boom.d, CONFIG, 0);
+  assert.ok(r2.kind === "unhealthy" && /mirrors: couldn't check them: engine went away/.test(r2.problems[0]!), JSON.stringify(r2));
+  assert.deepEqual(boom.jitCalls, []);
+  // The rules don't load: no mirror is (re)started at all.
+  const norules = await setup(dir, { nftLoadFails: true }, { ensureMirrors: async () => { order.push("ensure-without-rules"); return []; } });
+  const r3 = await runOneJob(norules.d, CONFIG, 0);
+  assert.equal(r3.kind, "unhealthy");
+  assert.deepEqual(order, ["ensure"], "ensure never runs before the rules are verified");
+  // All mirrors fine: the job runs as before.
+  const ok = await setup(dir, {}, { ensureMirrors: async () => [] });
+  assert.equal((await runOneJob(ok.d, CONFIG, 0)).kind, "done");
 }));

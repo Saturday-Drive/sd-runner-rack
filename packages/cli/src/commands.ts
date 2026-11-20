@@ -25,16 +25,16 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ADMIN_TEAM, NET_USER, OUTDATED_FIX, deriveLabels, type AgentStatus, type HardwareFacts, type MachineSummary } from "@sdrr/shared";
+import { ADMIN_TEAM, NET_USER, OUTDATED_FIX, PATHS, deriveLabels, type AgentStatus, type HardwareFacts, type MachineSummary } from "@sdrr/shared";
 import { printable, type RulesetSpec } from "@sdrr/isolation";
 import {
   AGENT_UNIT, BrokerClient, CONFIG_FILE, Docker, ENROLL_PHASES, EnrollRefused, INSTALL_STEPS, KEY_PATH, NET_UNIT, agentCodeStep, agentStep, applyPlan,
   buildAgentConfig as buildFromRack, cachePurge, checkRules, defaultPaths, enroll, enrollHostProblems, githubDeviceFlow, installedAgentDir, installedRackFile,
   isolateTest, jobLimits, loadAgentConfig, loadManifest, loadMachineKey, newRegistry, nftStep, passwdEntry, pauseMachine, realEnrollProbes, removeMachine,
-  mirrorOptions, resumeMachine, rulesetSpec, rulesetSpecNow, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type EnrollPhase,
+  MirrorManager, mirrorOptions, realMirrorFiles, resumeMachine, rulesetSpec, rulesetSpecNow, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type EnrollPhase,
   type InstallCtx, type InstallInput, type LoadedConfig, type PersonMode, type Step,
 } from "@sdrr/agent";
-import { mirrorCatalog } from "@sdrr/mirrors";
+import { DEFAULT_NETWORK, mirrorCatalog } from "@sdrr/mirrors";
 import { runDoctor } from "./doctor/index.ts";
 import { GuardRefused, UsageError, parseFlags } from "./flags.ts";
 import { buildAgentConfig } from "./rack.ts";
@@ -108,6 +108,20 @@ async function fullSelftest(m: Machine, c: AgentConfig, spec: RulesetSpec): Prom
 }
 
 /**
+ * Start the rack DNS cache the way the agent does (MirrorManager.ensure, the
+ * same config, spec label and hardening), pulling its pinned image now: a
+ * person is waiting. Only the DNS cache: the package mirrors are the agent's
+ * (its quota watchdog has to measure them first). Problems = it isn't running.
+ */
+async function ensureDnsCache(m: Machine, c: AgentConfig, spec: RulesetSpec): Promise<string[]> {
+  const mm = new MirrorManager({
+    exec: m.exec, docker: new Docker(m.exec), log: m.log, options: mirrorOptions(c.runtime, m.memTotalGib, m.paths.stateDir),
+    dockerDataDir: PATHS.dockerDataDir, rulesOk: () => checkRules(m.exec, spec), net: DEFAULT_NETWORK, files: realMirrorFiles,
+  }, mirrorCatalog(DEFAULT_NETWORK));
+  return await mm.ensure({ pullNow: true, only: new Set(["dns"]) });
+}
+
+/**
  * `isolate --test`: the loaded rules verified (never re-applied: this only
  * tests), then the full self-test. The spec is the agent's: rulesetSpecNow
  * decides the foreign-forward drop exactly as the nft step and every agent
@@ -120,9 +134,18 @@ async function isolation(m: Machine, c: AgentConfig): Promise<CheckResult & { ch
   const { spec, forward } = await rulesetSpecNow(c, m.exec, at(m, MANIFEST));
   let checks: CheckLine[] = [];
   let rulesOk = false;
+  let dnsOk = false;
   const r = await isolateTest(async () => { const x = await checkRules(m.exec, spec); rulesOk = x.ok; return x; },
-    async () => { const x = await fullSelftest(m, c, spec); checks = x.checks; return x; });
-  const all = [{ check: "isolation rules loaded exactly as generated", ok: rulesOk }, ...checks];
+    async () => {
+      // Only once the rules verified (isolateTest): the rack DNS cache must run
+      // for the self-test's dns_rack_cache control (#25). Enroll reaches this
+      // before the agent exists, so nothing else would have started it.
+      const dns = await ensureDnsCache(m, c, spec);
+      dnsOk = dns.length === 0;
+      if (!dnsOk) return { ok: false, problems: dns.map((p) => `mirrors: ${p}`) };
+      const x = await fullSelftest(m, c, spec); checks = x.checks; return x;
+    });
+  const all = [{ check: "isolation rules loaded exactly as generated", ok: rulesOk }, ...(rulesOk ? [{ check: "the rack DNS cache is running", ok: dnsOk }] : []), ...checks];
   // Say which way the drop was decided when the rules don't match: that's the first thing to look at.
   return r.ok ? { ...r, checks: all } : { ok: false, checks: all, problems: [...r.problems, `(foreign forwarding expected ${forward.drop ? "dropped" : "left alone"}: ${forward.reason})`] };
 }

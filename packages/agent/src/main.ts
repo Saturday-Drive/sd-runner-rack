@@ -19,7 +19,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, statfsSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { printable } from "@sdrr/isolation";
-import { mirrorCatalog } from "@sdrr/mirrors";
+import { DEFAULT_NETWORK, mirrorCatalog } from "@sdrr/mirrors";
 import { IPC_SOCKET, MIN_RAM_GIB, NET_USER, PATHS, rackLabelFor, slotsFor, type AgentStatus, type AgentVersions, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "@sdrr/shared";
 import { accountProblems, groupEntry } from "./account.ts";
 import { Agent, type AgentDeps } from "./agent.ts";
@@ -33,7 +33,7 @@ import { collectHostFacts, hostControlPorts, jobLimits } from "./hostfacts.ts";
 import { ImageManager } from "./images.ts";
 import { decideForwardDropAt } from "./forward.ts";
 import type { Manifest } from "./install/manifest.ts";
-import { MirrorManager, mirrorOptions } from "./mirrors.ts";
+import { MirrorManager, mirrorOptions, realMirrorFiles } from "./mirrors.ts";
 import { installSignalCleanup, newRegistry } from "./registry.ts";
 import { realScratchDeps } from "./scratch.ts";
 import { defaultPaths, freeBytes, isPaused, type AgentPaths } from "./state.ts";
@@ -112,9 +112,10 @@ export function buildAgent(loaded: LoadedConfig, paths: AgentPaths, o: BuildOpti
   // The quota watchdog restarts a mirror only with the rules loaded as the
   // last preflight applied them (config.spec, which every preflight updates).
   const rulesOk = () => checkRules(exec, config.spec);
-  const mirrors = new MirrorManager({ exec, docker, log, options: mirrorOptions(c.runtime, memTotalGib), dockerDataDir: PATHS.dockerDataDir, rulesOk }, mirrorCatalog());
+  // The published rack always uses the default sdrr-svc plan (config/publish-rack.ts refuses another).
+  const mirrors = new MirrorManager({ exec, docker, log, options: mirrorOptions(c.runtime, memTotalGib, paths.stateDir), dockerDataDir: PATHS.dockerDataDir, rulesOk, net: DEFAULT_NETWORK, files: realMirrorFiles }, mirrorCatalog(DEFAULT_NETWORK));
   const deps: AgentDeps = {
-    mirrors, jobEnv: () => mirrors.jobEnv(),
+    mirrors, jobEnv: () => mirrors.jobEnv(), ensureMirrors: () => mirrors.ensure(),
     exec, docker, registry: newRegistry(), images,
     broker: { jit: (slot) => net.jit(slot) },
     scratch: { ...realScratchDeps(log), root: paths.scratchRoot },
