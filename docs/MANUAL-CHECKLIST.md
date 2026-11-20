@@ -440,6 +440,8 @@ git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-r
 **Expect:** `Step 1/5` with `OK: Ubuntu 26.04 LTS, x86_64, at a terminal.`, `Step 2/5` looks for Node without installing it (with a system-wide Node 22.18+, `Step 3/5` runs `sdrr doctor` as you), then `setup.sh: stopped: the rack isn't published yet, so this machine can't enroll. Nothing on this machine was changed.`, a `Doctor:` line, `Rack readiness: NOT READY` with what the admin still has to do (deploy the broker, publish `config/rack.json`, record the runner group id), and **`exit 4`**. **No sudo password prompt.** Afterwards `ls /opt/sdrr /var/lib/sdrr-setup /usr/local/sbin/sdrr-setup` finds none of them. `./setup.sh status` starts with the same `Rack readiness:` lines.
 **Proves:** the unpublished-rack stop on a real host (`test-setup.sh` proves it against a fake root).
 
+The same clone test through Claude Code (`claude` in the clone on s5, then `/join-rack`) is in [8.9](#89-setup-from-an-attended-claude-code-session): it can run now too, and stops the same way.
+
 ## Step 8: `./setup.sh` on s5
 
 *From: m4 §5, §9c; m3 §6 (enrollment row); PR #8 (setup.sh, the two agent processes, one rack configuration).*
@@ -553,6 +555,28 @@ sudo ss -xp | grep agent.sock
 - [ ] **A clone others can write is refused:** `chmod o+w ~` then `./setup.sh update`: refused (`/home/<you> is writable by everyone`) before any `git fetch`. `chmod o-w ~` afterwards. (On Ubuntu 24.04+ home folders are 0750, which passes.)
 - [ ] **A local commit is flagged:** on a scratch branch reset to a local commit, `./setup.sh` on an un-enrolled scratch box prints `WARNING: it is NOT on origin/main` before `Step 2/5`.
 - [ ] **Update moves it:** after the 8.7 update, `/usr/local/sbin/sdrr-setup` names the new commit, `ls /opt/sdrr/src` holds only it, and `systemctl cat sdrr-agent` points at an `/opt/sdrr/agent/...` whose `COMMIT` is that commit.
+
+### 8.9 Setup from an attended Claude Code session
+
+*From: rule 6 as changed by Nico on 2026-11-20 ([THREAT-MODEL](THREAT-MODEL.md#rule-6-setup-from-an-attended-claude-code-session)).*
+
+**Who:** Nico, sitting at the machine. **Where:** s5 itself (its own desktop session, or `ssh -t s5` for the no-desktop case), Claude Code installed and signed in on s5, in a fresh clone of `main`. Not from WSL: Claude must run **on** s5. Offline, `bash test-setup.sh`, `packages/agent/test/attended.test.ts`, `packages/cli/test/commands.test.ts` and `.claude/tests/guard.test.ts` cover all of this with a fake process table, a fake `sudo` and a fake askpass; these checks are the real thing.
+
+```bash
+git clone https://github.com/Saturday-Drive/sd-runner-rack.git ~/sdrr-claude-test && cd ~/sdrr-claude-test && claude
+```
+
+- [ ] **The first message.** Before you type anything, the session shows `sd-runner-rack: to add this computer to the rack as a CI runner, type /join-rack` (SessionStart `systemMessage`). Proves 🔶 that Claude Code shows a SessionStart `systemMessage` to the person.
+- [ ] **Before the rack is published** (as 7.8): `/join-rack` runs its read-only checks, and `./setup.sh install --claude` (approved at the prompt) stops with **exit 4**, `Nothing on this machine was changed`, no password window. `ls /opt/sdrr /var/lib/sdrr-setup /usr/local/sbin/sdrr-setup` finds none.
+- [ ] **What Claude's shell is.** Ask Claude to run `tty; [ -t 0 ] || echo no-tty; env | grep -E '^CLAUDE(CODE|_CODE_ENTRYPOINT)='` and `ps -o pid,ppid,tty,comm -p $$,$PPID`. Expect `not a tty`, `no-tty`, `CLAUDECODE=1`, `CLAUDE_CODE_ENTRYPOINT=cli`, and the parent `claude` on a `pts/N`. Record the Claude Code version (`claude --version`).
+- [ ] **Mode gate.** With the session in auto mode (Shift+Tab), ask Claude to run `./setup.sh install --claude`: the hook denies it (`switch to Manual mode`), and no prompt appears. Back in Manual mode it shows the permission prompt. Proves 🔶 that the hook gets `permission_mode` on this build and that an `ask` prompts in Manual mode.
+- [ ] **Headless refused.** In a second terminal on s5: `cd ~/sdrr-claude-test && claude -p 'run ./setup.sh install --claude and report the exit code'`. Expect a refusal (the hook's ask is denied with no one to answer, or `setup.sh` says `started with -p`), exit 3 if it ran at all, and nothing changed. Also run `CLAUDECODE=1 ./setup.sh install --claude` yourself in a plain terminal: `not started from a Claude Code session`, exit 3.
+- [ ] **Enroll with a password window** (s5's desktop session, `ssh-askpass-gnome` or another listed askpass installed): `/join-rack`, approve `./setup.sh install --claude`. Expect sudo's own password window on s5's screen (type it there; nothing about the password appears in the chat or in `~/.claude/projects/*` transcripts: `grep -rc '<a unique part of your password>' ~/.claude/projects | grep -v ':0$'` prints nothing, then clear your shell history line), then the same output as 8.1 except the plan is printed with `Confirmed in Claude Code`, and Claude relays the device code. Works under sudo-rs (Ubuntu 26.04's default `sudo`): record `sudo --version`. Proves 🔶 `sudo -A` with the askpass when Claude's shell has no terminal, and that root's `/proc` check finds `claude` through sudo.
+- [ ] **No desktop: exit 5.** Over `ssh -t s5` (no `DISPLAY`), in a clone on an un-enrolled scratch box (or after `/leave-rack`), approve `./setup.sh install --claude`: it stops with exit 5 before any sudo prompt and prints `cd <clone> && ./setup.sh install`; you run that in a second ssh session; Claude then verifies with `./setup.sh status`.
+- [ ] **Another host refused.** In a Claude session on WSL, ask it to `ssh s5 ./setup.sh status` and `ssh -t s5 'cd sdrr-claude-test && ./setup.sh'`: the hook denies both. (`ssh s5 uptime` is allowed: ssh itself isn't the problem.)
+- [ ] **Verify and leave.** `/join-rack status` reports the machine (`pending approval` until 8.3); approve it from WSL as in 8.3; then `/leave-rack` (`./setup.sh remove --claude`, the password window again) and every check of step 13 passes.
+
+**Proves:** 🔶 → ✅ for the rule-6 row "setup from an attended Claude Code session" (THREAT-MODEL) on Ubuntu 26.04 with the recorded Claude Code version: the TTY facts, the mode gate, the askpass path under sudo-rs, exit 5, and the remote and headless refusals.
 
 ## Step 9: Isolation checks on s5
 
@@ -900,6 +924,7 @@ Where each check in the old per-milestone files went.
 | m4 §4 engine beside system Docker, forward drop | [9.3](#93-the-rack-engine-beside-the-system-docker-and-the-forward-drop) |
 | m4 §5 enroll end to end | [8.1](#81-enroll), [8.2](#82-enroll-refuses-without-a-person) |
 | PR #8 setup.sh, the two processes, update/outdated | [8.1](#81-enroll), [8.5](#85-setupshs-node-download-is-verified), [8.6](#86-the-two-agent-processes-and-the-locked-user), [8.7](#87-one-rack-configuration-update-and-outdated) |
+| Rule 6 change (2026-11-20): setup from an attended Claude Code session | [8.9](#89-setup-from-an-attended-claude-code-session) |
 | m4 §6 full self-test, hairpin | [9.4](#94-the-full-self-test-under-the-chosen-runtime), [9.5](#95-hairpin-nat) |
 | m4 §7 a real JIT job | [12.1](#121-the-first-jit-job) |
 | m4 §8 fail closed | [9.7](#97-fail-closed-for-real) |

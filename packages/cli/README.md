@@ -1,6 +1,6 @@
 # @sdrr/cli
 
-The `sdrr` command a person runs (docs/INSTALL.md). On a rack machine, `./setup.sh` runs it with the verified system-wide Node. Scan and enroll refuse to run without a TTY or inside CI (THREAT-MODEL rule 6).
+The `sdrr` command a person runs (docs/INSTALL.md). On a rack machine, `./setup.sh` runs it with the verified system-wide Node. Scan and enroll refuse to run without a TTY or inside CI (THREAT-MODEL rule 6); `enroll --claude` and `update --claude` (run by `./setup.sh --claude`) accept no TTY only when the process table shows an attended interactive Claude Code session above them (`packages/agent/src/attended.ts`), and `enroll --claude` prints the plan instead of asking for `yes`. Scan has no such mode.
 
 | Command | Root | What it does |
 |---------|------|--------------|

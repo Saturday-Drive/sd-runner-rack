@@ -37,7 +37,7 @@ The project exists only if these rules hold. Details are in [docs/THREAT-MODEL.m
 3. **No secrets on the rack.** Deploy, release, signing and cloud-OIDC jobs stay on GitHub-hosted or Blacksmith runners.
 4. **Network isolation.** A job cannot reach the host's local network, link-local addresses or metadata endpoints. See [docs/NETWORK-ISOLATION.md](docs/NETWORK-ISOLATION.md).
 5. **No admin tokens are handed out.** A GitHub App, used only by the broker, issues short-lived just-in-time runner configs.
-6. **Opt-in only.** Scanning and enrollment happen only when a person runs the command on hardware they own, and an admin approves every new machine. Nothing is provisioned automatically.
+6. **Opt-in only.** Scanning and enrollment happen only when a person runs the command on hardware they own, on that machine, and an admin approves every new machine. A person may let Claude Code drive setup there (`claude`, then `/join-rack`): only for that machine, in an attended session, approving each step and typing the sudo password themselves. Nothing is provisioned automatically, headless or from another computer.
 
 ## Platforms (v1)
 
@@ -73,8 +73,10 @@ A job only ever sees its own container: no host processes, files, Wi-Fi, ARP tab
 On the spare Ubuntu 24.04/26.04 machine itself, in a terminal:
 
 ```bash
-git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && ./setup.sh
+git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && claude
 ```
+
+Then type `/join-rack`. Claude checks the machine (read-only), explains each step, and runs `./setup.sh --claude` once you approve it at the prompt; you type the sudo password into sudo's own window (or, with no desktop, run that one step in your terminal), never into the chat. Without Claude Code, run `./setup.sh` instead of `claude`. See [docs/INSTALL.md](docs/INSTALL.md).
 
 `./setup.sh` checks the machine, installs a signature-verified Node 22 if needed, runs `sdrr doctor`, then guides you through `sdrr enroll` (one confirmation, a GitHub sign-in). A rack admin then approves the machine. Afterwards:
 

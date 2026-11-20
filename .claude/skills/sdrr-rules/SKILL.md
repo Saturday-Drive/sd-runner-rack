@@ -15,7 +15,7 @@ Where each rule is enforced in code, and the test that proves it: the `sdrr-code
 3. **No secrets on the rack.** No `secrets.*` beyond `GITHUB_TOKEN`, no `id-token: write`, no deploys/releases/signing. Environment secrets count too.
 4. **Network isolation.** Job → no RFC 1918, CGNAT, link-local/metadata, loopback/host, multicast/broadcast, reserved; no IPv6; DNS only to the rack cache, which forwards only to `9.9.9.9` / `1.1.1.2`; nothing from private sources inbound. Own network stack (container or VM).
 5. **No admin tokens handed out.** GitHub App key only in the broker. Machines: a per-machine Ed25519 key that can only request JIT configs for itself.
-6. **Opt-in only.** Only a person running `sdrr scan` / `sdrr enroll` in a terminal scans or provisions. Admin approves every machine. Never add auto-discovery/provisioning.
+6. **Opt-in only.** Only a person scans (`sdrr scan`) or provisions, on the machine itself: at its terminal (`./setup.sh`), or in an attended Claude Code session there (`/join-rack` → `./setup.sh <cmd> --claude`) where Claude acts **only for the machine it runs on**, in Manual mode, each step approved at the permission prompt, and the person authenticates root (sudo's askpass window or their own terminal; Claude never sees the password, never NOPASSWD). Never headless/bypass/auto, CI, another host, LAN discovery by Claude, or scheduled provisioning. Admin approves every machine. The env and `/proc` checks (`setup.sh` `claude_problems`, `packages/agent/src/attended.ts`) are guardrails; the prompt and the person's password are the gates.
 
 ## Runtime and container (docs/SANDBOX.md)
 - gVisor or micro-VM. **Never plain runc** for anything that ships (runc is a bench reference only, and fails W6 `kernel_identity` by design).
@@ -48,7 +48,7 @@ Before writing the change, answer in one line each (skip only with a reason):
 If any answer is uncomfortable, run the `rack-security-reviewer` agent on the diff before committing.
 
 ## Hand these to Nico (as exact commands, saying which machine: WSL or s5)
-- Anything with `sudo` (s5's sudo needs a password; he runs root steps himself), and `./setup.sh` itself (it re-runs with sudo). `/s5-setup` writes his command list.
+- Anything with `sudo` (s5's sudo needs a password; he runs root steps himself), and `./setup.sh` itself (it re-runs with sudo) on WSL or s5 from a WSL session. `/s5-setup` writes his command list. The one exception is `/join-rack` in a session running ON the machine being set up (rule 6): `./setup.sh <cmd> --claude`, approved step by step, the person typing the password.
 - The manual checklist (`docs/MANUAL-CHECKLIST.md`): GitHub App, runner group, Cloudflare and the broker deploy, publishing `config/rack.json`, publishing images.
 - Stopping/starting the live `actions.runner.*` services on s5; never touch its `devicerack-rc` tmux session.
 - GitHub org/repo settings, App install, runner group edits (he's an org member, not owner; auto mode blocks these anyway).

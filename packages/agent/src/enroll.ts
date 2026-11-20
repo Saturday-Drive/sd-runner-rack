@@ -30,6 +30,7 @@ import { at, fsx, type InstallCtx } from "./install/ctx.ts";
 import { applyPlan, recordStep } from "./install/run.ts";
 import { agentStep, INSTALL_STEPS, type InstallInput, type Step } from "./install/steps.ts";
 import type { CheckResult } from "./checks.ts";
+import { attendedClaudeProblems, readAncestors, type ProcInfo } from "./attended.ts";
 
 /** The machine key (config.ts KEY_FILE): the net process's, never root's. */
 export const KEY_PATH = KEY_FILE;
@@ -88,6 +89,11 @@ export interface EnrollProbes {
   stdoutIsTTY: boolean;
   env: Readonly<Record<string, string | undefined>>;
   uid: number | undefined;
+  /**
+   * This process's ancestors, parent first (attended.ts readAncestors). Only
+   * the "claude" mode looks at them; missing = none found (fail closed).
+   */
+  ancestors?: readonly ProcInfo[];
 }
 
 export const realEnrollProbes = (): EnrollProbes => ({
@@ -95,20 +101,38 @@ export const realEnrollProbes = (): EnrollProbes => ({
   stdoutIsTTY: process.stdout.isTTY === true,
   env: process.env,
   uid: process.getuid?.(),
+  ancestors: readAncestors(),
 });
+
+/**
+ * Who is driving: "terminal" = a person typing at this machine's terminal
+ * (the default); "claude" = an attended Claude Code session on this machine
+ * (`./setup.sh <cmd> --claude`, THREAT-MODEL rule 6), where the person
+ * approves each step at Claude Code's permission prompt and types the sudo
+ * password into sudo's own askpass window. Claude Code's shell has no TTY,
+ * so that one check is replaced by attendedClaudeProblems; everything else
+ * (no CI, root) stays.
+ */
+export type PersonMode = "terminal" | "claude";
 
 /** Env vars that mean "an automated environment, not a person at a terminal". */
 export const CI_ENV_VARS = ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL", "TF_BUILD", "TEAMCITY_VERSION", "CIRCLECI"] as const;
 
 /**
- * Rule 6 (THREAT-MODEL: only a person running `sdrr enroll` in a terminal
- * provisions a machine), hard-coded: stdin AND stdout are a terminal, no CI
- * marker is set (any value counts, "false" included: fail closed), and we
- * run as root. [] = fine.
+ * Rule 6 (THREAT-MODEL: only a person provisions a machine, from itself),
+ * hard-coded: in "terminal" mode stdin AND stdout are a terminal; in
+ * "claude" mode an attended interactive Claude Code session is this
+ * process's ancestor (attended.ts, read from /proc: sudo's env_reset can't
+ * hide it). Either way no CI marker is set (any value counts, "false"
+ * included: fail closed), and we run as root. [] = fine.
  */
-export function enrollHostProblems(p: EnrollProbes): string[] {
+export function enrollHostProblems(p: EnrollProbes, mode: PersonMode = "terminal"): string[] {
   const problems: string[] = [];
-  if (!p.stdinIsTTY || !p.stdoutIsTTY) problems.push("not running in a terminal (stdin and stdout must be a TTY): only a person may enroll a machine");
+  if (mode === "claude") problems.push(...attendedClaudeProblems(p.ancestors ?? []));
+  else if (!p.stdinIsTTY || !p.stdoutIsTTY) {
+    problems.push("not running in a terminal (stdin and stdout must be a TTY): only a person may enroll a machine " +
+      "(from an attended Claude Code session on this machine: ./setup.sh --claude)");
+  }
   for (const v of CI_ENV_VARS) {
     if (p.env[v] !== undefined && p.env[v] !== "") problems.push(`running inside CI (${v} is set): only a person may enroll a machine`);
   }
@@ -123,6 +147,8 @@ export interface EnrollDeps {
   preflight: () => Promise<string[]>;
   /** Only for tests: the raw TTY/env/uid facts (the decision stays in enroll). */
   probes?: EnrollProbes;
+  /** "claude": run from an attended Claude Code session (PersonMode). Default "terminal". */
+  mode?: PersonMode;
   /** Shows the plan and returns the owner's answer. */
   confirm: (plan: Array<{ id: string; title: string }>) => Promise<boolean>;
   /** The full discovery self-test after install (checks.runSelftest, mode "full"). */
@@ -162,7 +188,7 @@ export async function writeNetKey(ctx: InstallCtx, content: string): Promise<voi
 export async function enroll(d: EnrollDeps, input: InstallInput): Promise<EnrollResult> {
   // Rule 6 first, and not injectable: no callback can skip it.
   d.phase?.("checks");
-  const problems = [...enrollHostProblems(d.probes ?? realEnrollProbes()), ...await d.preflight()];
+  const problems = [...enrollHostProblems(d.probes ?? realEnrollProbes(), d.mode ?? "terminal"), ...await d.preflight()];
   if (problems.length) throw new EnrollRefused(`this machine can't enroll yet:\n  - ${problems.join("\n  - ")}`);
   const steps = d.steps ?? INSTALL_STEPS;
   // The agent goes last, after approval-independent checks and the broker registration.

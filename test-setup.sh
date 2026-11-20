@@ -16,6 +16,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ME="$(/usr/bin/id -u)" MYG="$(/usr/bin/id -g)"
 # These tests run inside CI themselves: clear the CI markers so each case sets only the one it tests.
 unset CI GITHUB_ACTIONS GITLAB_CI BUILDKITE JENKINS_URL TF_BUILD TEAMCITY_VERSION CIRCLECI
+# ... and the Claude Code / desktop markers (these tests may themselves run inside Claude Code, or on a desktop).
+unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT DISPLAY WAYLAND_DISPLAY SUDO_ASKPASS
 SCRIPT="$HERE/setup.sh"
 T="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$T"' EXIT
@@ -27,7 +29,7 @@ bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; }
 
 mkdir -p "$T/bin"
 fake() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$T/bin/$1"; chmod +x "$T/bin/$1"; }
-fake sudo     'printf "%s\n" "$*" >>"$T_LOG/sudo"; exit "${FAKE_SUDO_RC:-0}"'
+fake sudo     'printf "%s\n" "$*" >>"$T_LOG/sudo"; [ -z "${SUDO_ASKPASS:-}" ] || printf "%s\n" "$SUDO_ASKPASS" >>"$T_LOG/askpass"; exit "${FAKE_SUDO_RC:-0}"'
 fake uname    'if [ "${1:-}" = -m ]; then echo "${FAKE_ARCH:-x86_64}"; else exec /usr/bin/uname "$@"; fi'
 fake id       'if [ "${1:-}" = -u ] && [ -n "${FAKE_UID:-}" ]; then echo "$FAKE_UID"; else exec /usr/bin/id "$@"; fi'
 fake apt-get  'printf "%s\n" "$*" >>"$T_LOG/apt"; exit "${FAKE_APT_RC:-0}"'
@@ -176,6 +178,88 @@ out="$( ( source "$SCRIPT"; R="$R5"; REPO="$FIX"; export FAKE_UID=1000; cmd_inst
 ts_list="$(sed -n 's/^export const CI_ENV_VARS = \[\(.*\)\] as const;$/\1/p' "$HERE/packages/agent/src/enroll.ts" | tr -d '", ' | tr ',' ' ')"
 sh_list="$( ( source "$SCRIPT"; printf '%s' "$CI_VARS" ) | tr -d ' ')"
 [ -n "$ts_list" ] && [ "$ts_list" = "$sh_list" ] && ok || bad "CI vars differ: enroll.ts '$ts_list' vs setup.sh '$sh_list'"
+
+# ---------------------------------------------------------------- --claude: an attended Claude Code session (rule 6)
+
+# A fake process table: pid 40 is setup.sh, 30 the Bash tool's shell, 20 Claude Code, 10 a login shell.
+# mk_proc <dir> <claude tty_nr> <claude argv...>
+mk_proc() {
+	local d="$1" tty="$2"; shift 2
+	rm -rf "$d"; mkdir -p "$d"
+	pe() { mkdir -p "$d/$1"; printf '%s (%s) S %s %s %s %s -1 0\n' "$1" "$2" "$3" "$1" "$1" "$4" >"$d/$1/stat"; }
+	pe 40 bash 30 0;  printf '%s\0' bash ./setup.sh install --claude >"$d/40/cmdline"
+	pe 30 bash 20 0;  printf '%s\0' /bin/bash -c "./setup.sh install --claude" >"$d/30/cmdline"
+	pe 20 claude 10 "$tty"; printf '%s\0' "$@" >"$d/20/cmdline"
+	pe 10 bash 1 "$tty"; printf '%s\0' -bash >"$d/10/cmdline"
+}
+P_OK="$T/proc-ok";        mk_proc "$P_OK" 34816 claude
+P_NOTTY="$T/proc-notty";  mk_proc "$P_NOTTY" 0 claude
+P_PRINT="$T/proc-print";  mk_proc "$P_PRINT" 34816 claude -p "set up this machine"
+P_SKIP="$T/proc-skip";    mk_proc "$P_SKIP" 34816 claude --dangerously-skip-permissions
+P_BYPASS="$T/proc-bypass"; mk_proc "$P_BYPASS" 34816 claude --permission-mode bypassPermissions
+P_AUTO="$T/proc-auto";    mk_proc "$P_AUTO" 34816 claude --permission-mode=auto
+P_NONE="$T/proc-none";    mk_proc "$P_NONE" 34816 claude; printf '20 (sshd) S 10 20 20 0 -1 0\n' >"$P_NONE/20/stat"; printf 'sshd\0' >"$P_NONE/20/cmdline"
+P_NPM="$T/proc-npm";      mk_proc "$P_NPM" 34816 node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js; printf '20 (node) S 10 20 20 34816 -1 0\n' >"$P_NPM/20/stat"
+# In Claude Code's shell: no TTY (the real is_tty never passes here), CLAUDECODE=1, the interactive CLI.
+CL="ATTENDED=claude; SELF_PID=40; is_tty() { return 1; }; export CLAUDECODE=1 CLAUDE_CODE_ENTRYPOINT=cli FAKE_UID=1000"
+expect "--claude: attended session, no TTY: fine" 0 "^fine$" "$R1" "$CL; PROC_ROOT=$P_OK; check_person; echo fine"
+expect "--claude: Claude Code from npm (node cli.js): fine" 0 "^fine$" "$R1" "$CL; PROC_ROOT=$P_NPM; check_person; echo fine"
+expect "--claude: no TTY, entrypoint unset (older builds): fine" 0 "^fine$" "$R1" "$CL; unset CLAUDE_CODE_ENTRYPOINT; PROC_ROOT=$P_OK; check_person; echo fine"
+# Negative cases: each one refuses (exit 3), before sudo.
+expect "--claude refused: CI set" 3 "running inside CI \(GITHUB_ACTIONS is set\)" "$R1" "$CL; PROC_ROOT=$P_OK; export GITHUB_ACTIONS=true; check_person"
+expect "--claude refused: not Claude Code's shell (no CLAUDECODE)" 3 "CLAUDECODE isn't 1" "$R1" "$CL; unset CLAUDECODE; PROC_ROOT=$P_OK; check_person"
+expect "--claude refused: headless SDK entrypoint" 3 "runs here as 'sdk-cli', not the interactive terminal CLI" "$R1" "$CL; export CLAUDE_CODE_ENTRYPOINT=sdk-cli; PROC_ROOT=$P_OK; check_person"
+expect "--claude refused: GitHub Action entrypoint" 3 "claude-code-github-action" "$R1" "$CL; export CLAUDE_CODE_ENTRYPOINT=claude-code-github-action; PROC_ROOT=$P_OK; check_person"
+expect "--claude refused: no Claude Code above (flag without Claude)" 3 "not started from a Claude Code session" "$R1" "$CL; PROC_ROOT=$P_NONE; check_person"
+expect "--claude refused: Claude Code without a terminal" 3 "has no terminal" "$R1" "$CL; PROC_ROOT=$P_NOTTY; check_person"
+expect "--claude refused: claude -p" 3 "started with -p" "$R1" "$CL; PROC_ROOT=$P_PRINT; check_person"
+expect "--claude refused: --dangerously-skip-permissions" 3 "started with --dangerously-skip-permissions" "$R1" "$CL; PROC_ROOT=$P_SKIP; check_person"
+expect "--claude refused: bypassPermissions" 3 "permission-mode=bypassPermissions" "$R1" "$CL; PROC_ROOT=$P_BYPASS; check_person"
+expect "--claude refused: auto mode" 3 "permission-mode=auto" "$R1" "$CL; PROC_ROOT=$P_AUTO; check_person"
+expect "--claude refused: no process table" 3 "not started from a Claude Code session" "$R1" "$CL; PROC_ROOT=$T/nonexistent; check_person"
+# As root (after sudo, env_reset: no CLAUDECODE): the process table still decides.
+expect "--claude as root: attended chain: fine" 0 "^fine$" "$R1" "$CL; unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; export FAKE_UID=0; PROC_ROOT=$P_OK; check_person; echo fine"
+expect "--claude as root: no Claude Code above: refused" 3 "not started from a Claude Code session" "$R1" "$CL; unset CLAUDECODE; export FAKE_UID=0; PROC_ROOT=$P_NONE; check_person"
+# Without --claude, Claude Code's shell is refused by the TTY rule, and told about --claude.
+expect "Claude Code's shell without --claude: refused, hint" 3 "not running in a terminal.*--claude" "$R1" "export CLAUDECODE=1; is_tty() { return 1; }; PROC_ROOT=$P_OK; SELF_PID=40; check_person"
+# The flag lists are attended.ts's (one rule in two languages).
+ts_flags="$(sed -n '/^export const CLAUDE_REFUSED_FLAGS = \[/,/\] as const;/p' "$HERE/packages/agent/src/attended.ts" | grep -oE '"--[a-z-]+"' | tr -d '"' | paste -sd' ' -)"
+ts_modes="$(sed -n 's/^export const CLAUDE_REFUSED_MODES = \[\(.*\)\] as const;$/\1/p' "$HERE/packages/agent/src/attended.ts" | tr -d '",' )"
+sh_flags="$( ( source "$SCRIPT"; printf '%s' "$CLAUDE_REFUSED_FLAGS" ) )"
+sh_modes="$( ( source "$SCRIPT"; printf '%s' "$CLAUDE_REFUSED_MODES" ) )"
+[ -n "$ts_flags" ] && [ "$ts_flags" = "$sh_flags" ] && ok || bad "refused flags differ: attended.ts '$ts_flags' vs setup.sh '$sh_flags'"
+[ -n "$ts_modes" ] && [ "$ts_modes" = "$sh_modes" ] && ok || bad "refused modes differ: attended.ts '$ts_modes' vs setup.sh '$sh_modes'"
+
+# Root with --claude: sudo -A with a root-owned system askpass, the password window on this machine's screen.
+RA="$(new_root askpass)"; mkdir -p "$RA/usr/lib/openssh"
+printf '#!/bin/sh\n' >"$RA/usr/lib/openssh/gnome-ssh-askpass"; chmod 755 "$RA/usr/lib/openssh/gnome-ssh-askpass"
+reset_logs
+expect "--claude, not root, desktop + askpass -> sudo -A" 0 "password window opens.*Claude never sees it" "$RA" "$CL; PROC_ROOT=$P_OK; export DISPLAY=:0; ensure_root install; echo NOT-REACHED"
+grep -qx -- "-A -- $SCRIPT install --claude" "$T_LOG/sudo" && ok || bad "--claude sudo argv: $(cat "$T_LOG/sudo" 2>/dev/null)"
+[ "$(cat "$T_LOG/askpass" 2>/dev/null)" = "$RA/usr/lib/openssh/gnome-ssh-askpass" ] && ok || bad "SUDO_ASKPASS: $(cat "$T_LOG/askpass" 2>/dev/null)"
+# Through a symlink (Debian alternatives): the real program is what sudo gets.
+RAL="$(new_root askpass-link)"; mkdir -p "$RAL/usr/lib/ssh"
+printf '#!/bin/sh\n' >"$RAL/usr/lib/ssh/x11-ssh-askpass"; chmod 755 "$RAL/usr/lib/ssh/x11-ssh-askpass"; ln -s ../lib/ssh/x11-ssh-askpass "$RAL/usr/bin/ssh-askpass"
+reset_logs
+expect "--claude: askpass via a symlink resolves to the program" 0 "password window" "$RAL" "$CL; PROC_ROOT=$P_OK; export WAYLAND_DISPLAY=wayland-0; ensure_root install"
+[ "$(cat "$T_LOG/askpass" 2>/dev/null)" = "$RAL/usr/lib/ssh/x11-ssh-askpass" ] && ok || bad "askpass via link: $(cat "$T_LOG/askpass" 2>/dev/null)"
+# Negative cases: no screen, no askpass, or an askpass someone else could change: stop before root (exit 5), sudo never runs.
+for c in "no screen:" "no askpass:rm $RA/usr/lib/openssh/gnome-ssh-askpass" "group-writable askpass:chmod 775 $RA/usr/lib/openssh/gnome-ssh-askpass" \
+	"askpass in a writable dir:chmod 777 $RA/usr/lib/openssh" "askpass not root's:path_meta() { if [ \"\$1\" = $RA/usr/lib/openssh/gnome-ssh-askpass ]; then echo '4242 4242 755'; else stat -c '%u %g %a' -- \"\$1\"; fi; }"; do
+	name="${c%%:*}"; prep="${c#*:}"
+	RA="$(new_root askpass)"; mkdir -p "$RA/usr/lib/openssh"
+	printf '#!/bin/sh\n' >"$RA/usr/lib/openssh/gnome-ssh-askpass"; chmod 755 "$RA/usr/lib/openssh/gnome-ssh-askpass"
+	[ "$name" = "no screen" ] && disp="unset DISPLAY" || disp="export DISPLAY=:0"
+	reset_logs; beforeA="$(snapshot "$RA")"
+	case "$prep" in path_meta*) setup_prep="$prep" ;; "") setup_prep=":" ;; *) eval "$prep"; setup_prep=":" ;; esac
+	expect "--claude, $name: stop before root (exit 5)" 5 "stopped before root.*Nothing was changed.*Run this step yourself, in a terminal on this machine.*\./setup\.sh install" "$RA" "$CL; PROC_ROOT=$P_OK; $disp; $setup_prep; ensure_root install"
+	[ ! -e "$T_LOG/sudo" ] && ok || bad "--claude, $name: sudo ran: $(cat "$T_LOG/sudo")"
+	chmod 755 "$RA/usr/lib/openssh" 2>/dev/null || true
+done
+# Argument parsing: the flag in either place; anything else is a usage error.
+expect "usage: unknown flag" 2 "Usage|setup, run on the machine" "$R1" "main install --yes"
+expect "usage: two commands" 2 "setup, run on the machine" "$R1" "main install remove"
+expect "usage: help --claude is help" 0 "--claude +Only from an attended Claude Code session" "$R1" "main help --claude"
 
 # ---------------------------------------------------------------- step 2: Node
 
@@ -415,6 +499,11 @@ grep -qx "file /usr/local/sbin/sdrr-setup" "$R12/var/lib/sdrr-setup/manifest" &&
 # The commit's relation to origin/main is shown (the fixture has no origin).
 expect "install shows the commit" 0 "no origin/main to compare" "$R12" "make_snapshot >/dev/null; show_commit"
 rm -f "$E12"
+# The same as root with --claude (after sudo -A): enroll is told, and checks the session again itself.
+reset_logs
+R12C="$(inst_root fresh-claude)"
+expect "install --claude as root: all five steps" 0 "Step 4/5: Enroll this machine.*Step 5/5: Done" "$R12C" "$CL; unset CLAUDECODE; export FAKE_UID=0; PROC_ROOT=$P_OK; cmd_install"
+[ "$(cat "$T_LOG/sdrr")" = "$(printf 'doctor --no-bench\nenroll --claude')" ] && ok || bad "--claude sdrr calls: $(cat "$T_LOG/sdrr")"
 reset_logs
 expect "doctor not ready -> stop, no enroll" 1 "isn't ready yet.*Fix: Fix them" "$R12" "export FAKE_UID=0 FAKE_DOCTOR_RC=1; cmd_install"
 grep -q enroll "$T_LOG/sdrr" && bad "enroll ran after a failed doctor" || ok
@@ -487,6 +576,16 @@ reset_logs
 expect "published: on to sudo" 0 "needs root" "$RN" "REPO=$FIX; cmd_install"
 grep -qx -- "-- $SCRIPT install" "$T_LOG/sudo" && ok || bad "published: sudo wasn't asked: $(cat "$T_LOG/sudo" 2>/dev/null)"
 
+# The whole install with --claude: refused in CI before anything (exit 3); an unpublished rack still stops with exit 4 before sudo.
+RNC="$(inst_root unpub-claude)"; beforeNC="$(snapshot "$RNC")"
+reset_logs
+expect "--claude: CI refused by main before anything" 3 "running inside CI" "$RNC" "$CL; PROC_ROOT=$P_OK; export CI=1; REPO=$FIXU; main install --claude"
+expect "--claude: unpublished rack: exit 4, no sudo" 4 "isn't published yet" "$RNC" "$CL; PROC_ROOT=$P_OK; export DISPLAY=:0; REPO=$FIXU; main --claude"
+[ ! -e "$T_LOG/sudo" ] && [ "$(snapshot "$RNC")" = "$beforeNC" ] && ok || bad "--claude unpublished: sudo ran or the machine changed"
+expect "--claude: headless refused by main (claude -p)" 3 "started with -p" "$RNC" "$CL; PROC_ROOT=$P_PRINT; REPO=$FIX; main install --claude"
+expect "--claude: remove refused without Claude Code" 3 "not started from a Claude Code session" "$RNC" "$CL; PROC_ROOT=$P_NONE; main remove --claude"
+[ ! -e "$T_LOG/sudo" ] && ok || bad "--claude refusals: sudo ran: $(cat "$T_LOG/sudo")"
+
 # What counts as published: exactly one rack_config_version, a whole number >= 1, at HEAD (negative cases).
 for body in '{ "rack_config_version": 0 }' '{}' '{ "rack_config_version": "1" }' '{ "rack_config_version": -1 }' \
 	'{ "rack_config_version": 2, "x": { "rack_config_version": 0 } }' 'not json'; do
@@ -552,6 +651,11 @@ expect "installed copy: status (no root)" 0 "sdrr status" "$R12" "export FAKE_UI
 [ "$(sort -u "$T_LOG/sdrr-src")" = "$S12/packages/cli/src/index.ts" ] && ok || bad "installed copy ran: $(sort -u "$T_LOG/sdrr-src")"
 expect "installed copy: pause as a user -> sudo itself" 0 "needs root" "$R12" "export FAKE_UID=1000; REPO=$S12; SETUP_SH=$S12/setup.sh; main pause"
 grep -qx -- "-- $S12/setup.sh pause" "$T_LOG/sudo" && ok || bad "installed copy's sudo argv: $(cat "$T_LOG/sudo" 2>/dev/null)"
+# --claude from the clone: the installed copy through sudo -A and the askpass window, the flag passed on.
+mkdir -p "$R12/usr/lib/openssh"; printf '#!/bin/sh\n' >"$R12/usr/lib/openssh/gnome-ssh-askpass"; chmod 755 "$R12/usr/lib/openssh/gnome-ssh-askpass"
+expect "--claude: pause runs the installed copy with sudo -A" 0 "HANDOVER env SUDO_ASKPASS=$R12/usr/lib/openssh/gnome-ssh-askpass sudo -A -- $E12 pause --claude" "$R12" "$CL; PROC_ROOT=$P_OK; export DISPLAY=:0; main pause --claude"
+expect "--claude: remove, no screen: exit 5, the person runs it" 5 "stopped before root.*\./setup\.sh remove" "$R12" "$CL; PROC_ROOT=$P_OK; main remove --claude"
+rm -rf "$R12/usr/lib/openssh"
 expect "installed copy won't update" 1 "doesn't update.*from your clone" "$R12" "export FAKE_UID=0; REPO=$S12; main update"
 expect "installed copy won't install" 1 "doesn't install" "$R12" "export FAKE_UID=0; REPO=$S12; main install"
 # Nothing installed: pause/test say so; status runs from the clone, never as root.
@@ -677,6 +781,12 @@ old="$(git -C "$T/clone" rev-parse HEAD)"
 sx "$RU2" "REPO=$T/clone; make_snapshot >/dev/null && install_entry >/dev/null" 2>&1
 sx "$RU2" "export FAKE_UID=0 FAKE_UPDATE_RC=1; REPO=$T/clone; cmd_update" >/dev/null 2>&1
 grep -qx "exec /bin/bash $RU2/opt/sdrr/src/$old/setup.sh \"\$@\"" "$RU2/usr/local/sbin/sdrr-setup" && [ -d "$RU2/opt/sdrr/src/$old" ] && ok || bad "a failed update moved the entry point"
+# update --claude as root: sdrr update is told (it checks the attended session again itself).
+RUC="$(inst_root update-claude)"; mk_origin; mkdir -p "$T/clone/node_modules"; echo 'node_modules/' >"$T/clone/.git/info/exclude"
+sx "$RUC" "REPO=$T/clone; make_snapshot >/dev/null && install_entry >/dev/null" 2>&1
+reset_logs
+expect "update --claude: all three steps" 0 "Step 3/3.*sdrr update --claude" "$RUC" "$CL; unset CLAUDECODE; export FAKE_UID=0; PROC_ROOT=$P_OK; REPO=$T/clone; cmd_update"
+[ "$(cat "$T_LOG/sdrr")" = "update --claude" ] && ok || bad "update --claude ran: $(cat "$T_LOG/sdrr" 2>/dev/null)"
 
 # remove_setup refuses entries it didn't write.
 for entry in "tree /etc" "tree /opt/sdrr/node/../../etc" "tree /opt/sdrr/src/../../etc" "tree /opt/sdrr/src/main" "file /etc/passwd" "rmdir /usr" "apt evil;rm" "rmdir /home" "exec rm -rf /"; do

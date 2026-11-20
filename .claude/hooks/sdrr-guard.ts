@@ -68,7 +68,45 @@ const rx = (src: string, flags = "") => new RegExp(src, flags);
 // a project subdirectory like /home/apps/x is fine).
 const HOST_ROOTS = String.raw`(?:/|/var/run|/run|/etc|/root|/home|/proc|/sys|/dev|/var/lib/docker)`;
 
-const BASH_RULES: Array<[Decision, RegExp, string]> = [
+// The commands that change THIS machine for the rack: ./setup.sh (all but
+// status/help), the installed copy sdrr-setup, and the sdrr steps it drives.
+// Used right after CMD (a command word), so a mention in grep or echo isn't matched.
+const MACHINE_STEP = String.raw`(?:(?:\S*/)?setup\.sh\b(?!\s+(?:status|help)\b)|(?:\S*/)?sdrr-setup\b(?!\s+(?:status|help)\b)|(?:npx\s+)?sdrr\s+(?:enroll|update|remove)\b|node\s+\S*cli/src/index\.ts\s+(?:enroll|update|remove)\b)`;
+// Mentions of a machine step anywhere in a command (for the remote/headless denies).
+const MACHINE_WORDS = String.raw`(?:setup\.sh|sdrr-setup|sdrr\s+(?:enroll|update|remove)|index\.ts\s+(?:enroll|update|remove)|join-rack|leave-rack)`;
+
+/**
+ * Rule tiers that depend on the session's live permission mode (the hook
+ * input's `permission_mode`; documented values: default, plan, acceptEdits,
+ * auto, dontAsk, bypassPermissions):
+ *   machine  a step that changes this machine for the rack: allowed (as an
+ *            `ask`, the person's per-step approval) only in Manual
+ *            ("default") or acceptEdits mode; denied in any other mode, and
+ *            when the mode is missing (fail closed). THREAT-MODEL rule 6.
+ *   root     sudo: denied when prompts are skipped (bypassPermissions) or
+ *            auto-answered (dontAsk), else `ask` as before.
+ */
+type Tier = "machine" | "root";
+const MACHINE_MODES = ["default", "acceptEdits"];
+const NO_PROMPT_MODES = ["bypassPermissions", "dontAsk"];
+
+const BASH_RULES: Array<[Decision, RegExp, string, Tier?]> = [
+  // --- Rule 6 (Nico, 2026-11-20): Claude sets up only the machine it runs on,
+  // attended. Never another host over ssh, never headless.
+  ["deny", rx(CMD + String.raw`(?:ssh|scp|sftp|rsync|mosh|pssh|parallel-ssh|pdsh|ansible(?:-playbook)?|salt)\b.*` + MACHINE_WORDS),
+    "Setting up, updating or removing a rack machine from another computer is never allowed (THREAT-MODEL rule 6): " +
+    "a person clones the repo on that machine and runs ./setup.sh there (or `claude` there and /join-rack)."],
+  ["deny", rx(CMD + String.raw`claude\b(?=.*(?:\s-[A-Za-z]*p\b|\s--print\b|--dangerously-skip-permissions|--allow-dangerously-skip-permissions|bypassPermissions|dontAsk|--permission-mode[= ]auto))(?=.*` + MACHINE_WORDS + ")"),
+    "A headless or no-prompt Claude Code run (-p, skip/bypass permissions, dontAsk, auto) never sets up a machine " +
+    "(THREAT-MODEL rule 6): only an attended session where a person approves each step."],
+  // Root is authenticated by the person; Claude never handles the password and never removes the need for one.
+  ["deny", rx(String.raw`\bsudo\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*(?:-[A-Za-z]*[SA][A-Za-z]*\b|--stdin\b|--askpass\b)|\bSUDO_ASKPASS=`),
+    "Feeding sudo a password (sudo -S / --stdin) or choosing its askpass program (sudo -A, SUDO_ASKPASS) from Claude is " +
+    "not allowed: the person types the sudo password themselves, into sudo's own window or their own terminal " +
+    "(THREAT-MODEL rule 6). `./setup.sh <cmd> --claude` picks the root-owned askpass itself."],
+  ["deny", rx(String.raw`\bNOPASSWD\b(?=.*(?:sudoers|\btee\b|>|\bsed\s+-i|\bcp\b|\binstall\b))|(?:^|[\s;&|(])(?:sudoers|/etc/sudoers)\S*(?=.*(?:\btee\b|>|\bsed\s+-i|\bcp\b|\bmv\b|\binstall\b|\bln\b|\bchmod\b|\bchown\b))|\b(?:tee|cp|mv|install|ln|chmod|chown|dd)\b[^;&|]*/etc/sudoers|>\s*/etc/sudoers|` + CMD + String.raw`visudo\b`),
+    "Changing sudoers (NOPASSWD, visudo, writing /etc/sudoers*) is never done by an agent (THREAT-MODEL rule 6): root stays authenticated by the person."],
+
   // --- Rule 6: only a person running `sdrr scan` ever looks at the LAN.
   ["deny", rx(CMD + String.raw`(?:nmap|masscan|zmap|arp-scan|netdiscover|nbtscan|fping|avahi-browse|dns-sd|ssdp-scan)\b`),
     "Network discovery tools are off-limits to agents (THREAT-MODEL rule 6: only a person running " +
@@ -123,14 +161,17 @@ const BASH_RULES: Array<[Decision, RegExp, string]> = [
     "Removing nftables tables/chains can drop the isolation rules. Confirm the target table."],
 
   // --- Root: Nico runs the sudo steps (TEST-PLAN-M2 'Machines').
-  ["ask", rx(CMD + String.raw`sudo\b`),
-    "sudo on this machine: Nico normally runs root steps himself (`! sudo ...`). Approve only if intended."],
   // ./setup.sh installs, updates or removes the rack on this machine (it re-runs
   // itself with sudo). Only `status` and `help` are read-only. Its tests
   // (bash test-setup.sh) and a syntax check (bash -n setup.sh) are not matched.
-  ["ask", rx(CMD + String.raw`(?:bash\s+)?(?:\S*/)?setup\.sh\b(?!\s+(?:status|help)\b)`),
-    "./setup.sh changes this machine (install, enroll, update, remove; it asks for sudo). On s5 Nico runs it " +
-    "himself at the terminal (docs/MANUAL-CHECKLIST.md step 8). Approve only if intended."],
+  // This `ask` IS the person's per-step approval of rule 6 (/join-rack), so it
+  // comes before the sudo rule and only stands in Manual/acceptEdits mode.
+  ["ask", rx(CMD + String.raw`(?:sudo\s+(?:-\S+\s+)*)?(?:bash\s+)?` + MACHINE_STEP),
+    "This changes THIS machine for the rack (install, enroll, update, remove; root is authenticated by you, in sudo's " +
+    "own password window or your own terminal, never through Claude). Approve only if you are at this machine and " +
+    "want this step now (THREAT-MODEL rule 6). On s5 Nico runs it himself at the terminal.", "machine"],
+  ["ask", rx(CMD + String.raw`sudo\b`),
+    "sudo on this machine: Nico normally runs root steps himself (`! sudo ...`). Approve only if intended.", "root"],
 
   // --- Bench: unisolated runs are for local development only.
   ["ask", /\bbench\b.*--allow-unisolated\b/,
@@ -146,13 +187,28 @@ const BASH_RULES: Array<[Decision, RegExp, string]> = [
     "That triggers CI/deploy or merges to main. Confirm."],
 ];
 
-export function checkBash(cmd: string): Verdict {
+/**
+ * The verdict for one Bash command. `mode` is the hook input's
+ * permission_mode (undefined = not sent: the machine tier fails closed).
+ */
+export function checkBash(cmd: string, mode?: string): Verdict {
   if (!cmd) return null;
   const secret = findSecret(cmd);
   if (secret) return ["deny", `The command contains ${secret}. Never put credentials on a command line.`];
   // Line continuations would otherwise hide a flag on the next line.
   const flat = cmd.replace(/\\\n\s*/g, " ");
-  for (const [decision, re, reason] of BASH_RULES) if (re.test(flat)) return [decision, reason];
+  for (const [decision, re, reason, tier] of BASH_RULES) {
+    if (!re.test(flat)) continue;
+    if (tier === "machine" && !MACHINE_MODES.includes(mode ?? "")) {
+      return ["deny", `This step changes this machine for the rack, and this session is in ${mode ? `'${mode}'` : "an unknown"} ` +
+        "permission mode: it runs only where a person approves each step at the prompt (THREAT-MODEL rule 6). " +
+        "Switch to Manual mode (Shift+Tab; not auto, dontAsk or bypass) and try again, or run it yourself in a terminal on this machine."];
+    }
+    if (tier === "root" && NO_PROMPT_MODES.includes(mode ?? "")) {
+      return ["deny", `sudo in '${mode}' mode: nobody would be asked. Root steps need a person (THREAT-MODEL rule 6).`];
+    }
+    return [decision, reason];
+  }
   return null;
 }
 
@@ -181,6 +237,10 @@ export function checkWrite(ti: ToolInput): Verdict {
   const rel = isAbsolute(path) ? relative(REPO, path) : path;
   if (rel === ".git" || rel.startsWith(".git/")) {
     return ["deny", "Writing inside .git/ directly is not allowed; use git commands."];
+  }
+  // Rule 6: root stays authenticated by the person; no agent ever edits sudoers.
+  if (/^\/etc\/sudoers(?:$|\.d\/|\.)/.test(resolve(path || "."))) {
+    return ["deny", "Editing sudoers is never done by an agent (THREAT-MODEL rule 6: the person authenticates root; no NOPASSWD)."];
   }
   if (SECRET_FILE_RE.test(rel)) {
     return ["deny", `${rel} looks like a key/secret file. Keys are never written by an agent ` +
@@ -296,7 +356,7 @@ function emit(decision: Decision, reason: string): void {
 }
 
 export function main(mode: string, stdin: string): void {
-  let payload: { tool_input?: ToolInput; stop_hook_active?: boolean };
+  let payload: { tool_input?: ToolInput; stop_hook_active?: boolean; permission_mode?: unknown };
   try {
     payload = JSON.parse(stdin);
   } catch {
@@ -311,7 +371,10 @@ export function main(mode: string, stdin: string): void {
   }
   const ti = payload?.tool_input ?? {};
   let verdict: Verdict = null;
-  if (mode === "bash") verdict = checkBash(ti.command ?? "");
+  if (mode === "bash") {
+    const pm = typeof payload?.permission_mode === "string" ? payload.permission_mode : undefined;
+    verdict = checkBash(ti.command ?? "", pm);
+  }
   else if (mode === "write") verdict = checkWrite(ti);
   else if (mode === "post") {
     const out = postMarkdown(ti);

@@ -2,7 +2,7 @@
 
 > **Built, not yet run on a real machine.** Every command below is implemented and tested against fakes (no real install, nft or Docker yet; see [MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md)). Setup also needs `config/rack.json` published, which a rack admin does once the broker is deployed (`rack_config_version` above 0; the image digests are already pinned): until then setup runs its checks and stops before `sudo`, changing nothing (see [before the rack is published](#what-happens-before-the-rack-is-published)).
 
-**You set up each machine from that machine.** Clone the repo on it and run `./setup.sh` in a terminal there. Nothing is ever set up from another computer, and no command provisions a machine you aren't sitting at (THREAT-MODEL rule 6). All machines join one rack, in one org, with one rack configuration.
+**You set up each machine from that machine.** Clone the repo on it, then either run `claude` there and type `/join-rack` (Claude Code guides you and runs each step once you approve it), or run `./setup.sh` in a terminal there yourself. Nothing is ever set up from another computer, headless or on a schedule, and no command provisions a machine you aren't sitting at ([THREAT-MODEL rule 6](THREAT-MODEL.md#rule-6-setup-from-an-attended-claude-code-session)). All machines join one rack, in one org, with one rack configuration.
 
 ## Before you start
 
@@ -23,6 +23,30 @@ You need only:
 
 ## Set it up
 
+### With Claude Code (the usual way)
+
+On the machine itself, in a terminal, with [Claude Code](https://code.claude.com) installed and signed in:
+
+```bash
+git clone https://github.com/Saturday-Drive/sd-runner-rack.git
+cd sd-runner-rack
+claude
+```
+
+A fresh session there tells you about `/join-rack`. Type it. Claude:
+
+1. **looks at the machine, read-only** (OS, CPU, RAM, disk, SSD, wired or Wi-Fi, against [HARDWARE.md](HARDWARE.md)), the clone (`main`, no local changes) and `./setup.sh status` (is the rack published yet?);
+2. **explains the plan**: the steps below, what gets installed, how `./setup.sh remove` undoes it, and how root will be authenticated on this machine; it goes ahead only when you say so;
+3. **runs `./setup.sh install --claude`** once you approve it at Claude Code's permission prompt. Then **you type your password into sudo's own password window** on this machine's screen. Claude never sees it, and never asks for it in the chat. With no desktop (or no askpass helper such as `ssh-askpass-gnome`), setup stops before root (exit 5, nothing changed) and prints the one command to run in **your own terminal** on this machine (a second terminal window, or a second ssh session); Claude waits and continues after;
+4. relays each step and the **GitHub device code**: open the link, sign in, enter the code;
+5. **checks the result** (`./setup.sh status`, the two agent services) and gives you the message to send a rack admin, who approves the machine.
+
+`/join-rack status` checks a machine without changing anything; `/leave-rack` removes it (`./setup.sh remove --claude`). Updates the same way: `./setup.sh update --claude`, approved by you.
+
+**The limits ([THREAT-MODEL rule 6](THREAT-MODEL.md#rule-6-setup-from-an-attended-claude-code-session)).** Claude sets up only the machine it is running on, in an attended session in **Manual** permission mode (Shift+Tab until it reads Manual: auto, dontAsk and bypass modes are refused, and so are `claude -p`, SDK and CI runs). Every step that changes the machine needs your approval at the prompt, and root needs your password. Claude never runs setup on another computer, never scans your network, and never schedules anything. The checks behind `--claude` (environment variables, the Claude Code process above setup, the hook's view of the permission mode) are **guardrails, not proof that you're there**: your approval and your password are the real gates, so only approve a step you want, at a machine you're sitting at.
+
+### In a terminal, yourself
+
 On the machine itself, in a terminal:
 
 ```bash
@@ -33,12 +57,12 @@ cd sd-runner-rack
 
 `./setup.sh` walks you through five steps, says what each one does, and stops at the first problem with the fix:
 
-1. **Checks.** A person at a real terminal (it refuses without one, and inside CI), Ubuntu 24.04 or 26.04 on x86_64. Then it runs itself again with `sudo`, saying why. Then **the clone**: it must belong to you, and it and every directory above it must be writable only by you or root (group-writable only by your own private group; never world-writable, so not under `/tmp`), with no local changes and nothing hidden from `git status` (`skip-worktree`, `assume-unchanged`). Root then builds a **root-owned snapshot of exactly your HEAD commit** from git's objects in `/opt/sdrr/src/<commit>` (`git archive` runs as you; root unpacks it and checks it hashes to that commit's tree), and runs everything after this from there, never from your clone's files. It shows the commit and how it relates to `origin/main` (as your clone last fetched it); a commit that isn't on `origin/main` is flagged with a WARNING.
+1. **Checks.** A person at a real terminal (it refuses without one, and inside CI; with `--claude`, an attended Claude Code session on this machine instead of the terminal), Ubuntu 24.04 or 26.04 on x86_64. Then it runs itself again with `sudo`, saying why (with `--claude`: `sudo -A` and sudo's password window, or exit 5). Then **the clone**: it must belong to you, and it and every directory above it must be writable only by you or root (group-writable only by your own private group; never world-writable, so not under `/tmp`), with no local changes and nothing hidden from `git status` (`skip-worktree`, `assume-unchanged`). Root then builds a **root-owned snapshot of exactly your HEAD commit** from git's objects in `/opt/sdrr/src/<commit>` (`git archive` runs as you; root unpacks it and checks it hashes to that commit's tree), and runs everything after this from there, never from your clone's files. It shows the commit and how it relates to `origin/main` (as your clone last fetched it); a commit that isn't on `origin/main` is flagged with a WARNING.
 2. **Node.js 22.** If the machine has a system-wide Node 22.18+ that root may run (owned by root, not group- or world-writable, nothing under `/home`), it uses it. Otherwise it installs the pinned Node 22 to `/opt/sdrr/node/<version>`. **The download is verified before use:** `SHASUMS256.txt` must carry a valid signature from a pinned Node.js release key (`images/keys/`), and the tarball's SHA-256 must match both that signed list and the pin in `images/flavors.Dockerfile` (the same Node the job images use). Never `curl | sh`, never a Node from your home folder (nvm): the agent runs as a service that can't read `/home`.
 3. **`sdrr doctor`.** Checks the [hardware requirements](HARDWARE.md), security updates, VT-x/AMD-V, disk room, sleep settings, wired vs Wi-Fi. A `FAIL` line says what to fix; nothing is installed for the rack until it passes.
 4. **`sdrr enroll`**, guided, in numbered steps:
    1. checks again (root, terminal, not CI, doctor);
-   2. **one plan, one confirmation:** the list of what it will install. You type `yes` (there is no `--yes`);
+   2. **one plan, one confirmation:** the list of what it will install. You type `yes` (there is no `--yes`). With `--claude` there is no terminal to type in: the plan is printed, and your approval of `./setup.sh install --claude` (after `/join-rack` showed you the plan) plus your sudo password are the confirmation;
    3. installs it (below), recording every change;
    4. verifies the loaded firewall rules, then runs the **full discovery self-test** in a real job container and shows each check as `PASS` or `FAIL`. The container must not reach or discover your router, your LAN or this machine, must not misuse the mirrors, and must reach GitHub. **It stops here if anything fails.**
    5. creates this machine's key;
@@ -52,7 +76,7 @@ cd sd-runner-rack
 
 Until a rack admin publishes `config/rack.json` (it is `rack_config_version: 0` on `main` until the broker is deployed; [MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md#65-publish-configrackjson)), no machine can enroll. `./setup.sh` reads the `config/rack.json` **committed** at your clone's HEAD (a local edit doesn't count) and, if it isn't published:
 
-1. runs the step 1 checks that change nothing: a person at a terminal, not CI, Ubuntu 24.04/26.04 on x86_64;
+1. runs the step 1 checks that change nothing: a person at a terminal (or, with `--claude`, an attended Claude Code session), not CI, Ubuntu 24.04/26.04 on x86_64;
 2. **looks for** a system-wide Node 22.18+, and **doesn't install one**: there is nothing to install it for yet;
 3. if it found one, runs `sdrr doctor` from your clone, as you (like `./setup.sh status`);
 4. says it stopped, that **nothing on this machine was changed**, the doctor result, and a `Rack readiness: NOT READY` list of what the admin still has to do (deploy the broker, publish `config/rack.json`, record the runner group id);
@@ -119,7 +143,7 @@ First `sdrr remove`: it revokes the machine with the broker and deletes its runn
 
 Afterwards, `sdrr doctor` should show nothing left behind. If the broker couldn't be reached, remove still cleans the machine, exits 1, and tells you to ask a rack admin to revoke it.
 
-Exit codes for `setup.sh` and every `sdrr` command: 0 ok, 1 problem found or failed, 2 usage error, 3 refused by a safety guard (no terminal, CI, not root, a clone that isn't yours alone, local changes, enroll stopped before registering); `setup.sh` only: 4 the rack isn't published yet (nothing was changed).
+Exit codes for `setup.sh` and every `sdrr` command: 0 ok, 1 problem found or failed, 2 usage error, 3 refused by a safety guard (no terminal, CI, not root, a clone that isn't yours alone, local changes, enroll stopped before registering); `setup.sh` only: 4 the rack isn't published yet (nothing was changed), 5 with `--claude`, the sudo step needs you in a terminal (no password window possible; nothing was changed).
 
 ## (Optional) Find candidate machines on your network
 

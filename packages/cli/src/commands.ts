@@ -32,7 +32,7 @@ import {
   buildAgentConfig as buildFromRack, cachePurge, checkRules, defaultPaths, enroll, enrollHostProblems, githubDeviceFlow, installedAgentDir, installedRackFile,
   isolateTest, jobLimits, loadAgentConfig, loadManifest, loadMachineKey, newRegistry, nftStep, passwdEntry, pauseMachine, realEnrollProbes, removeMachine,
   mirrorOptions, resumeMachine, rulesetSpec, rulesetSpecNow, runSelftest, status, type AgentConfig, type CheckResult, type EnrollDeps, type EnrollPhase,
-  type InstallCtx, type InstallInput, type LoadedConfig, type Step,
+  type InstallCtx, type InstallInput, type LoadedConfig, type PersonMode, type Step,
 } from "@sdrr/agent";
 import { mirrorCatalog } from "@sdrr/mirrors";
 import { runDoctor } from "./doctor/index.ts";
@@ -158,12 +158,19 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
   if (rest.some((a) => /^(--yes|-y|--assume-yes|--non-interactive)$/.test(a))) {
     throw new UsageError(`there is no ${safe(rest.find((a) => a.startsWith("-")))}: a person confirms enrollment at the terminal (THREAT-MODEL rule 6)`);
   }
-  const f = parseFlags(rest, ["help"]);
+  // --claude (THREAT-MODEL rule 6): run by `./setup.sh --claude` from an attended
+  // Claude Code session on this machine. It is not a --yes: it is accepted only
+  // when the process table shows such a session (attended.ts), and the person
+  // has already approved this step at Claude Code's permission prompt and typed
+  // the sudo password into sudo's own window. Claude's shell has no terminal,
+  // so the "type yes" below can't be asked there.
+  const f = parseFlags(rest, ["help", "claude"]);
   if (helpOnly(f, io, help)) return EXIT_OK;
   const m = sys.machine;
+  const mode: PersonMode = f.claude ? "claude" : "terminal";
 
   // Rule 6 first, before even doctor runs. enroll() checks it again itself, not injectable.
-  const early = enrollHostProblems(m.enrollProbes ?? realEnrollProbes());
+  const early = enrollHostProblems(m.enrollProbes ?? realEnrollProbes(), mode);
   if (early.length) throw new EnrollRefused(`refused:\n  - ${early.join("\n  - ")}`);
 
   const report = await runDoctor(sys, { bench: false });
@@ -180,12 +187,19 @@ export async function enrollCmd(rest: string[], sys: Sys, io: Out, help: string)
     ctx: ctxOf(m), manifestPath: MANIFEST,
     preflight: async () => report.checks.filter((x) => x.status === "fail").map((x) => `${x.title}: ${x.detail}`),
     ...(m.enrollProbes ? { probes: m.enrollProbes } : {}),
+    mode,
     phase: (ph) => io.out(`\nStep ${ENROLL_PHASES.indexOf(ph) + 1}/${ENROLL_PHASES.length}: ${PHASE_TITLES[ph]}\n`),
     confirm: async (plan) => {
       io.out(`This sets up the machine for the rack (runtime ${c.runtime}, ${c.slots} slot${c.slots > 1 ? "s" : ""}, rack config version ${built.value.rack.version}, broker ${c.broker_url}):\n`);
       plan.forEach((s, i) => io.out(`  ${i + 1}. ${s.title}\n`));
       io.out("Then it runs the full isolation self-test, creates this machine's key, and asks you to sign in to GitHub.\n");
       io.out("Everything is recorded; ./setup.sh remove undoes all of it.\n");
+      if (mode === "claude") {
+        // The person's yes was the permission prompt for `./setup.sh --claude`
+        // (after Claude showed this plan, /join-rack) plus their sudo password.
+        io.out("Confirmed in Claude Code: you approved `./setup.sh --claude` and typed the sudo password yourself.\n");
+        return true;
+      }
       // One confirmation, and only the word itself: there is no --yes (rule 6).
       const answer = await m.ask("Install all of this and enroll this machine? Type yes to continue: ");
       return answer !== null && /^\s*yes\s*$/i.test(answer);
@@ -446,12 +460,13 @@ function versionLine(dir: string | null, rootDir: string, l: LoadedConfig | null
  *   5. before/after versions.
  */
 export async function updateCmd(rest: string[], sys: Sys, io: Out, help: string): Promise<number> {
-  const f = parseFlags(rest, ["help"]);
+  const f = parseFlags(rest, ["help", "claude"]);
   if (helpOnly(f, io, help)) return EXIT_OK;
   const m = sys.machine;
   requireRoot(m, "update");
-  // Rule 6: an update installs new root code and restarts the services, so only a person at a terminal runs it (never a timer or CI).
-  const person = enrollHostProblems(m.enrollProbes ?? realEnrollProbes());
+  // Rule 6: an update installs new root code and restarts the services, so only a person runs it
+  // (at a terminal, or approving it in an attended Claude Code session: --claude), never a timer or CI.
+  const person = enrollHostProblems(m.enrollProbes ?? realEnrollProbes(), f.claude ? "claude" : "terminal");
   if (person.length) throw new GuardRefused(`refused:\n  - ${person.join("\n  - ")}`);
   requireEnrolled(m, "update");
   const before = await enrolledConfig(m);

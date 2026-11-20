@@ -27,7 +27,7 @@ description: How to edit sd-runner-rack's design docs — house style, the ✅/�
 | A caching rule or mirror | CACHING (source), NETWORK-ISOLATION `sdrr-svc`, USING-THE-RACK, THREAT-MODEL risks |
 | A CLI command | ARCHITECTURE components (source), README quickstart, INSTALL, SECURITY, `packages/cli/README.md` |
 | Broker API / hardening | ARCHITECTURE (source), ADMIN-SETUP, USING-THE-RACK (capacity/fallback), `broker/README.md`, `packages/shared/src/api.ts` |
-| `setup.sh`, enroll, remove, a manual check | INSTALL, MANUAL-CHECKLIST (with its source map), `/s5-setup` |
+| `setup.sh`, enroll, remove, a manual check | INSTALL, MANUAL-CHECKLIST (with its source map), `/s5-setup`, `/join-rack` and `/leave-rack` |
 | Any code change | the code change map in the `sdrr-code` skill |
 | Hardware requirement | HARDWARE (source), INSTALL, PERFORMANCE tiers |
 | A decision gets made | ROADMAP: move from "Open" to "Decided"; remove "open decision" wording everywhere else |

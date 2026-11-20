@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # sd-runner-rack: set up THIS machine as a rack runner, from a clone of the
 # repo on this machine (docs/INSTALL.md). Nothing is ever set up from
-# another computer, and nothing runs without a person at this terminal
-# (THREAT-MODEL rule 6).
+# another computer, and nothing runs without a person: at this terminal, or
+# (--claude) approving each step in an attended Claude Code session on this
+# machine, typing the sudo password themselves (THREAT-MODEL rule 6).
 #
 #   ./setup.sh            install: checks, Node 22, doctor, guided enroll
 #   ./setup.sh status     how this machine is doing (no sudo)
@@ -79,6 +80,30 @@ CI_VARS="CI GITHUB_ACTIONS GITLAB_CI BUILDKITE JENKINS_URL TF_BUILD TEAMCITY_VER
 # The only PATH any command run for root or for the owner gets.
 SAFE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+# ---- the attended Claude Code path (THREAT-MODEL rule 6, Nico 2026-11-20)
+# `./setup.sh <cmd> --claude`: Claude Code runs this, for THIS machine, in an
+# attended interactive session, and the person approves each step at Claude
+# Code's permission prompt. Claude Code's shell has no terminal (stdin is
+# /dev/null, no controlling TTY), so in this mode the TTY check is replaced
+# by claude_problems (the process table) and sudo asks for the password in
+# a root-owned askpass window on this machine's screen (sudo -A): the
+# password goes from that window to sudo, never through Claude. With no such
+# window, setup stops before root and the person runs that one step in their
+# own terminal (EXIT_ROOT_STEP). A guardrail, not proof that a person is
+# there: the permission prompt and the person-typed password are the gates.
+ATTENDED=""                 # "claude" with --claude
+PROC_ROOT="/proc"           # the process table (tests: a fake one)
+SELF_PID=""                 # where the ancestor walk starts ("" = $$; tests set it)
+# Same lists as packages/agent/src/attended.ts (test-setup.sh checks they match).
+CLAUDE_REFUSED_FLAGS="--print --dangerously-skip-permissions --allow-dangerously-skip-permissions --permission-prompt-tool --input-format --output-format --sdk-url"
+CLAUDE_REFUSED_MODES="bypassPermissions dontAsk auto"
+# Askpass helpers sudo may run (root-owned system programs only, never a file
+# from the clone: whoever controls the clone could make it keep the password).
+ASKPASS_CANDIDATES="/usr/bin/ssh-askpass /usr/lib/openssh/gnome-ssh-askpass /usr/bin/ksshaskpass /usr/bin/lxqt-openssh-askpass /usr/lib/ssh/x11-ssh-askpass"
+# Exit code when --claude can't get the person's root password through a
+# window: nothing was changed, the person runs this step in a terminal.
+EXIT_ROOT_STEP=5
+
 # ---------------------------------------------------------------- output
 
 say()  { printf '%s\n' "$*"; }
@@ -103,17 +128,135 @@ hand_over() { exec "$@"; }
 is_tty() { [ -t 0 ] && [ -t 1 ]; }
 my_uid() { id -u; }
 
-# Rule 6: a person at a real terminal, outside any CI. Checked before sudo
-# too, because sudo's env_reset would hide the CI variables afterwards.
+# Rule 6: a person at a real terminal (or, with --claude, an attended Claude
+# Code session on this machine), outside any CI. Checked before sudo too,
+# because sudo's env_reset would hide the CI variables afterwards.
 check_person() {
-	is_tty || refuse "not running in a terminal (stdin and stdout must be a TTY)" \
-		"Only a person at this machine's terminal may set it up: open a terminal on it (or ssh -t into it) and run ./setup.sh there."
+	if [ "$ATTENDED" = claude ]; then
+		check_attended
+	else
+		is_tty || refuse "not running in a terminal (stdin and stdout must be a TTY)" \
+			"Only a person at this machine's terminal may set it up: open a terminal on it (or ssh -t into it) and run ./setup.sh there. From an attended Claude Code session on this machine: ./setup.sh <command> --claude (you approve each step)."
+	fi
 	local v
 	for v in $CI_VARS; do
 		if [ -n "${!v:-}" ]; then
 			refuse "running inside CI ($v is set)" "A rack machine is set up by a person, never by automation (THREAT-MODEL rule 6)."
 		fi
 	done
+}
+
+# proc_stat <pid>: "comm<TAB>ppid<TAB>tty_nr" from /proc/<pid>/stat (comm can
+# hold spaces and parentheses: it ends at the LAST ")"). Returns 1 if unreadable.
+proc_stat() {
+	local line="" comm rest ppid tty
+	{ IFS= read -r line <"$PROC_ROOT/$1/stat" || [ -n "$line" ]; } 2>/dev/null || return 1
+	case "$line" in *"("*")"*) ;; *) return 1 ;; esac
+	comm="${line#*(}"; comm="${comm%)*}"
+	rest="${line##*)}"
+	read -r _ ppid _ _ tty _ <<<"$rest"
+	[[ "$ppid" =~ ^[0-9]+$ ]] && [[ "$tty" =~ ^-?[0-9]+$ ]] || return 1
+	printf '%s\t%s\t%s' "$comm" "$ppid" "$tty"
+}
+
+# is_claude <comm> <argv...>: Claude Code itself (the native binary, or node
+# running the npm package's cli.js).
+is_claude() {
+	local comm="$1"; shift
+	[ "$comm" = claude ] && return 0
+	[ "$#" -ge 1 ] && [ "${1##*/}" = claude ] && return 0
+	[ "$#" -ge 2 ] || return 1
+	[[ "$2" =~ (^|/)@anthropic-ai/claude-code/cli\.m?js$ ]] || [ "${2##*/}" = claude ]
+}
+
+# refused_flags <argv...>: the headless / no-prompt flags in a Claude Code
+# command line, space-separated ("" = none). Same rules as attended.ts.
+refused_flags() {
+	local found="" a name v i args=("$@")
+	for (( i=1; i<${#args[@]}; i++ )); do
+		a="${args[i]}"
+		[ "$a" = -- ] && break
+		name="${a%%=*}"
+		if [[ " $CLAUDE_REFUSED_FLAGS " == *" $name "* ]]; then found="$found $name"
+		elif [[ "$a" =~ ^-[A-Za-z]*p[A-Za-z]*$ ]]; then found="$found -p"
+		elif [ "$name" = --permission-mode ]; then
+			if [[ "$a" == *=* ]]; then v="${a#*=}"; else v="${args[i+1]:-}"; fi
+			[[ " $CLAUDE_REFUSED_MODES " == *" $v "* ]] && found="$found --permission-mode=$v"
+		fi
+	done
+	printf '%s' "${found# }"
+}
+
+# claude_problems: why this process isn't run from an attended interactive
+# Claude Code session ("" = it is). Walks the process table up from this
+# process: the NEAREST Claude Code ancestor must have a controlling terminal
+# and none of the refused flags. Read from /proc, so it holds after sudo too.
+claude_problems() {
+	local pid="${SELF_PID:-$$}" i st comm ppid tty argv flags
+	for (( i=0; i<64; i++ )); do
+		st="$(proc_stat "$pid")" || break
+		IFS=$'\t' read -r comm ppid tty <<<"$st"
+		if [ "$pid" != "${SELF_PID:-$$}" ]; then
+			argv=()
+			[ -r "$PROC_ROOT/$pid/cmdline" ] && mapfile -d '' -t argv <"$PROC_ROOT/$pid/cmdline" 2>/dev/null
+			if is_claude "$comm" "${argv[@]}"; then
+				[ "$tty" != 0 ] || { echo "Claude Code (pid $pid) has no terminal: a headless or background session can't set up a machine"; return; }
+				flags="$(refused_flags "${argv[@]}")"
+				[ -z "$flags" ] || { echo "Claude Code (pid $pid) was started with $flags: setup needs a session where a person approves each step"; return; }
+				return 0
+			fi
+		fi
+		[ "$ppid" -gt 1 ] && [ "$ppid" != "$pid" ] || break
+		pid="$ppid"
+	done
+	echo "not started from a Claude Code session (no claude process above this one)"
+}
+
+# --claude: an attended Claude Code session on this machine, nothing else.
+check_attended() {
+	local p fix="--claude is only for an attended Claude Code session on this machine (claude in a terminal, Manual mode, you approve each step). At a terminal yourself: run ./setup.sh without --claude."
+	if [ "$(my_uid)" != 0 ]; then
+		# Before sudo only: env_reset clears these for root.
+		[ "${CLAUDECODE:-}" = 1 ] || refuse "--claude, but this isn't Claude Code's shell (CLAUDECODE isn't 1)" "$fix"
+		case "${CLAUDE_CODE_ENTRYPOINT:-cli}" in
+			cli) ;;
+			*) refuse "--claude, but Claude Code runs here as '${CLAUDE_CODE_ENTRYPOINT}', not the interactive terminal CLI (headless, SDK, CI or an editor)" "$fix" ;;
+		esac
+	fi
+	p="$(claude_problems)"
+	[ -z "$p" ] || refuse "$p" "$fix"
+}
+
+# The askpass helper sudo shows its password window with (--claude): a
+# root-owned system program, every directory above it root's alone, and a
+# screen on this machine to show it on. Returns 1 when there is none.
+find_askpass() {
+	local a f o m
+	[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 1
+	for a in $ASKPASS_CANDIDATES; do
+		# -f: through the alternatives symlinks to the real program, which is what runs.
+		f="$(readlink -f -- "$R$a" 2>/dev/null)" || continue
+		[ -f "$f" ] && [ -x "$f" ] || continue
+		read -r o _ m <<<"$(path_meta "$f")"
+		[ "$o" = "$ROOT_OWNER" ] && ! (( 8#$m & 8#022 )) || continue
+		[ -z "$(root_dir_problem "$(dirname "$f")")" ] || continue
+		printf '%s' "$f"
+		return 0
+	done
+	return 1
+}
+
+# --claude and sudo can't get the password through a window: stop before
+# root (nothing changed) and say exactly what the person runs themselves.
+root_step_for_person() {
+	{
+		printf '\nsetup.sh: stopped before root: this step needs your sudo password, and Claude Code\x27s shell has no terminal to ask for it in (Claude never handles your password). Nothing was changed.\n'
+		printf '  Run this step yourself, in a terminal on this machine (another terminal window, or another ssh session into it):\n'
+		printf '    cd %q && ./setup.sh %s\n' "$REPO" "$1"
+		printf '  Then tell Claude it is done: it checks the result with ./setup.sh status.\n'
+		printf '  (For a password window instead, on a machine with a desktop: an askpass helper such as ssh-askpass-gnome, then ./setup.sh %s --claude again.)\n' "$1"
+	} >&2
+	exit "$EXIT_ROOT_STEP"
 }
 
 # Ubuntu 24.04 or 26.04 on x86_64 only, for v1 (docs/HARDWARE.md).
@@ -132,6 +275,12 @@ check_os() {
 ensure_root() {
 	[ "$(my_uid)" = 0 ] && return 0
 	say "This step changes the system (services, a locked system user, firewall rules), so it needs root."
+	if [ "$ATTENDED" = claude ]; then
+		local ap
+		ap="$(find_askpass)" || root_step_for_person "$1"
+		say "Running it again with sudo: a password window opens on this machine's screen. Type your password there yourself (Claude never sees it)."
+		exec env SUDO_ASKPASS="$ap" sudo -A -- "$SETUP_SH" "$@" --claude
+	fi
 	say "Running it again with sudo: you may be asked for your password."
 	exec sudo -- "$SETUP_SH" "$@"
 }
@@ -457,7 +606,15 @@ use_installed() {
 	[ -e "$e" ] || [ -L "$e" ] || return 1
 	p="$(entry_problem)"
 	[ -z "$p" ] || refuse "the installed $ENTRY_REL isn't safe to run as root: $p" "Run ./setup.sh from your clone to reinstall it, or ask a rack admin."
-	if [ "$cmd" = status ] || [ "$(my_uid)" = 0 ]; then hand_over "$e" "$cmd"; return 0; fi
+	local claude=(); [ "$ATTENDED" = claude ] && claude=(--claude)
+	if [ "$cmd" = status ] || [ "$(my_uid)" = 0 ]; then hand_over "$e" "$cmd" "${claude[@]}"; return 0; fi
+	if [ "$ATTENDED" = claude ]; then
+		local ap
+		ap="$(find_askpass)" || root_step_for_person "$cmd"
+		say "This needs root: running the installed copy ($ENTRY_REL) with sudo, not this clone. A password window opens on this machine's screen: type your password there yourself (Claude never sees it)."
+		hand_over env SUDO_ASKPASS="$ap" sudo -A -- "$e" "$cmd" --claude
+		return 0
+	fi
 	say "This needs root: running the installed copy ($ENTRY_REL) with sudo, not this clone. You may be asked for your password."
 	hand_over sudo -- "$e" "$cmd"
 }
@@ -811,7 +968,8 @@ cmd_install() {
 	fi
 	show_commit
 	local rc=0
-	sdrr enroll || rc=$?
+	# --claude: enroll checks the attended session itself again (from /proc), and prints the plan instead of asking "yes" (no terminal).
+	if [ "$ATTENDED" = claude ]; then sdrr enroll --claude || rc=$?; else sdrr enroll || rc=$?; fi
 	case "$rc" in
 		0) ;;
 		3) die "enroll stopped before registering this machine (see above)" "Fix the cause and run ./setup.sh again: it resumes. To undo what was installed: ./setup.sh remove." ;;
@@ -863,7 +1021,7 @@ cmd_update() {
 	step 2 3 "Node.js for the agent (the pinned version may have changed)"
 	ensure_node
 	step 3 3 "Refresh the agent and rack config, verify the rules, full self-test, restart (sdrr update)"
-	sdrr update
+	if [ "$ATTENDED" = claude ]; then sdrr update --claude; else sdrr update; fi
 	install_entry
 	prune_snapshots
 }
@@ -954,8 +1112,18 @@ Until a rack admin publishes config/rack.json, ./setup.sh runs its checks
 (terminal, OS, Node, doctor), says what the admin still has to do, and
 stops with exit 4 before sudo, installing or changing anything.
 
+  --claude              Only from an attended Claude Code session on this
+                        machine (/join-rack): you approve each step at
+                        Claude Code's prompt, and type the sudo password
+                        into sudo's own password window, never into Claude.
+                        Refused in CI, headless (claude -p), a bypass or
+                        auto mode, or without Claude Code above it. With no
+                        password window possible, it stops (exit 5) and you
+                        run that one step yourself in a terminal.
+
 Exit codes: 0 ok, 1 failed (the message says how to fix it), 2 usage,
-3 refused by a safety guard, 4 the rack isn't published yet (nothing changed).
+3 refused by a safety guard, 4 the rack isn't published yet (nothing changed),
+5 --claude: this step needs you to type the sudo password in a terminal (nothing changed).
 EOF
 }
 
@@ -986,13 +1154,24 @@ cmd_local() {
 }
 
 main() {
-	local cmd="${1:-install}"
-	[ "$#" -gt 0 ] && shift
-	[ "$#" = 0 ] || { usage >&2; exit 2; }
+	# [command] [--claude], in either order; nothing else.
+	local cmd="" a
+	for a in "$@"; do
+		case "$a" in
+			--claude) ATTENDED=claude ;;
+			-h|--help|help) [ -z "$cmd" ] && cmd=help || { usage >&2; exit 2; } ;;
+			-*) usage >&2; exit 2 ;;
+			*) [ -z "$cmd" ] && cmd="$a" || { usage >&2; exit 2; } ;;
+		esac
+	done
+	cmd="${cmd:-install}"
 	# Running as the installed copy (a snapshot has the marker and no .git).
 	if [ -f "$REPO/$SNAP_MARK" ] && [ ! -e "$REPO/.git" ]; then
 		SNAP="$REPO" COMMIT="$(head -c 40 "$REPO/$SNAP_MARK")"
 	fi
+	# --claude: the attended Claude Code session is checked first, for every
+	# command (also remove, pause, resume, test), before sudo or anything else.
+	[ "$ATTENDED" != claude ] || [ "$cmd" = help ] || check_person
 	case "$cmd" in
 		install) cmd_install ;;
 		status|pause|resume|test) use_installed "$cmd" || cmd_local "$cmd" ;;
