@@ -34,7 +34,7 @@ No runtime or dev dependencies beyond the workspace's TypeScript: the Worker bin
 | POST | `/logs` | machine signature | approved/unhealthy machines, runners the broker minted for them, once per runner (reserved before the R2 write), ≤ 8 MiB gzip, ≤ 16 MiB decompressed (413 past it), redacted as a stream |
 | GET | `/logs/{runner}` | user token (`runner-rack-admins`) | gzip tarball; reads are audited |
 
-Error codes the agent and CLI must handle: `bad_request` (400), `unauthorized` (401, the same body for every signature failure), `forbidden` (403), `not_found` (404), `conflict` (409), `slot_busy` (409: the slot's runner is still registered and online), `too_large` (413), `rate_limited` (429), `rack_paused` (503: watchdog drift, stale or missing verdict, or group not configured), `rack_full` (503), `github_error` (502), `internal` (500, fixed message).
+Error codes the agent and CLI must handle: `bad_request` (400), `unauthorized` (401, the same body for every signature failure), `forbidden` (403), `not_found` (404), `conflict` (409), `slot_busy` (409: the slot's runner is still registered and online), `too_large` (413), `rate_limited` (429), `rack_paused` (503: watchdog drift, stale or missing verdict, or group not configured), `rack_full` (503), `not_configured` (503: a `REPLACE_WITH_` placeholder or a missing App value in the Worker env; every request, and the cron does nothing; `check-deploy.ts` refuses such a deploy), `github_error` (502), `internal` (500, fixed message).
 
 ## Cron (every 5 minutes)
 

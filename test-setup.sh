@@ -484,6 +484,18 @@ expect "an uncommitted rack.json doesn't count" 4 "isn't published yet" "$RN" "R
 printf '{ "rack_config_version": 0 }\n' >"$FIXU/config/rack.json"; "${G[@]}" -C "$FIXU" add config/rack.json; "${G[@]}" -C "$FIXU" commit -qm "back to version 0"
 expect "published: 1 counts" 0 "^yes$" "$RN" "REPO=$FIX; rack_published && echo yes"
 
+# This repo itself, at HEAD: while its committed rack.json is unpublished (as on main until the
+# broker exists), a fresh clone of it stops the same way and names what the admin still has to do.
+if grep -qE '"rack_config_version"[[:space:]]*:[[:space:]]*0\b' "$HERE/config/rack.json"; then
+	RH="$(new_root this-repo)"; beforeRH="$(snapshot "$RH")"
+	reset_logs
+	expect "this repo's HEAD: not published, exit 4" 4 "No system-wide Node.*isn't published yet.*Nothing on this machine was changed.*deploy the broker: broker/wrangler.toml still has placeholders \(database_id, GITHUB_APP_ID, GITHUB_INSTALLATION_ID, GITHUB_CLIENT_ID\).*publish config/rack.json \(it is rack_config_version 0\).*group_id is null" \
+		"$RH" "REPO=$HERE; cmd_install"
+	[ "$(snapshot "$RH")" = "$beforeRH" ] && [ ! -e "$T_LOG/sudo" ] && [ ! -e "$T_LOG/sdrr" ] && ok || bad "this repo's HEAD: something changed or ran"
+	# SDRR_SHOW=1 bash test-setup.sh prints what a person on a machine without Node sees.
+	[ -z "${SDRR_SHOW:-}" ] || sx "$RH" "REPO=$HERE; cmd_install" 2>&1 </dev/null | sed "s#$RH##g"
+fi
+
 # The readiness line: status (nothing installed, as a user) says what's missing, or that it's ready.
 reset_logs
 expect "status: readiness, unpublished" 0 "Rack readiness: NOT READY: this machine can't enroll yet.*$UNPUB_TODO.*sdrr status" "$RN" "REPO=$FIXU; main status"

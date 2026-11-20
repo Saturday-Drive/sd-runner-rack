@@ -172,13 +172,13 @@ The lock is tested in step 12.6.
 
 - [ ] Optional alert channel: `npx wrangler secret put ALERT_WEBHOOK_URL` (a Slack incoming webhook, https only).
 - [ ] `[observability] enabled = false` stays off. 🔶 Before ever turning it on: on a **test deploy**, send a request with a dummy token and confirm Workers Logs never records the `Authorization` header or the `x-sdrr-*` signature headers (search the logs for the dummy value). Requests carry user tokens and machine signatures.
-- [ ] Deploy, **from `main` only**:
+- [ ] Deploy, **from `main` only**. First the placeholder check (it exits 1 and names every `REPLACE_WITH_` setting still left; `GITHUB_ORG_ID` is already `67600703`):
   ```bash
-  cd broker && npx wrangler deploy
+  cd broker && node check-deploy.ts && npx wrangler deploy
   npx wrangler tail          # leave it running for step 5.1
   ```
 
-**Expect:** the deploy prints the route; `tail` shows the cron every 5 minutes.
+**Expect:** `check-deploy: … has no placeholders.`, then the deploy prints the route; `tail` shows the cron every 5 minutes. 🔶 `wrangler.toml`'s `[build] command = "node check-deploy.ts"` should make `wrangler deploy` itself refuse a file with placeholders: confirm once that the deploy output shows the custom build running. A Worker that somehow runs with a placeholder answers every request `503 not_configured` and its cron does nothing (tested against fakes, `broker/test/config-check.test.ts`).
 
 ## Step 5: Checks against the real GitHub (broker only)
 
@@ -266,17 +266,37 @@ jobs:
 
 **Who:** Nico. **Where:** WSL (cosign installed from its signed release).
 
-For each image (example for `sdrr-base`):
+The digests from the first publish (run `44639545571` on `main`, commit `51c1e37`) are **already pinned** by PR #12 ("v1-rack-config"): `images/flavors.json` (`digest`) and `OUR_IMAGE_DIGESTS` in `packages/mirrors/src/catalog.ts`. Each was read from that run's job logs: the build step's `exporting manifest list sha256:…` is the same value the sign step passed to `cosign sign` (its `DIGEST:` line, then `Pushing signature to: ghcr.io/saturday-drive/<name>`). They were **not** verified by pulling or with `cosign verify`: the `gh` token used had no `read:packages`, so ghcr refused. That check is yours, once, with registry access:
+
+| Image | Digest |
+|---|---|
+| `sdrr-base` | `sha256:144d801dbd199f3e568d2ca6edaeaffe682db27144b24f372c61294052eca3aa` |
+| `sdrr-node` | `sha256:9afc5cdce90e488ecc4f2fecd1d9471909f7ccbe31be95788e01390be3b9cd2a` |
+| `sdrr-php` | `sha256:d3cbd709eb29b8c0d77988e1de509144130816a10c12db944956e149a5167fee` |
+| `sdrr-unbound` | `sha256:c6f781817ad71b9fe892258aa5c5828daab9fbad227ff5c2743abbde0c489828` |
+| `sdrr-verdaccio` | `sha256:bf28aab7d1ef9fcfc5bdd8a4176cf83268964c0d605dd5c1394b1435ef6ee0c5` |
+| `sdrr-apt-cacher-ng` | `sha256:52d1bb611dfc0595d802bec8582777f9fae6a3dac52d29cc9c2fd4d505705953` |
 
 ```bash
-cosign verify ghcr.io/saturday-drive/sdrr-base@sha256:<digest> \
-  --certificate-identity-regexp '^https://github.com/Saturday-Drive/sd-runner-rack/.github/workflows/images.yml@refs/heads/main$' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+# WSL (an admin with read access to the packages; `gh auth refresh -s read:packages` and
+# `gh auth token | docker login ghcr.io -u <login> --password-stdin`), then on s5 before enroll:
+for ref in \
+  sdrr-base@sha256:144d801dbd199f3e568d2ca6edaeaffe682db27144b24f372c61294052eca3aa \
+  sdrr-node@sha256:9afc5cdce90e488ecc4f2fecd1d9471909f7ccbe31be95788e01390be3b9cd2a \
+  sdrr-php@sha256:d3cbd709eb29b8c0d77988e1de509144130816a10c12db944956e149a5167fee \
+  sdrr-unbound@sha256:c6f781817ad71b9fe892258aa5c5828daab9fbad227ff5c2743abbde0c489828 \
+  sdrr-verdaccio@sha256:bf28aab7d1ef9fcfc5bdd8a4176cf83268964c0d605dd5c1394b1435ef6ee0c5 \
+  sdrr-apt-cacher-ng@sha256:52d1bb611dfc0595d802bec8582777f9fae6a3dac52d29cc9c2fd4d505705953; do
+  cosign verify "ghcr.io/saturday-drive/$ref" \
+    --certificate-identity 'https://github.com/Saturday-Drive/sd-runner-rack/.github/workflows/images.yml@refs/heads/main' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null && echo "OK $ref" || echo "FAILED $ref"
+done
 ```
 
-**Expect:** exit 0, and the printed claims name this repo's `images.yml@refs/heads/main`. A failure, or any other workflow or ref: stop, and don't pin that digest.
+**Expect:** six `OK` lines (cosign prints the verified claims on stderr: this repo's `images.yml@refs/heads/main`). Any `FAILED`, or any other workflow or ref: stop, don't enroll, and revert that pin by PR. Until a digest is pinned the agent refuses to start that flavor or mirror (`flavorImage`, `runnable`): fail closed. `npm test` checks every flavor and every mirror that runs by default has a well-formed digest, and that `config/rack.draft.json` names the same ones.
 
-- [ ] By PR: each flavor's digest in `images/flavors.json` (`digest`), and the unbound / apt-cacher-ng / verdaccio digests in `packages/mirrors/src/catalog.ts` (`image.digest`). **Expect:** `npm test` passes. Until this lands the agent refuses to start a flavor or our own mirror images (`flavorImage`, `runnable`): fail closed.
+- [ ] Run the loop on WSL once, then on s5 before step 8.
+- [ ] **Pins move only by reviewed PR.** The weekly rebuild (Mondays) and every merge that touches `images/` or `packages/mirrors/` publish **new** digests; nothing opens a digest-bump PR for them (only `watch-runner` opens PRs, for `actions/runner`). To move: take the digests from that run's logs, `cosign verify` them as above, change `images/flavors.json`, `OUR_IMAGE_DIGESTS` and `config/rack.draft.json` in one PR (CI fails if they disagree), and, once the rack is published, re-run step 6.5 in the same PR. Don't delete the package versions that are pinned.
 
 ### 6.4 Runner pin PRs
 
@@ -284,6 +304,28 @@ cosign verify ghcr.io/saturday-drive/sdrr-base@sha256:<digest> \
 
 - [ ] The `watch-runner` job opens a PR when a new `actions/runner` release is 14+ days old. That needs "Allow GitHub Actions to create and approve pull requests" for this repo. If it stays off (USING-THE-RACK recommends off for rack repos), the job pushes the branch and opens an **issue** instead; open the PR by hand.
 - [ ] PRs opened with `GITHUB_TOKEN` don't trigger other workflows: push an empty commit to the PR branch (or re-run CI) so `ci` and `images` run on it.
+- [ ] A runner pin PR changes `runnerVersion` but not the flavor digests: CI fails `config/rack-draft.test.ts` until `config/rack.draft.json`'s `runner_version` follows. After it merges, the publish job builds flavors on the new runner: pin those digests (6.3) before the rack uses them.
+
+### 6.5 Publish `config/rack.json`
+
+*New: PR #12. Needs step 4 (the broker deployed, its URL known, `broker/wrangler.toml` filled in on `main`) and 6.3.*
+
+**Who:** a rack admin. **Where:** WSL, in a clean checkout of `main` after `npm ci --ignore-scripts`.
+
+Every setting except the broker URL is already decided and reviewed in `config/rack.draft.json` (runtime `gvisor`, the pinned images, `actions/runner` 2.338.2, the mirror network and the three default mirrors, limits). `rack_config_version` stays `0` on `main` until this step: machines don't enroll and the broker mints nothing.
+
+```bash
+git switch -c publish-rack-config origin/main
+node config/publish-rack.ts --broker-url https://<the broker's host> --dry-run   # look first
+node config/publish-rack.ts --broker-url https://<the broker's host>
+git add config/rack.json && git commit -m "config: publish rack.json (version 1)"
+```
+
+**Expect:** `Wrote …/config/rack.json: rack_config_version 1.` and `rack config hash <64 hex>`, "the agent's loader and the broker's reader both accept it and agree on this hash". It refuses (exit 1, nothing written) for an `http` URL, an IP address, `localhost`, `.local`/`.internal`/`.lan`/`.test` and other reserved names, `workers.dev`, a port or path, a `REPLACE_WITH`/`<…>` placeholder, while `broker/wrangler.toml` still has placeholders, and when the draft disagrees with `images/flavors.json` or the mirror catalog. If `group_id` is still null it says the rack stays paused until that PR is deployed too.
+
+- [ ] Open the PR, get it reviewed, merge. CI runs the same checks on the committed file (`config/rack.test.ts`).
+- [ ] Deploy the broker from `main` (4.4): it bundles the new file. Until then `/jit` answers `rack_paused` "isn't published yet".
+- [ ] Later changes: edit the draft, re-run the command (it bumps the version), same PR flow, deploy, then `./setup.sh update` on every machine.
 
 ## Step 7: Prepare s5
 
@@ -380,6 +422,20 @@ sudo nft -c -f /tmp/sdrr.nft && echo "syntax ok"
 **Expect:** `syntax ok` (`-c` checks without loading).
 **Proves:** both tables, as generated, are accepted by s5's kernel and nft.
 
+### 7.8 The clone test, before the rack is published
+
+*New: PR #12. Can run any time while `config/rack.json` on `main` is `rack_config_version: 0`.*
+
+**Who:** Nico. **Where:** s5 (and any spare Ubuntu box), at its terminal, in a fresh clone.
+
+```bash
+git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && ./setup.sh; echo "exit $?"
+./setup.sh status
+```
+
+**Expect:** `Step 1/5` with `OK: Ubuntu 26.04 LTS, x86_64, at a terminal.`, `Step 2/5` looks for Node without installing it (with a system-wide Node 22.18+, `Step 3/5` runs `sdrr doctor` as you), then `setup.sh: stopped: the rack isn't published yet, so this machine can't enroll. Nothing on this machine was changed.`, a `Doctor:` line, `Rack readiness: NOT READY` with what the admin still has to do (deploy the broker, publish `config/rack.json`, record the runner group id), and **`exit 4`**. **No sudo password prompt.** Afterwards `ls /opt/sdrr /var/lib/sdrr-setup /usr/local/sbin/sdrr-setup` finds none of them. `./setup.sh status` starts with the same `Rack readiness:` lines.
+**Proves:** the unpublished-rack stop on a real host (`test-setup.sh` proves it against a fake root).
+
 ## Step 8: `./setup.sh` on s5
 
 *From: m4 §5, §9c; m3 §6 (enrollment row); PR #8 (setup.sh, the two agent processes, one rack configuration).*
@@ -387,6 +443,8 @@ sudo nft -c -f /tmp/sdrr.nft && echo "syntax ok"
 ### 8.1 Enroll
 
 **Who:** Nico. **Where:** s5, at its terminal (or `ssh -t s5`), in a fresh clone.
+
+Before you start: `config/rack.json` on `main` is published (6.5) and the broker serving it is deployed, and the `cosign verify` loop from 6.3 passed **on s5**. Otherwise `./setup.sh` stops as in 7.8.
 
 ```bash
 git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && ./setup.sh
@@ -673,7 +731,7 @@ $D ps --format '{{.Names}} {{.Status}}' --filter name=sdrr-mirror
 $D inspect sdrr-mirror-pypi --format '{{.HostConfig.Runtime}} {{.HostConfig.Dns}}'
 ```
 
-**Expect:** `dns` and `pypi` running under the rack runtime (`runsc` or the chosen micro-VM runtime); `npm` running once its image digest is pinned (step 6; its quota is enforced by the agent, see 11.3); the self-test's mirror checks pass (jobs reach only ports 53 and 5000 on `sdrr-svc`, plus 4873 once npm is on; a mirror can't be made to fetch a LAN or arbitrary URL). The inspect line prints the runtime and `[9.9.9.9 1.1.1.2]`: mirrors other than the DNS cache resolve only through the pinned public resolvers. (m5 §4 said `[10.213.21.53]`; that changed when M4 and M5 were merged, because the rules drop mirror-to-mirror traffic.)
+**Expect:** `dns` and `pypi` running under the rack runtime (`runsc` or the chosen micro-VM runtime); `npm` running too (its digest is pinned, step 6.3; its quota is enforced by the agent, see 11.3); the self-test's mirror checks pass (jobs reach only ports 53, 4873 and 5000 on `sdrr-svc`; a mirror can't be made to fetch a LAN or arbitrary URL). The inspect line prints the runtime and `[9.9.9.9 1.1.1.2]`: mirrors other than the DNS cache resolve only through the pinned public resolvers. (m5 §4 said `[10.213.21.53]`; that changed when M4 and M5 were merged, because the rules drop mirror-to-mirror traffic.)
 **Marker:** CACHING "3. Package mirrors 🔶": the isolation half. NETWORK-ISOLATION "Cache mirrors (`sdrr-svc`)" on s5.
 
 ### 11.2 Warm caches actually used

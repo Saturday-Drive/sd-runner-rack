@@ -1,6 +1,6 @@
 # Adding a machine to the rack
 
-> **Built, not yet run on a real machine.** Every command below is implemented and tested against fakes (no real install, nft or Docker yet; see [MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md)). Setup also needs `config/rack.json` published, which a rack admin does once the broker is deployed and the image digests are pinned (`rack_config_version` above 0): until then setup stops at the enroll step and says so, without changing anything for the rack.
+> **Built, not yet run on a real machine.** Every command below is implemented and tested against fakes (no real install, nft or Docker yet; see [MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md)). Setup also needs `config/rack.json` published, which a rack admin does once the broker is deployed (`rack_config_version` above 0; the image digests are already pinned): until then setup runs its checks and stops before `sudo`, changing nothing (see [before the rack is published](#what-happens-before-the-rack-is-published)).
 
 **You set up each machine from that machine.** Clone the repo on it and run `./setup.sh` in a terminal there. Nothing is ever set up from another computer, and no command provisions a machine you aren't sitting at (THREAT-MODEL rule 6). All machines join one rack, in one org, with one rack configuration.
 
@@ -47,6 +47,18 @@ cd sd-runner-rack
 5. **Done.** It prints the machine id, owner, labels, slots, and that the machine is **waiting for a `runner-rack-admins` approval**. It gets no job before that.
 
 **Run it again any time.** If a step failed, fix the cause and run `./setup.sh`: it resumes where it stopped (steps already done are skipped). On a machine that's set up, it says so and shows the status.
+
+### What happens before the rack is published
+
+Until a rack admin publishes `config/rack.json` (it is `rack_config_version: 0` on `main` until the broker is deployed; [MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md#65-publish-configrackjson)), no machine can enroll. `./setup.sh` reads the `config/rack.json` **committed** at your clone's HEAD (a local edit doesn't count) and, if it isn't published:
+
+1. runs the step 1 checks that change nothing: a person at a terminal, not CI, Ubuntu 24.04/26.04 on x86_64;
+2. **looks for** a system-wide Node 22.18+, and **doesn't install one**: there is nothing to install it for yet;
+3. if it found one, runs `sdrr doctor` from your clone, as you (like `./setup.sh status`);
+4. says it stopped, that **nothing on this machine was changed**, the doctor result, and a `Rack readiness: NOT READY` list of what the admin still has to do (deploy the broker, publish `config/rack.json`, record the runner group id);
+5. exits with **code 4**.
+
+It never asks for `sudo`, makes no snapshot, installs no package and writes nothing outside your clone. The only thing it may write is the workspace links in your clone's own `node_modules/@sdrr` (as you), which doctor needs. Once the publish PR is merged: `git pull`, then `./setup.sh` again. `./setup.sh status` on a machine with nothing installed starts with the same `Rack readiness:` line.
 
 ## What setup installs
 
@@ -107,7 +119,7 @@ First `sdrr remove`: it revokes the machine with the broker and deletes its runn
 
 Afterwards, `sdrr doctor` should show nothing left behind. If the broker couldn't be reached, remove still cleans the machine, exits 1, and tells you to ask a rack admin to revoke it.
 
-Exit codes for `setup.sh` and every `sdrr` command: 0 ok, 1 problem found or failed, 2 usage error, 3 refused by a safety guard (no terminal, CI, not root, a clone that isn't yours alone, local changes, enroll stopped before registering).
+Exit codes for `setup.sh` and every `sdrr` command: 0 ok, 1 problem found or failed, 2 usage error, 3 refused by a safety guard (no terminal, CI, not root, a clone that isn't yours alone, local changes, enroll stopped before registering); `setup.sh` only: 4 the rack isn't published yet (nothing was changed).
 
 ## (Optional) Find candidate machines on your network
 
