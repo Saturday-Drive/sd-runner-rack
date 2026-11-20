@@ -80,6 +80,23 @@ NODE=""
 CI_VARS="CI GITHUB_ACTIONS GITLAB_CI BUILDKITE JENKINS_URL TF_BUILD TEAMCITY_VERSION CIRCLECI"
 # The only PATH any command run for root or for the owner gets.
 SAFE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Variable names passed through clean_node besides its fixed set: none on a
+# real machine (tests set a pattern after sourcing, for their fake node's log).
+NODE_PASS_RE=""
+
+# clean_node <node> <args...>: run Node with a clean environment. Node reads
+# NODE_OPTIONS (--require, --import, --inspect), NODE_PATH, NODE_EXTRA_CA_CERTS
+# and more from the environment, which `sudo -E` or a root shell would hand
+# over: that would run someone's code as root. The CLI needs only PATH (it
+# finds nft, docker, systemctl through it), HOME and a locale.
+clean_node() {
+	local args=(PATH="$SAFE_PATH" LANG=C.UTF-8) v
+	if [ "$(my_uid)" = 0 ]; then args+=(HOME=/root); else args+=(HOME="${HOME:-/nonexistent}"); fi
+	if [ -n "$NODE_PASS_RE" ]; then
+		while IFS= read -r v; do [[ "$v" =~ $NODE_PASS_RE ]] && args+=("$v=${!v}"); done < <(compgen -e)
+	fi
+	/usr/bin/env -i "${args[@]}" "$@"
+}
 
 # ---- the attended Claude Code path (THREAT-MODEL rule 6, Nico 2026-11-20)
 # `./setup.sh <cmd> --claude`: Claude Code runs this, for THIS machine, in an
@@ -708,7 +725,7 @@ node_problem() {
 			d="$(dirname "$d")"
 		done
 	done
-	ver="$("$bin" --version 2>/dev/null || true)"
+	ver="$(clean_node "$bin" --version 2>/dev/null || true)"
 	[[ "$ver" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "$bin --version said '${ver:0:40}'"; return; }
 	version_ge "${BASH_REMATCH[1]}" "$NODE_MIN" || { echo "$bin is Node ${BASH_REMATCH[1]}, older than $NODE_MIN"; return; }
 	[ "${BASH_REMATCH[1]%%.*}" -ge 22 ] || { echo "$bin is too old"; return; }
@@ -716,7 +733,7 @@ node_problem() {
 	# Ubuntu's nodejs package is built without it (issue #20), so the version
 	# alone isn't enough.
 	local ts
-	ts="$("$bin" -p 'process.features.typescript' 2>/dev/null || true)"
+	ts="$(clean_node "$bin" -p 'process.features.typescript' 2>/dev/null || true)"
 	case "$ts" in
 		strip | transform) ;;
 		*) echo "$bin can't run TypeScript (process.features.typescript is '${ts:0:20}'; Ubuntu's nodejs package is built without it)"; return ;;
@@ -784,10 +801,10 @@ install_node() {
 
 ensure_node() {
 	node_pins
-	if find_node; then say "  Using $NODE ($("$NODE" --version))."; return 0; fi
+	if find_node; then say "  Using $NODE ($(clean_node "$NODE" --version))."; return 0; fi
 	say "  No system-wide Node $NODE_MIN+ (root-owned, outside /home) here: installing the pinned $NODE_VERSION to /opt/sdrr/node."
 	install_node
-	say "  Installed $NODE ($("$NODE" --version)), signature and checksum verified."
+	say "  Installed $NODE ($(clean_node "$NODE" --version)), signature and checksum verified."
 }
 
 # A clone run as its owner (status before anything is installed) resolves
@@ -825,7 +842,7 @@ sdrr() {
 		refuse "node_modules/@sdrr/$p isn't the workspace link (../../packages/$p)" \
 			"Remove $src/node_modules (rm -rf node_modules) and run ./setup.sh again: it recreates the links."
 	fi
-	"$NODE" "$src/packages/cli/src/index.ts" "$@"
+	clean_node "$NODE" "$src/packages/cli/src/index.ts" "$@"
 }
 
 need_node_for() {
@@ -916,7 +933,7 @@ stop_not_published() {
 	else
 		node_pins
 		if find_node; then
-			say "  Using $NODE ($("$NODE" --version))."
+			say "  Using $NODE ($(clean_node "$NODE" --version))."
 			ensure_links
 			step 3 5 "Check the hardware and OS (sdrr doctor, from this clone, as you)"
 			if sdrr doctor --no-bench; then doctor="this machine can host a runner"
@@ -1036,7 +1053,7 @@ cmd_node() {
 	check_os
 	if [ "$(my_uid)" != 0 ]; then
 		node_pins
-		if find_node; then say "  This machine already has a usable system-wide Node: $NODE ($("$NODE" --version)). Nothing to do."; return 0; fi
+		if find_node; then say "  This machine already has a usable system-wide Node: $NODE ($(clean_node "$NODE" --version)). Nothing to do."; return 0; fi
 	fi
 	ensure_root node
 	check_person

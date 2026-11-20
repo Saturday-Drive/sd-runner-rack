@@ -123,6 +123,7 @@ sx() {
 	  # shellcheck source=setup.sh
 	  source "$SCRIPT"
 	  R="$root" REPO="$FIX" ROOT_OWNER="$ME" PATH_CHECK_TOP="$T"
+	  NODE_PASS_RE='^(T_LOG|FAKE_[A-Z_]+)$' # the fake node logs to T_LOG and exits FAKE_<CMD>_RC (clean_node passes only these)
 	  export SUDO_UID="$ME"
 	  NODE_VERSION="$V" NODE_SHA256="$SUM" NODE_KEYRING="$T/release.asc" NODE_FPRS="$T/release.fpr"
 	  export SDRR_NODE_DIST="file://$T/dist-release"
@@ -819,6 +820,27 @@ sx "$RUC" "REPO=$T/clone; make_snapshot >/dev/null && install_entry >/dev/null" 
 reset_logs
 expect "update --claude: all three steps" 0 "Step 3/3.*sdrr update --claude" "$RUC" "$CL; unset CLAUDECODE; export FAKE_UID=0; PROC_ROOT=$P_OK; REPO=$T/clone; cmd_update"
 [ "$(cat "$T_LOG/sdrr")" = "update --claude" ] && ok || bad "update --claude ran: $(cat "$T_LOG/sdrr" 2>/dev/null)"
+
+# clean_node: Node never gets the caller's environment (NODE_OPTIONS --require would run code as root).
+# With a real Node: the control run proves the payload loads when the environment is passed.
+if REAL_NODE="$(command -v node)" && [ -n "$REAL_NODE" ]; then
+	printf 'require("fs").writeFileSync(process.env.PAYLOAD_MARK || "%s", "ran")\n' "$T/payload-ran" >"$T/payload.cjs"
+	rm -f "$T/payload-ran"
+	NODE_OPTIONS="--require $T/payload.cjs" "$REAL_NODE" -e '0' 2>/dev/null
+	[ -e "$T/payload-ran" ] && ok || bad "control: NODE_OPTIONS --require didn't load (the test proves nothing)"
+	rm -f "$T/payload-ran"
+	out="$( ( source "$SCRIPT"; export NODE_OPTIONS="--require $T/payload.cjs" NODE_PATH=/nonexistent NODE_EXTRA_CA_CERTS=/x.pem; \
+		clean_node "$REAL_NODE" -e 'console.log([process.env.NODE_OPTIONS, process.env.NODE_PATH, process.env.NODE_EXTRA_CA_CERTS, process.env.PATH].join("|"))' ) 2>&1 )"
+	[ ! -e "$T/payload-ran" ] && [ "$out" = "|||/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ] && ok || bad "clean_node passed the environment on: '$out', payload ran: $([ -e "$T/payload-ran" ] && echo yes || echo no)"
+	# And through sdrr() (the CLI as root runs this way): the payload doesn't run there either.
+	mkdir -p "$T/cleansrc/packages/cli/src" "$T/cleansrc/node_modules/@sdrr"
+	for p in shared scanner isolation mirrors agent cli; do mkdir -p "$T/cleansrc/packages/$p"; ln -sfn "../../packages/$p" "$T/cleansrc/node_modules/@sdrr/$p"; done
+	echo 'console.log("cli ran, NODE_OPTIONS=" + (process.env.NODE_OPTIONS ?? "unset"))' >"$T/cleansrc/packages/cli/src/index.ts"
+	out="$( ( source "$SCRIPT"; export NODE_OPTIONS="--require $T/payload.cjs"; SNAP="$T/cleansrc"; NODE="$REAL_NODE"; sdrr ) 2>&1 )"
+	[ ! -e "$T/payload-ran" ] && [ "$out" = "cli ran, NODE_OPTIONS=unset" ] && ok || bad "sdrr(): $out"
+else
+	bad "no node on PATH to test clean_node with"
+fi
 
 # ./setup.sh node: only the verified Node (what Claude Code's project guard needs), any time, by a person.
 RNO="$(new_root node-only)"; beforeNO="$(snapshot "$RNO")"
