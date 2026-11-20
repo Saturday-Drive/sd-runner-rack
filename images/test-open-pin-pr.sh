@@ -97,11 +97,13 @@ patch delete "git rm -q config/rack.json"
 patch workflow "mkdir -p .github/workflows && printf 'x\n' > .github/workflows/evil.yml"
 patch hook "printf 'x\n' > docs/MANUAL-CHECKLIST.md" # fine on its own; used for the dirty-tree case
 for c in readme create delete workflow; do
-	run "$(clone)" "$T/$c.patch"; rc=$?
+	W="$(clone)"; run "$W" "$T/$c.patch"; rc=$?
 	if [ "$rc" = 1 ]; then ok; else bad "$c: exit $rc, want 1: $(cat "$T/out")"; fi
 	eq "$c: branch untouched" "$(branch_sha)" "$B2"
 	eq "$c: no gh call" "$(wc -c < "$T/gh.log")" 0
 	if grep -qE "outside the pin files|creates, deletes" "$T/out"; then ok; else bad "$c: wrong reason: $(cat "$T/out")"; fi
+	# Refused BEFORE git apply: the checkout is exactly as it was.
+	eq "$c: checkout untouched" "$(git -C "$W" status --porcelain)" ""
 done
 W="$(clone)"; printf 'dirty\n' > "$W/README.md"
 run "$W" "$T/hook.patch"; eq "dirty checkout: exit" "$?" 1
