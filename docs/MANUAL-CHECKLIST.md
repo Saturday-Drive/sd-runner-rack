@@ -321,9 +321,9 @@ node config/publish-rack.ts --broker-url https://<the broker's host>
 git add config/rack.json && git commit -m "config: publish rack.json (version 1)"
 ```
 
-**Expect:** `Wrote …/config/rack.json: rack_config_version 1.` and `rack config hash <64 hex>`, "the agent's loader and the broker's reader both accept it and agree on this hash". It refuses (exit 1, nothing written) for an `http` URL, an IP address, `localhost`, `.local`/`.internal`/`.lan`/`.test` and other reserved names, `workers.dev`, a port or path, a `REPLACE_WITH`/`<…>` placeholder, while `broker/wrangler.toml` still has placeholders, and when the draft disagrees with `images/flavors.json` or the mirror catalog. If `group_id` is still null it says the rack stays paused until that PR is deployed too.
+**Expect:** `Wrote …/config/rack.json: rack_config_version 1.` and `rack config hash <64 hex>`, "the agent's loader and the broker's reader both accept it and agree on this hash". It refuses (exit 1, nothing written) for an `http` URL, an IP address, `localhost`, `.local`/`.internal`/`.lan`/`.test` and other reserved names, `workers.dev`, a port or path, a `REPLACE_WITH`/`<…>` placeholder, wildcard-IP and tailnet names (`nip.io`, `sslip.io`, `ts.net`, …), while `broker/wrangler.toml` still has placeholders, and when the draft disagrees with `images/flavors.json` or the mirror catalog. If `group_id` is still null it says the rack stays paused until that PR is deployed too.
 
-- [ ] Open the PR, get it reviewed, merge. CI runs the same checks on the committed file (`config/rack.test.ts`).
+- [ ] Open the PR, get it reviewed, merge. The URL check reads only the text: the reviewer confirms the URL is the broker's own route from step 4.1. CI runs the same checks on the committed file (`config/rack.test.ts`), and from now on requires `config/rack.json` to equal the draft except `$comment`, `rack_config_version` and `broker_url`: never edit `rack.json` by hand.
 - [ ] Deploy the broker from `main` (4.4): it bundles the new file. Until then `/jit` answers `rack_paused` "isn't published yet".
 - [ ] Later changes: edit the draft, re-run the command (it bumps the version), same PR flow, deploy, then `./setup.sh update` on every machine.
 

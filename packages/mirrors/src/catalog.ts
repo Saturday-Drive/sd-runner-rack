@@ -109,13 +109,15 @@ export const PROXPI_IMAGE = {
 };
 
 /**
- * Our own mirror images, pinned by the digest images.yml pushed and signed
- * with cosign on main (run 44639545571, commit 51c1e37: the build step's
- * "exporting manifest list" digest, the same one passed to `cosign sign`).
- * Index digests (provenance + SBOM make each push an index). The weekly
- * rebuild publishes new digests; these move only by reviewed PR, after
- * `cosign verify` (docs/MANUAL-CHECKLIST.md step 6.3). The GitHub cache
- * mirror (sdrr-cache-mirror) isn't built yet, so it stays null: not runnable.
+ * Our own mirror images, pinned by the digest images.yml pushed on main and
+ * passed to `cosign sign` (run 44639545571, commit 51c1e37), read from that
+ * run's job logs: the build step's "exporting manifest list" digest, equal to
+ * the sign step's DIGEST. Index digests (provenance + SBOM make each push an
+ * index). NOT YET checked with `cosign verify` (no registry access when they
+ * were pinned): docs/MANUAL-CHECKLIST.md step 6.3 does that, on WSL and on s5
+ * before enroll. The weekly rebuild publishes new digests; these move only by
+ * reviewed PR, after that check. The GitHub cache mirror (sdrr-cache-mirror)
+ * isn't built yet, so it stays null: not runnable.
  */
 export const OUR_IMAGE_DIGESTS = Object.freeze({
   "sdrr-unbound": "sha256:c6f781817ad71b9fe892258aa5c5828daab9fbad227ff5c2743abbde0c489828",

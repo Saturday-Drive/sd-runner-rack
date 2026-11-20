@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { rackConfigHash, rackExpectation } from "@sdrr/shared";
 import { buildAgentConfig } from "@sdrr/agent";
-import { parseFlavorContract } from "@sdrr/mirrors";
+import { OUR_IMAGE_DIGESTS, parseFlavorContract } from "@sdrr/mirrors";
 import { DRAFT_FIELDS, FILES, brokerUrlProblems, draftProblems, main, publishRack } from "./publish-rack.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -128,6 +128,11 @@ test("publish: bad broker URLs are refused (negative cases)", async () => {
     ["https://<the broker's host>", /placeholder/],
     ["https://your-broker.example.com", /placeholder/],
     ["https://sdrr-broker.someone.workers.dev", /workers\.dev/],
+    ["https://192-168-1-10.nip.io", /nip\.io names resolve to a LAN/],
+    ["https://10.0.0.5.sslip.io", /sslip\.io/],
+    ["https://myhost.tail1234.ts.net", /ts\.net/],
+    ["https://localtest.me", /localtest\.me/],
+    ["https://broker.lvh.me", /lvh\.me/],
     ["https://rack-broker.saturday-drive.dev:8443", /port/],
     ["https://rack-broker.saturday-drive.dev/api", /bare origin/],
     ["https://rack-broker.saturday-drive.dev?x=1", /bare origin/],
@@ -215,6 +220,21 @@ test("publish CLI: on a deployable tree it writes version 1 and prints the hash 
     const agent = await buildAgentConfig(text, LOCAL);
     assert.ok(agent.ok && agent.value.rack.hash === hash);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("MANUAL-CHECKLIST 6.3's cosign verify loop names exactly the pinned digests (no stale doc after a bump)", () => {
+  const doc = read(join(REPO, "docs", "MANUAL-CHECKLIST.md"));
+  const loop = /for ref in \\\n([\s\S]*?); do\n  cosign verify/.exec(doc);
+  assert.ok(loop, "the loop is there");
+  const inDoc = [...loop![1]!.matchAll(/(sdrr-[a-z-]+)@(sha256:[0-9a-f]{64})/g)].map((m) => `${m[1]}@${m[2]}`).sort();
+  const flavors = parseFlavorContract(flavorsText);
+  const pinned = [
+    ...flavors.flavors.map((f) => `${f.image}@${f.digest}`),
+    ...Object.entries(OUR_IMAGE_DIGESTS).map(([n, d]) => `${n}@${d}`),
+  ].sort();
+  assert.deepEqual(inDoc, pinned);
+  assert.match(doc, /--certificate-identity 'https:\/\/github\.com\/Saturday-Drive\/sd-runner-rack\/\.github\/workflows\/images\.yml@refs\/heads\/main'/);
+  assert.match(doc, /--certificate-oidc-issuer https:\/\/token\.actions\.githubusercontent\.com/);
 });
 
 test("one rack configuration: nothing but the publish step reads the draft", () => {

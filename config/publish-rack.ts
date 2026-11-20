@@ -67,6 +67,13 @@ const RESERVED_SUFFIXES = [
 ];
 /** RFC 2606 second-level example domains. */
 const EXAMPLE_DOMAINS = ["example.com", "example.net", "example.org"];
+/**
+ * Public names that resolve to whatever address is written in them (a LAN
+ * IP, loopback) or to a private tailnet: text that looks public but isn't.
+ * This is a text check only: it can't see where a name really resolves, so
+ * the reviewed PR still has to confirm the URL is the broker's own route.
+ */
+const PRIVATE_RESOLVING_DOMAINS = ["nip.io", "sslip.io", "xip.io", "traefik.me", "localtest.me", "lvh.me", "ts.net", "beta.tailscale.net"];
 
 /**
  * Why `raw` can't be the rack's broker URL ([] = it can). The published value
@@ -91,6 +98,8 @@ export function brokerUrlProblems(raw: string): string[] {
   const reserved = RESERVED_SUFFIXES.find((s) => host === s || host.endsWith(`.${s}`));
   if (reserved) p.push(`.${reserved} is a local or reserved name, not a public one`);
   if (EXAMPLE_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))) p.push("is a reserved example domain");
+  const priv = PRIVATE_RESOLVING_DOMAINS.find((d) => host === d || host.endsWith(`.${d}`));
+  if (priv) p.push(`${priv} names resolve to a LAN, loopback or tailnet address, not a public broker`);
   if (host === "workers.dev" || host.endsWith(".workers.dev")) p.push("workers.dev is off for the broker (wrangler.toml workers_dev = false): use its route or custom domain");
   // The exact form the agent's validator accepts (lowercase, no slash): refuse what URL() silently changed.
   if (!p.length && raw !== `https://${host}` && raw !== `https://${host}/`) p.push(`write it exactly as https://${host}`);
@@ -128,6 +137,20 @@ export function draftProblems(rack: Record<string, unknown>, o: { flavors: Flavo
     p.push("probe_node must be /opt/node24/bin/node, the Node the base image ships (images/flavors.Dockerfile)");
   }
   return p;
+}
+
+/**
+ * Once published, config/rack.json minus its header and broker_url must equal
+ * the draft minus its $comment ([] = it does): otherwise a hand edit to one
+ * of them would be silently undone (or mistaken for live) by the next
+ * publish. CI (config/rack.test.ts) checks it on every published file.
+ */
+export function publishedProblems(rack: Record<string, unknown>, draft: Record<string, unknown>): string[] {
+  const strip = (o: Record<string, unknown>, keys: string[]) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
+  const a = strip(rack, ["$comment", "rack_config_version", "broker_url"]), b = strip(draft, ["$comment"]);
+  const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+  return keys.filter((k) => JSON.stringify(a[k]) !== JSON.stringify(b[k]))
+    .map((k) => `${k} differs between config/rack.json and config/rack.draft.json: change the draft and re-run config/publish-rack.ts`);
 }
 
 export interface Published { text: string; version: number; hash: string }
