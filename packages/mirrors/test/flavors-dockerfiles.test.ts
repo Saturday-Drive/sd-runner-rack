@@ -94,10 +94,25 @@ test("flavor contract: each broken field is caught (negative cases)", () => {
 });
 
 test("flavorImage: refuses until a digest is pinned, then returns the pinned ref", () => {
-  assert.throws(() => flavorImage(contract, "node"), /no pinned digest/);
-  const pinned = structuredClone(contract);
+  const unpinned = structuredClone(contract);
+  for (const f of unpinned.flavors) f.digest = null;
+  assert.deepEqual(flavorContractProblems(unpinned), [], "null is a valid contract: just not runnable");
+  for (const n of FLAVORS) assert.throws(() => flavorImage(unpinned, n), /no pinned digest/, n);
+  const pinned = structuredClone(unpinned);
   pinned.flavors[1]!.digest = "sha256:" + "f".repeat(64);
   assert.equal(flavorImage(pinned, "node"), `ghcr.io/saturday-drive/sdrr-node@sha256:${"f".repeat(64)}`);
+});
+
+test("images/flavors.json: every flavor is pinned to a well-formed, distinct digest (the agent runs base by default)", () => {
+  const digests = contract.flavors.map((f) => f.digest);
+  for (const f of contract.flavors) {
+    assert.match(f.digest ?? "", /^sha256:[0-9a-f]{64}$/, `${f.name} has a published digest`);
+    assert.equal(flavorImage(contract, f.name), `ghcr.io/saturday-drive/${f.image}@${f.digest}`);
+  }
+  assert.equal(new Set(digests).size, digests.length, "no digest pasted twice");
+  // Each flavor is a matrix entry of the publish job (the digest comes from that job).
+  const wf = read(".github/workflows/images.yml");
+  for (const f of contract.flavors) assert.match(wf, new RegExp(`- \\{ name: ${f.image}, file: images/flavors\\.Dockerfile, target: ${f.target},`), f.name);
 });
 
 test("JIT config: exactly the expected files, base64 only (fail closed)", () => {

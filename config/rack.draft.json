@@ -1,0 +1,28 @@
+{
+  "$comment": "DRAFT of config/rack.json: every rack setting except broker_url and rack_config_version, decided and reviewed now. No machine and no broker reads this file: config/rack.json stays the only source of rack settings. Once the broker is deployed, a rack admin runs `node config/publish-rack.ts --broker-url https://<broker host>` (docs/MANUAL-CHECKLIST.md step 6.5), which writes config/rack.json from this draft, validates it with the agent's and the broker's own code and prints its hash, for a reviewed PR. config/rack-draft.test.ts keeps it in step with images/flavors.json and the mirror catalog. runtime gvisor is the v1 default until the M2 decision rule (docs/TEST-PLAN-M2.md) says otherwise.",
+  "min_agent_version": "0.0.0",
+  "runtime": "gvisor",
+  "images": {
+    "base": "ghcr.io/saturday-drive/sdrr-base@sha256:144d801dbd199f3e568d2ca6edaeaffe682db27144b24f372c61294052eca3aa",
+    "node": "ghcr.io/saturday-drive/sdrr-node@sha256:9afc5cdce90e488ecc4f2fecd1d9471909f7ccbe31be95788e01390be3b9cd2a",
+    "php": "ghcr.io/saturday-drive/sdrr-php@sha256:d3cbd709eb29b8c0d77988e1de509144130816a10c12db944956e149a5167fee"
+  },
+  "runner_version": "2.338.2",
+  "runner_deadline": null,
+  "probe_node": "/opt/node24/bin/node",
+  "network": {
+    "job_subnet": "10.213.20.0/24",
+    "svc_subnet": "10.213.21.0/24",
+    "dns_cache_ip": "10.213.21.53",
+    "resolvers": ["9.9.9.9", "1.1.1.2"],
+    "wan4": []
+  },
+  "mirrors": [
+    { "name": "dns", "ip": "10.213.21.53", "ports": [{ "proto": "udp", "port": 53 }, { "proto": "tcp", "port": 53 }], "upstreams": ["9.9.9.9", "1.1.1.2"] },
+    { "name": "npm", "ip": "10.213.21.10", "ports": [{ "proto": "tcp", "port": 4873 }], "upstreams": ["registry.npmjs.org"] },
+    { "name": "pypi", "ip": "10.213.21.11", "ports": [{ "proto": "tcp", "port": 5000 }], "upstreams": ["pypi.org", "files.pythonhosted.org"] }
+  ],
+  "limits": { "memory": "auto", "cpus": "auto", "pids": 4096, "reserve_gib": 1.5 },
+  "disk_floor_gib": 10,
+  "job_max_hours": 6
+}

@@ -117,8 +117,11 @@ test("container args: plain runc and unknown runtimes are refused", () => {
 test("container args: unpublished, disabled, root or odd config paths are refused", () => {
   const all = byName();
   const npm = published(all.npm!);
-  assert.throws(() => mirrorRunArgs(all.dns!, opts()), /no pinned digest/);
-  assert.throws(() => mirrorRunArgs(all.npm!, opts()), /no pinned digest/); // our image now, unpublished
+  // Without a digest (as before a publish): refused. The committed catalog pins both.
+  const unpinned = (m: MirrorSpec): MirrorSpec => ({ ...m, image: { ...m.image, digest: null } });
+  assert.throws(() => mirrorRunArgs(unpinned(all.dns!), opts()), /no pinned digest/);
+  assert.throws(() => mirrorRunArgs(unpinned(all.npm!), opts()), /no pinned digest/);
+  assert.doesNotThrow(() => mirrorRunArgs(all.dns!, opts()), "dns is pinned in the committed catalog");
   assert.throws(() => mirrorRunArgs(published(all.apt!), opts({ enabled: undefined })), /apt-get install/);
   // npm is on by default (the agent enforces its quota): runs once published.
   assert.doesNotThrow(() => mirrorRunArgs(npm, opts({ enabled: undefined })));
@@ -158,7 +161,7 @@ test("container args: DNS gets the namespaced port sysctl and its own command", 
   const a = mirrorRunArgs(dns, opts({ configHostPath: "/var/lib/sdrr/mirrors/dns/unbound.conf", enabled: undefined }));
   assert.ok(a.includes("net.ipv4.ip_unprivileged_port_start=53"));
   assert.deepEqual(a.slice(-5), ["unbound", "-d", "-p", "-c", "/etc/unbound/unbound.conf"]);
-  assert.ok(a.includes(`ghcr.io/saturday-drive/sdrr-unbound@sha256:${"e".repeat(64)}`));
+  assert.ok(a.includes(`ghcr.io/saturday-drive/sdrr-unbound@${dns.image.digest}`));
 });
 
 test("purge: stops, removes containers and volumes, restarts only what may run", () => {
@@ -169,8 +172,8 @@ test("purge: stops, removes containers and volumes, restarts only what may run",
   for (const m of all) assert.ok(plan.some((s) => s.kind === "rm-volume" && s.volume === volumeName(m)), m.name);
   // All wipes come before any start.
   assert.ok(kinds.lastIndexOf("rm-volume") < kinds.indexOf("start"));
-  // Only pypi starts (dns and npm are unpublished, apt/cache disabled).
-  assert.deepEqual(plan.filter((s) => s.kind === "start").map((s) => (s as { mirror: string }).mirror), ["pypi"]);
+  // dns, npm and pypi start again (pinned, on by default); apt and cache are disabled.
+  assert.deepEqual(plan.filter((s) => s.kind === "start").map((s) => (s as { mirror: string }).mirror), ["dns", "npm", "pypi"]);
   assert.deepEqual(dockerArgs({ kind: "rm-volume", volume: "v" }), ["volume", "rm", "-f", "v"]);
 });
 

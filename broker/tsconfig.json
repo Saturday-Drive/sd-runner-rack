@@ -8,5 +8,5 @@
     "lib": ["ES2023", "DOM"],
     "resolveJsonModule": true
   },
-  "include": ["src", "test"]
+  "include": ["src", "test", "check-deploy.ts"]
 }

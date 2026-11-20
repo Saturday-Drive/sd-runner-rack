@@ -80,6 +80,11 @@ mk_repo() {
 	cp "$HERE/setup.sh" "$d/setup.sh"
 	for p in shared scanner isolation mirrors agent cli; do mkdir -p "$d/packages/$p"; echo '{}' >"$d/packages/$p/package.json"; ln -s "../../packages/$p" "$d/node_modules/@sdrr/$p"; done
 	echo '// the sdrr CLI (the fake node stands in for it)' >"$d/packages/cli/src/index.ts"
+	# A published rack (most cases run past the "not published yet" stop; mk_unpublished undoes this).
+	mkdir -p "$d/config" "$d/broker"
+	printf '{\n  "$comment": "test",\n  "rack_config_version": 3,\n  "broker_url": "https://broker.test"\n}\n' >"$d/config/rack.json"
+	printf '{ "name": "sd-runner-rack", "group_id": 7 }\n' >"$d/config/runner-group.json"
+	printf 'name = "sdrr-broker"\n[vars]\nGITHUB_APP_ID = "123"   # was REPLACE_WITH_APP_ID\n' >"$d/broker/wrangler.toml"
 	echo 'node_modules/' >"$d/.gitignore"
 	"${G[@]}" -C "$d" init -q
 	"${G[@]}" -C "$d" add -A
@@ -417,6 +422,92 @@ mv "$E12" "$E12.saved"; reset_logs
 expect "enrolled, no entry point -> installs it" 0 "Already set up.*sdrr-setup now runs commit.*sdrr status" "$R12" "export FAKE_UID=0; cmd_install"
 grep -qE "^(enroll|doctor)" "$T_LOG/sdrr" && bad "re-enrolled an enrolled machine" || ok
 [ -f "$E12" ] && ok || bad "entry point not installed for an old enrollment"
+
+# ---------------------------------------------------------------- the rack isn't published yet: checks, then stop before anything changes
+
+# A clone of a commit where the rack isn't published (as main is until the
+# broker exists): rack.json version 0, group_id null, wrangler placeholders.
+FIXU="$T/repo-unpublished"
+mk_repo "$FIXU"
+printf '{\n  "$comment": "not published (rack_config_version 0 means that)",\n  "rack_config_version": 0\n}\n' >"$FIXU/config/rack.json"
+printf '{ "name": "sd-runner-rack", "group_id": null }\n' >"$FIXU/config/runner-group.json"
+printf '[[d1_databases]]\ndatabase_id = "REPLACE_WITH_D1_DATABASE_ID"   # from wrangler d1 create\n[vars]\nGITHUB_APP_ID = "REPLACE_WITH_APP_ID"\nGITHUB_ORG_ID = "67600703"   # REPLACE_WITH_ORG_ID before\n' >"$FIXU/broker/wrangler.toml"
+"${G[@]}" -C "$FIXU" commit -qam "unpublished"
+UNPUB_TODO="deploy the broker: broker/wrangler.toml still has placeholders \(database_id, GITHUB_APP_ID\).*publish config/rack.json \(it is rack_config_version 0\): node config/publish-rack.ts --broker-url.*record the runner group's id in config/runner-group.json"
+
+# With a verified Node already there (as a user): Step 1, Node found, doctor, then stop: exit 4, nothing changed.
+RN="$(inst_root unpub-node)"; beforeN="$(snapshot "$RN")"
+reset_logs
+expect "unpublished: checks, doctor, then stop (exit 4)" 4 "Step 1/5.*OK: Ubuntu 26.04 LTS, x86_64, at a terminal.*Step 2/5: Node.js .*looked for only.*Using $RN/opt/sdrr/node/$V/bin/node.*Step 3/5.*sdrr doctor --no-bench.*stopped: the rack isn't published yet.*Nothing on this machine was changed.*Doctor: this machine can host a runner.*Rack readiness: NOT READY.*$UNPUB_TODO.*git pull, then ./setup.sh again" \
+	"$RN" "REPO=$FIXU; cmd_install"
+[ "$(cat "$T_LOG/sdrr" 2>/dev/null)" = "doctor --no-bench" ] && ok || bad "unpublished: sdrr ran $(cat "$T_LOG/sdrr" 2>/dev/null), wanted doctor only"
+[ "$(sort -u "$T_LOG/sdrr-src")" = "$FIXU/packages/cli/src/index.ts" ] && ok || bad "unpublished: doctor ran from $(cat "$T_LOG/sdrr-src")"
+[ ! -e "$T_LOG/sudo" ] && [ ! -e "$T_LOG/apt" ] && [ ! -e "$T_LOG/chown" ] && ok || bad "unpublished: sudo/apt/chown ran: $(cat "$T_LOG"/sudo "$T_LOG"/apt "$T_LOG"/chown 2>/dev/null)"
+[ "$(snapshot "$RN")" = "$beforeN" ] && ok || bad "unpublished: the machine changed: $(diff <(echo "$beforeN") <(snapshot "$RN"))"
+# The whole script, as a person would run it: the same distinct exit code.
+expect "unpublished: main install exits 4" 4 "isn't published yet" "$RN" "REPO=$FIXU; main"
+# Doctor failing doesn't hide the reason it stopped; still exit 4, still no enroll.
+reset_logs
+expect "unpublished + doctor not ready" 4 "Doctor: NOT ready: see the FAIL lines.*NOT READY" "$RN" "export FAKE_DOCTOR_RC=1; REPO=$FIXU; cmd_install"
+grep -q enroll "$T_LOG/sdrr" && bad "enroll ran on an unpublished rack" || ok
+
+# No Node: it is NOT installed (nothing to install it for yet); doctor is skipped and says why.
+RNN="$(new_root unpub-nonode)"; beforeNN="$(snapshot "$RNN")"
+reset_logs
+expect "unpublished, no Node: nothing installed" 4 "Step 2/5.*No system-wide Node 22.18.0\+ here. Setup installs the pinned $V .*once the rack is published, not now.*Doctor: skipped: it needs Node.*$UNPUB_TODO" \
+	"$RNN" "export SDRR_NODE_DIST=file:///nonexistent; REPO=$FIXU; cmd_install"
+[ ! -e "$RNN/opt/sdrr" ] && [ ! -e "$RNN/var/lib/sdrr-setup" ] && [ "$(snapshot "$RNN")" = "$beforeNN" ] && ok || bad "unpublished, no Node: something was installed: $(diff <(echo "$beforeNN") <(snapshot "$RNN"))"
+[ ! -e "$T_LOG/sudo" ] && [ ! -e "$T_LOG/apt" ] && [ ! -e "$T_LOG/sdrr" ] && ok || bad "unpublished, no Node: ran $(cat "$T_LOG"/* 2>/dev/null)"
+
+# Already root (sudo ./setup.sh): no clone code runs, no snapshot is made.
+RNR="$(inst_root unpub-root)"; beforeNR="$(snapshot "$RNR")"
+reset_logs
+expect "unpublished as root: stop, no clone code" 4 "Running as root: the checks that run code from this clone are skipped.*isn't published yet.*NOT READY" "$RNR" "export FAKE_UID=0; REPO=$FIXU; cmd_install"
+[ ! -e "$T_LOG/sdrr" ] && [ ! -e "$RNR/opt/sdrr/src" ] && [ "$(snapshot "$RNR")" = "$beforeNR" ] && ok || bad "unpublished as root: something ran or changed"
+
+# The guard's other side: a published rack (the FIX clone) goes on to sudo (the fake exits there).
+reset_logs
+expect "published: on to sudo" 0 "needs root" "$RN" "REPO=$FIX; cmd_install"
+grep -qx -- "-- $SCRIPT install" "$T_LOG/sudo" && ok || bad "published: sudo wasn't asked: $(cat "$T_LOG/sudo" 2>/dev/null)"
+
+# What counts as published: exactly one rack_config_version, a whole number >= 1, at HEAD (negative cases).
+for body in '{ "rack_config_version": 0 }' '{}' '{ "rack_config_version": "1" }' '{ "rack_config_version": -1 }' \
+	'{ "rack_config_version": 2, "x": { "rack_config_version": 0 } }' 'not json'; do
+	printf '%s\n' "$body" >"$FIXU/config/rack.json"; "${G[@]}" -C "$FIXU" commit -qam "case"
+	expect "not published: $body" 1 "^no$" "$RN" "REPO=$FIXU; rack_published && echo yes || { echo no; exit 1; }"
+done
+git -C "$FIXU" rm -q config/rack.json; "${G[@]}" -C "$FIXU" commit -qm "no rack.json"
+expect "not published: no config/rack.json at all" 4 "rack_config_version unreadable" "$RN" "REPO=$FIXU; cmd_install"
+# Only the COMMITTED file counts (what a snapshot would hold): a local edit doesn't publish anything.
+printf '{ "rack_config_version": 9 }\n' >"$FIXU/config/rack.json"
+expect "an uncommitted rack.json doesn't count" 4 "isn't published yet" "$RN" "REPO=$FIXU; cmd_install"
+printf '{ "rack_config_version": 0 }\n' >"$FIXU/config/rack.json"; "${G[@]}" -C "$FIXU" add config/rack.json; "${G[@]}" -C "$FIXU" commit -qm "back to version 0"
+expect "published: 1 counts" 0 "^yes$" "$RN" "REPO=$FIX; rack_published && echo yes"
+
+# This repo itself, at HEAD: while its committed rack.json is unpublished (as on main until the
+# broker exists), a fresh clone of it stops the same way and names what the admin still has to do.
+if grep -qE '"rack_config_version"[[:space:]]*:[[:space:]]*0\b' "$HERE/config/rack.json"; then
+	RH="$(new_root this-repo)"; beforeRH="$(snapshot "$RH")"
+	reset_logs
+	expect "this repo's HEAD: not published, exit 4" 4 "No system-wide Node.*isn't published yet.*Nothing on this machine was changed.*deploy the broker: broker/wrangler.toml still has placeholders \(database_id, GITHUB_APP_ID, GITHUB_INSTALLATION_ID, GITHUB_CLIENT_ID\).*publish config/rack.json \(it is rack_config_version 0\).*group_id is null" \
+		"$RH" "REPO=$HERE; cmd_install"
+	[ "$(snapshot "$RH")" = "$beforeRH" ] && [ ! -e "$T_LOG/sudo" ] && [ ! -e "$T_LOG/sdrr" ] && ok || bad "this repo's HEAD: something changed or ran"
+	# SDRR_SHOW=1 bash test-setup.sh prints what a person on a machine without Node sees.
+	[ -z "${SDRR_SHOW:-}" ] || sx "$RH" "REPO=$HERE; cmd_install" 2>&1 </dev/null | sed "s#$RH##g"
+fi
+
+# The readiness line: status (nothing installed, as a user) says what's missing, or that it's ready.
+reset_logs
+expect "status: readiness, unpublished" 0 "Rack readiness: NOT READY: this machine can't enroll yet.*$UNPUB_TODO.*sdrr status" "$RN" "REPO=$FIXU; main status"
+expect "status: readiness, published" 0 "Rack readiness: ready \(config/rack.json version 3 at this clone's HEAD\)" "$RN" "REPO=$FIX; main status"
+# Someone else's clone (not root): the readiness line says it can't tell, status still runs (CI caught this:
+# the runner's uid isn't the 1000 these tests fake elsewhere). The install stop treats it as not published.
+OTHER=$((ME + 1))
+reset_logs
+expect "status on someone else's clone: readiness unknown, status still runs" 0 "Rack readiness: unknown: this clone belongs to uid $ME, not you.*sdrr status" "$RN" "export FAKE_UID=$OTHER; REPO=$FIX; main status"
+expect "install on someone else's clone: stops as unpublished (fail closed), no sudo" 4 "isn't published yet.*Rack readiness: unknown" "$RN" "export FAKE_UID=$OTHER; REPO=$FIX; cmd_install"
+[ ! -e "$T_LOG/sudo" ] && ok || bad "sudo ran for someone else's clone"
+expect "usage documents exit 4" 0 "4 the rack isn't published yet \(nothing changed\)" "$RN" "main help"
 
 # ---------------------------------------------------------------- the other subcommands run the installed copy
 

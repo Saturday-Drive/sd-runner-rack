@@ -243,10 +243,13 @@ test("job env: a mirror that's up keeps the baked mirror URL; one that isn't, or
   assert.equal(env.PIP_INDEX_URL, undefined, "pypi is still up");
   // A stopped mirror is still watched: someone may start it again.
   assert.deepEqual(mm.watched().map((m) => m.name), ["npm"]);
-  // The shipped catalog (npm's image not published yet): npm goes upstream from the start.
+  // The shipped catalog pins npm (OUR_IMAGE_DIGESTS): it keeps the mirror URL.
   const shipped = new MirrorManager(d, mirrorCatalog());
-  assert.equal(notRunnable(mirrorCatalog().find((m) => m.name === "npm")!) !== null, true);
-  assert.equal(shipped.jobEnv().NPM_CONFIG_REGISTRY, "https://registry.npmjs.org/");
+  assert.equal(notRunnable(mirrorCatalog().find((m) => m.name === "npm")!), null);
+  assert.equal(shipped.jobEnv().NPM_CONFIG_REGISTRY, undefined);
+  // Without its digest (as before the publish): npm goes upstream from the start.
+  const unpinned = new MirrorManager(d, mirrorCatalog().map((m) => (m.name === "npm" ? { ...m, image: { ...m.image, digest: null } } : m)));
+  assert.equal(unpinned.jobEnv().NPM_CONFIG_REGISTRY, "https://registry.npmjs.org/");
   // Every override is a key the image bakes, and one the container checker accepts.
   const all = new MirrorManager({ ...d, options: (m) => ({ ...mirrorOptions("gvisor")(m), enabled: false }) }, catalog()).jobEnv();
   assert.ok(Object.keys(all).length >= 6);

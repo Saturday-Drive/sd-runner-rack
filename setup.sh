@@ -640,6 +640,107 @@ need_node_for() {
 	ensure_links
 }
 
+# ---------------------------------------------------------------- is the rack published yet?
+
+# Exit code of ./setup.sh when the rack isn't published yet: the checks ran,
+# nothing on this machine was changed, and only a rack admin can fix it.
+EXIT_NOT_PUBLISHED=4
+
+# committed_file <path>: that file as committed at the clone's HEAD (what a
+# snapshot would hold), read as the clone's owner; empty if it isn't there.
+committed_file() {
+	# git_owner dies when it can't act as the owner (someone else's clone, not root):
+	# then the file just reads as absent (not published), never an exit.
+	can_read_clone || return 0
+	git_owner show "HEAD:$1" 2>/dev/null || true
+}
+
+# This process may run git on the clone as its owner (it is the owner, or root).
+can_read_clone() { local me; me="$(my_uid)"; [ "$me" = 0 ] || [ "$me" = "$(owner_uid)" ]; }
+
+# rack_version_of <json text>: the one rack_config_version number in it, or
+# "" when there isn't exactly one (then it counts as not published).
+rack_version_of() {
+	local m
+	m="$(printf '%s\n' "$1" | grep -oE '"rack_config_version"[[:space:]]*:[[:space:]]*[0-9]+' || true)"
+	[ -n "$m" ] && [ "$(printf '%s\n' "$m" | wc -l)" = 1 ] || return 0
+	printf '%s' "${m##*[!0-9]}"
+}
+
+# The committed config/rack.json is published: rack_config_version >= 1. Only
+# a hint that lets setup stop early: enroll still validates the root-owned
+# copy strictly (packages/agent config.ts) and refuses an unpublished one.
+rack_published() { [[ "$(rack_version_of "$(committed_file config/rack.json)")" =~ ^[1-9][0-9]{0,6}$ ]]; }
+
+# What a rack admin still has to do before machines can take jobs, one line
+# each, in order (nothing = nothing left). Read from the clone's HEAD.
+rack_todo() {
+	local v left
+	left="$(committed_file broker/wrangler.toml | sed 's/#.*$//' | sed -nE 's/^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=.*REPLACE_WITH_.*$/\1/p' | paste -sd, - | sed 's/,/, /g')"
+	[ -z "$left" ] || echo "deploy the broker: broker/wrangler.toml still has placeholders ($left) (docs/MANUAL-CHECKLIST.md steps 1-4)"
+	v="$(rack_version_of "$(committed_file config/rack.json)")"
+	[[ "$v" =~ ^[1-9][0-9]{0,6}$ ]] || echo "publish config/rack.json (it is rack_config_version ${v:-unreadable}): node config/publish-rack.ts --broker-url https://<broker host>, then a reviewed PR (step 6.5)"
+	if committed_file config/runner-group.json | grep -qE '"group_id"[[:space:]]*:[[:space:]]*null'; then
+		echo "record the runner group's id in config/runner-group.json (group_id is null; until then the broker keeps minting paused) (step 3.1)"
+	fi
+	return 0
+}
+
+# One line saying whether this machine could enroll now, then what's left.
+rack_readiness() {
+	local todo v
+	if ! can_read_clone; then
+		say "Rack readiness: unknown: this clone belongs to uid $(owner_uid), not you, so its config/rack.json wasn't read."
+		return 0
+	fi
+	todo="$(rack_todo)"
+	if rack_published; then
+		v="$(rack_version_of "$(committed_file config/rack.json)")"
+		if [ -z "$todo" ]; then say "Rack readiness: ready (config/rack.json version $v at this clone's HEAD)."
+		else say "Rack readiness: machines can enroll (config/rack.json version $v); a rack admin still has to:"; fi
+	else
+		say "Rack readiness: NOT READY: this machine can't enroll yet. A rack admin still has to:"
+	fi
+	[ -z "$todo" ] || printf '%s\n' "$todo" | sed 's/^/  - /'
+	return 0
+}
+
+# The rack isn't published: run the checks that change nothing (Node is only
+# looked for, never installed; doctor runs as you from this clone, the way
+# ./setup.sh status does), say what's missing, and stop with
+# EXIT_NOT_PUBLISHED. Never sudo, no snapshot, no apt, no Node install: none
+# of that is any use until enroll can proceed. The only thing written is the
+# workspace links in this clone's own node_modules/@sdrr (as you), which
+# doctor needs to run.
+stop_not_published() {
+	local doctor
+	say "  OK: $(. "$R/etc/os-release" && printf '%s' "${PRETTY_NAME:-Ubuntu}"), $(uname -m), at a terminal."
+	step 2 5 "Node.js $NODE_MIN+ (looked for only: nothing is installed until the rack is published)"
+	if [ "$(my_uid)" = 0 ]; then
+		say "  Running as root: the checks that run code from this clone are skipped. Run ./setup.sh without sudo to see them."
+		doctor="skipped (run ./setup.sh without sudo)"
+	else
+		node_pins
+		if find_node; then
+			say "  Using $NODE ($("$NODE" --version))."
+			ensure_links
+			step 3 5 "Check the hardware and OS (sdrr doctor, from this clone, as you)"
+			if sdrr doctor --no-bench; then doctor="this machine can host a runner"
+			else doctor="NOT ready: see the FAIL lines above (each says what to do)"; fi
+		else
+			say "  No system-wide Node $NODE_MIN+ here. Setup installs the pinned $NODE_VERSION (signature and checksum verified) once the rack is published, not now."
+			doctor="skipped: it needs Node, which setup installs once the rack is published"
+		fi
+	fi
+	{
+		printf '\nsetup.sh: stopped: the rack isn\x27t published yet, so this machine can\x27t enroll. Nothing on this machine was changed.\n'
+		printf '  Doctor: %s.\n' "$doctor"
+		rack_readiness | sed 's/^/  /'
+		printf '  When that is merged to main: git pull, then ./setup.sh again.\n'
+	} >&2
+	exit "$EXIT_NOT_PUBLISHED"
+}
+
 # ---------------------------------------------------------------- install
 
 enrolled()  { [ -e "$R/etc/sd-runner-rack/agent.json" ]; }
@@ -655,6 +756,8 @@ cmd_install() {
 	step 1 5 "Check this machine (a person at a terminal, not CI, Ubuntu 24.04/26.04 x86_64, root) and the clone"
 	check_person
 	check_os
+	# Before sudo and before anything is written: an unpublished rack stops here.
+	enrolled || rack_published || stop_not_published
 	ensure_root install
 	check_person
 	say "  OK: $(. "$R/etc/os-release" && printf '%s' "${PRETTY_NAME:-Ubuntu}"), $(uname -m), root, at a terminal."
@@ -838,8 +941,12 @@ Root runs only a root-owned copy of one commit (/opt/sdrr/src/<commit>),
 never this clone's files. After setup, status, pause, resume, test and
 remove run the installed copy: sudo sdrr-setup <command> does the same.
 
+Until a rack admin publishes config/rack.json, ./setup.sh runs its checks
+(terminal, OS, Node, doctor), says what the admin still has to do, and
+stops with exit 4 before sudo, installing or changing anything.
+
 Exit codes: 0 ok, 1 failed (the message says how to fix it), 2 usage,
-3 refused by a safety guard.
+3 refused by a safety guard, 4 the rack isn't published yet (nothing changed).
 EOF
 }
 
@@ -862,6 +969,7 @@ cmd_local() {
 	case "$cmd" in
 		status)
 			[ "$(my_uid)" != 0 ] || refuse "root runs only the installed copy, never a clone, and nothing is installed here" "Run ./setup.sh status without sudo."
+			rack_readiness
 			need_node_for status
 			sdrr status ;;
 		*) die "this machine isn't set up: there is no $ENTRY_REL" "Run ./setup.sh to set it up (on a machine enrolled before $ENTRY_REL existed, ./setup.sh installs it)." ;;

@@ -18,6 +18,8 @@ import { validateRunnerGroupConfig, type RunnerGroupConfig } from "@sdrr/shared"
 import runnerGroupJson from "../../config/runner-group.json" with { type: "json" };
 import rackJson from "../../config/rack.json" with { type: "json" };
 import { Broker, type Deps } from "./app.ts";
+import { envProblems } from "./config-check.ts";
+import { fail } from "./http.ts";
 import { WebhookAlerter } from "./alerts.ts";
 import type { Env, ExecutionContext, ScheduledController } from "./env.ts";
 import { GitHubClient, type Fetch } from "./github.ts";
@@ -70,11 +72,23 @@ export function makeDeps(env: Env, fetchFn: Fetch = globalFetch, now: () => Date
   return deps;
 }
 
+/**
+ * Fail closed on an unconfigured deploy (config-check.ts): while any env
+ * value is a REPLACE_WITH_ placeholder or a required one is missing, every
+ * request gets 503 `not_configured` (the setting names only, never values)
+ * and the cron does nothing: no JIT config, no GitHub call.
+ */
+function notConfigured(env: Env): Response | null {
+  const p = envProblems(env as unknown as Record<string, unknown>);
+  return p.length ? fail(503, "not_configured", `the broker isn't configured (broker/wrangler.toml and secrets): ${p.join("; ")}`.slice(0, 500)) : null;
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
-    return await new Broker(makeDeps(env)).fetch(req);
+    return notConfigured(env) ?? await new Broker(makeDeps(env)).fetch(req);
   },
   async scheduled(_c: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    if (notConfigured(env)) return;
     ctx.waitUntil(new Broker(makeDeps(env)).scheduled());
   },
 };

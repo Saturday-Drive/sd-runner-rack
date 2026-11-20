@@ -31,8 +31,9 @@
  *           spike settles how the runner's cache calls reach it. Its store
  *           is injected and has no eviction yet, so its quota is "agent" too.
  *
- * Our own images (dns, npm, apt, cache) have no digest until images.yml builds and
- * publishes them; a digest is filled in by the reviewed PR that follows.
+ * Our own images (dns, npm, apt) are pinned to the digests images.yml
+ * published and signed (OUR_IMAGE_DIGESTS); cache has none until it is built.
+ * A digest changes only by the reviewed PR that follows a publish.
  * `runnable()` refuses any mirror without a pinned digest (fail closed).
  */
 
@@ -107,12 +108,29 @@ export const PROXPI_IMAGE = {
   digest: "sha256:c1c21a5dba50385918116bea30a96fd7227193deef85fdde2d015897dcf4eb5c",
 };
 
+/**
+ * Our own mirror images, pinned by the digest images.yml pushed on main and
+ * passed to `cosign sign` (run 44639545571, commit 51c1e37), read from that
+ * run's job logs: the build step's "exporting manifest list" digest, equal to
+ * the sign step's DIGEST. Index digests (provenance + SBOM make each push an
+ * index). NOT YET checked with `cosign verify` (no registry access when they
+ * were pinned): docs/MANUAL-CHECKLIST.md step 6.3 does that, on WSL and on s5
+ * before enroll. The weekly rebuild publishes new digests; these move only by
+ * reviewed PR, after that check. The GitHub cache mirror (sdrr-cache-mirror)
+ * isn't built yet, so it stays null: not runnable.
+ */
+export const OUR_IMAGE_DIGESTS = Object.freeze({
+  "sdrr-unbound": "sha256:c6f781817ad71b9fe892258aa5c5828daab9fbad227ff5c2743abbde0c489828",
+  "sdrr-verdaccio": "sha256:bf28aab7d1ef9fcfc5bdd8a4176cf83268964c0d605dd5c1394b1435ef6ee0c5",
+  "sdrr-apt-cacher-ng": "sha256:52d1bb611dfc0595d802bec8582777f9fae6a3dac52d29cc9c2fd4d505705953",
+} as const);
+
 export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] {
   return [
     {
       name: "dns",
       purpose: "rack DNS cache: the only resolver jobs can reach; forwards to Quad9 and Cloudflare's malware-blocking resolver over TLS, validates DNSSEC, refuses private answers",
-      image: { ref: "ghcr.io/saturday-drive/sdrr-unbound", digest: null, dockerfile: "images/mirrors/unbound.Dockerfile" },
+      image: { ref: "ghcr.io/saturday-drive/sdrr-unbound", digest: OUR_IMAGE_DIGESTS["sdrr-unbound"], dockerfile: "images/mirrors/unbound.Dockerfile" },
       ports: [{ port: 53, proto: "udp" }, { port: 53, proto: "tcp" }],
       // DNS-over-TLS to the two pinned filtering resolvers (NETWORK-ISOLATION "Allowed").
       upstreams: [{ host: "9.9.9.9", port: 853 }, { host: "1.1.1.2", port: 853 }],
@@ -132,7 +150,7 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
     {
       name: "npm",
       purpose: "npm / pnpm / yarn pull-through mirror of registry.npmjs.org (read-only for jobs)",
-      image: { ref: "ghcr.io/saturday-drive/sdrr-verdaccio", digest: null, dockerfile: "images/mirrors/verdaccio.Dockerfile" },
+      image: { ref: "ghcr.io/saturday-drive/sdrr-verdaccio", digest: OUR_IMAGE_DIGESTS["sdrr-verdaccio"], dockerfile: "images/mirrors/verdaccio.Dockerfile" },
       ports: [{ port: 4873, proto: "tcp" }],
       upstreams: [{ host: "registry.npmjs.org", port: 443 }],
       user: "61024:61024",
@@ -176,7 +194,7 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
     {
       name: "apt",
       purpose: "apt pull-through mirror of archive/security.ubuntu.com",
-      image: { ref: "ghcr.io/saturday-drive/sdrr-apt-cacher-ng", digest: null, dockerfile: "images/mirrors/apt-cacher-ng.Dockerfile" },
+      image: { ref: "ghcr.io/saturday-drive/sdrr-apt-cacher-ng", digest: OUR_IMAGE_DIGESTS["sdrr-apt-cacher-ng"], dockerfile: "images/mirrors/apt-cacher-ng.Dockerfile" },
       ports: [{ port: 3142, proto: "tcp" }],
       upstreams: [{ host: "archive.ubuntu.com", port: 80 }, { host: "security.ubuntu.com", port: 80 }],
       user: "61022:61022",

@@ -42,7 +42,7 @@ One mirror service per ecosystem, on each machine, on their own Docker network `
 
 | Ecosystem | Software (proposal) | Upstreams (fixed list) | How jobs use it |
 |-----------|---------------------|------------------------|-----------------|
-| npm / pnpm / yarn | Verdaccio (on by default once its image digest is pinned; quota enforced by the agent, see below) | `registry.npmjs.org` | The image sets `NPM_CONFIG_REGISTRY` (and yarn/pnpm equivalents); while the mirror isn't up, the agent overrides them to `registry.npmjs.org` |
+| npm / pnpm / yarn | Verdaccio (on by default, its image pinned by digest; quota enforced by the agent, see below) | `registry.npmjs.org` | The image sets `NPM_CONFIG_REGISTRY` (and yarn/pnpm equivalents); while the mirror isn't up, the agent overrides them to `registry.npmjs.org` |
 | Maven / Gradle | Reposilite | Maven Central, Google Maven, Gradle Plugin Portal | A Gradle init script and a Maven `settings.xml` mirror entry in the image |
 | PyPI | proxpi or devpi | `pypi.org`, `files.pythonhosted.org` | `PIP_INDEX_URL` |
 | apt | apt-cacher-ng | `archive.ubuntu.com`, `security.ubuntu.com` | apt proxy config in the image |

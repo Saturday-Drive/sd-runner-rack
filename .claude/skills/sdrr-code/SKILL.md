@@ -23,7 +23,7 @@ TypeScript (strict, ESM) run directly by Node 22.18+ (type stripping: erasable s
 | `packages/scanner` | `sdrr scan` (ported from deviceRack); `guards.ts` refuses without a person | `packages/scanner/src/guards.ts` |
 | `broker/` | Cloudflare Worker + D1 + R2 + 5-min cron. The only holder of the GitHub App key | `broker/README.md` |
 | `images/` | Job image flavors (`flavors.Dockerfile`, `flavors.json`), verified toolchain fetch (`fetch-toolchains.sh`, pinned keys in `images/keys/`), runner pin bumps (`update-runner.sh`), mirror images (`images/mirrors/`) | `.github/workflows/images.yml` |
-| `config/` | `rack.json` (the one rack configuration; version 0 = unpublished), `runner-group.json` (what the watchdog enforces; `group_id: null` = paused), and their tests | `config/rack.test.ts` |
+| `config/` | `rack.json` (the one rack configuration; version 0 = unpublished), `rack.draft.json` (every setting but `broker_url`; read only by `publish-rack.ts`, the one-step admin publish), `runner-group.json` (what the watchdog enforces; `group_id: null` = paused), and their tests | `config/rack.test.ts`, `config/rack-draft.test.ts` |
 | `setup.sh` | Per-machine guided setup in bash (Node is verified/installed here, then the CLI). Root runs a root-owned copy of the code, never the working tree | `test-setup.sh` |
 | `test/e2e` | CLI + both agent processes + the real broker in-process, fake GitHub and fake machine | `test/e2e/rack.test.ts` |
 | `bench/` | The M2 benchmark harness (separate from v1 code; `sdrr-bench` skill) | `bench/bench.ts` |
