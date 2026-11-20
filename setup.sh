@@ -92,6 +92,9 @@ NODE_PASS_RE=""
 clean_node() {
 	local args=(PATH="$SAFE_PATH" LANG=C.UTF-8) v
 	if [ "$(my_uid)" = 0 ]; then args+=(HOME=/root); else args+=(HOME="${HOME:-/nonexistent}"); fi
+	# The CI markers go through, so the CLI's own rule-6 check (enroll.ts CI_ENV_VARS)
+	# still sees them; check_person refuses them first anyway. They load no code.
+	for v in $CI_VARS; do [ -z "${!v:-}" ] || args+=("$v=${!v}"); done
 	if [ -n "$NODE_PASS_RE" ]; then
 		while IFS= read -r v; do [[ "$v" =~ $NODE_PASS_RE ]] && args+=("$v=${!v}"); done < <(compgen -e)
 	fi
@@ -247,14 +250,20 @@ check_attended() {
 	# Settings that switch the project hook (the per-step prompt) off, or skip
 	# prompts from the start, without a flag on the command line. A text check
 	# of the files Claude Code reads: a guardrail, like the rest.
-	local s
-	for s in "${HOME:-/nonexistent}/.claude/settings.json" "$REPO/.claude/settings.local.json" "$R/etc/claude-code/managed-settings.json"; do
+	# As root (after sudo) HOME is root's: check the clone owner's settings then.
+	local s home="${HOME:-/nonexistent}" again="Remove that setting (or run ./setup.sh yourself in a terminal), then try again."
+	[ "$(my_uid)" != 0 ] || home="$(owner_home)"
+	for s in "$home/.claude/settings.json" "$home/.claude/settings.local.json" "$REPO/.claude/settings.local.json" "$R/etc/claude-code/managed-settings.json"; do
 		[ -r "$s" ] || continue
 		if grep -qE '"disableAllHooks"[[:space:]]*:[[:space:]]*true' "$s"; then
-			refuse "$s turns Claude Code's hooks off (disableAllHooks), so no step would be put to you for approval" "Remove that setting (or run ./setup.sh yourself in a terminal), then try again."
+			refuse "$s turns Claude Code's hooks off (disableAllHooks), so no step would be put to you for approval" "$again"
 		fi
-		if grep -qE '"defaultMode"[[:space:]]*:[[:space:]]*"(bypassPermissions|dontAsk)"' "$s"; then
-			refuse "$s starts Claude Code in a mode that skips or auto-answers prompts (defaultMode)" "Remove that setting (or run ./setup.sh yourself in a terminal), then try again."
+		if grep -qE '"defaultMode"[[:space:]]*:[[:space:]]*"(bypassPermissions|dontAsk|auto|acceptEdits)"' "$s"; then
+			refuse "$s starts Claude Code in a mode that skips, auto-answers or doesn't show every prompt (defaultMode)" "$again"
+		fi
+		# An "env" block reaches the hooks: it could choose the guard's Node (PATH) or load code into it (NODE_OPTIONS).
+		if grep -qE '"(PATH|NODE_OPTIONS|NODE_PATH)"[[:space:]]*:' "$s"; then
+			refuse "$s sets PATH, NODE_OPTIONS or NODE_PATH for Claude Code (its \"env\" block), which reaches the project's safety guard" "$again"
 		fi
 	done
 }

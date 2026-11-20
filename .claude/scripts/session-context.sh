@@ -6,6 +6,9 @@
 # Best-effort: nothing here may block or fail the session start.
 
 set +e
+# Tests pass the Node candidates as arguments after --candidates (never an env var).
+NODE_CANDIDATES=() USE_CANDIDATES=""
+[ "${1:-}" = --candidates ] && { shift; NODE_CANDIDATES=("$@"); USE_CANDIDATES=1; }
 cd "$(dirname "$0")/../.." || exit 0
 
 # Everything Claude gets as context (plain text; wrapped in JSON at the end).
@@ -105,18 +108,18 @@ machine_state() {
 }
 # A Node that can run the project guard (.claude/hooks/sdrr-guard.sh has the
 # same check): 22.18+ with TypeScript support. Ubuntu's nodejs package lacks
-# it (issue #20). SDRR_SESSION_NODES replaces the candidates (tests).
+# it (issue #20). --candidates replaces the list (tests).
 guard_node_ok() {
 	local n v a b ts
 	while IFS= read -r n; do
 		[ -n "$n" ] && [ -x "$n" ] || continue
-		v="$("$n" --version 2>/dev/null </dev/null)" || continue
+		v="$(timeout 2 "$n" --version 2>/dev/null </dev/null)" || continue
 		v="${v#v}"; IFS=. read -r a b _ <<<"$v"
 		[[ "$a" =~ ^[0-9]+$ ]] && [[ "${b:-}" =~ ^[0-9]+$ ]] || continue
 		(( a > 22 || (a == 22 && b >= 18) )) || continue
-		ts="$("$n" -p 'process.features.typescript' 2>/dev/null </dev/null)" || continue
+		ts="$(timeout 2 "$n" -p 'process.features.typescript' 2>/dev/null </dev/null)" || continue
 		{ [ "$ts" = strip ] || [ "$ts" = transform ]; } && return 0
-	done < <(if [ -n "${SDRR_SESSION_NODES+x}" ]; then printf '%s\n' $SDRR_SESSION_NODES; else command -v node; printf '%s\n' /usr/bin/node /usr/local/bin/node /opt/sdrr/node/v*/bin/node; fi)
+	done < <(if [ -n "${USE_CANDIDATES:-}" ]; then printf '%s\n' "${NODE_CANDIDATES[@]}"; else printf '%s\n' /opt/sdrr/node/v*/bin/node /usr/bin/node /usr/local/bin/node; command -v node; fi)
 	return 1
 }
 node_note() {

@@ -80,6 +80,9 @@ const MACHINE_WORDS = String.raw`(?:setup\.sh|sdrr-setup|sdrr\s+(?:enroll|update
 // source / .), and a shell with options (but not `bash -n`, a syntax check),
 // including `sh -c '...'`. A guardrail against the obvious wrappings, not a parser.
 const EXEC_PREFIX = String.raw`(?:` + [
+  // Shell grouping and keywords that start a command: { ...; }, if/then, loops, !.
+  String.raw`(?:\{|then|do|else|elif|!)\s+`,
+  String.raw`exec\s+-a\s+\S+\s+`,
   String.raw`[A-Za-z_][A-Za-z0-9_]*=\S*\s+`,
   String.raw`sudo(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+`,
   String.raw`(?:env|nohup|time|exec|nice|ionice|setsid|stdbuf|chrt|taskset|command|builtin|eval|xargs|watch|unbuffer|script|source|\.)(?:\s+-\S+)*\s+`,
@@ -187,6 +190,10 @@ const BASH_RULES: Array<[Decision, RegExp, string, Tier?]> = [
     "This changes THIS machine for the rack (install, enroll, update, remove; root is authenticated by you, in the " +
     "system askpass window that appears right after you approve, or in your own terminal, never through Claude). " +
     "Approve only if you are at this machine and want this step now (THREAT-MODEL rule 6). On s5 Nico runs it himself at the terminal.", "machine"],
+  // A machine step piped into a shell (`echo ./setup.sh install | bash`) is the same step.
+  ["ask", rx(MACHINE_WORDS + String.raw`[^|]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:ba|da|z|k)?sh\b`),
+    "This pipes a machine step into a shell: it changes THIS machine for the rack. Approve only if you are at this " +
+    "machine and want this step now (THREAT-MODEL rule 6).", "machine"],
   ["ask", rx(CMD + String.raw`sudo\b`),
     "sudo on this machine: Nico normally runs root steps himself (`! sudo ...`). Approve only if intended.", "root"],
 

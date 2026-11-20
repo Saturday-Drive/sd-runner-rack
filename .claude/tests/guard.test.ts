@@ -146,6 +146,16 @@ const RULE6_CASES: Array<[string, string | undefined, "deny" | "ask" | null]> = 
   ["sudo -E bash ./setup.sh remove", "auto", "deny"],
   ["sh setup.sh install --claude", "default", "ask"],
   ["bash -n setup.sh", "auto", null], // a syntax check isn't a run
+  // More wrappings from the second review (negative cases): grouping, keywords, exec -a, piping into a shell.
+  ["{ ./setup.sh install --claude; }", "auto", "deny"],
+  ["if true; then ./setup.sh install --claude; fi", "auto", "deny"],
+  ["for i in 1; do ./setup.sh remove --claude; done", "bypassPermissions", "deny"],
+  ["! ./setup.sh install --claude", "auto", "deny"],
+  ["exec -a x ./setup.sh install --claude", "auto", "deny"],
+  ["echo ./setup.sh install --claude | bash", "auto", "deny"],
+  ["echo 'sdrr enroll' | sudo sh", "dontAsk", "deny"],
+  ["echo ./setup.sh install --claude | bash", "default", "ask"],
+  ["grep setup.sh docs/INSTALL.md | head", "auto", null], // a pipe into head isn't a shell
   ["./setup.sh remove --claude", "default", "ask"],
   ["sudo ./setup.sh remove", "default", "ask"],
   ["sudo sdrr-setup remove", "default", "ask"],

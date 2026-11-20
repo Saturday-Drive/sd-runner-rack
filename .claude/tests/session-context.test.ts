@@ -24,8 +24,8 @@ const SCRIPT = join(CLAUDE, "scripts", "session-context.sh");
  * Run the hook. Its stdout must be ONE JSON object (Claude Code's SessionStart
  * output): `out` is the context Claude gets, `msg` what the person is shown.
  */
-function run(script: string, env: Record<string, string> = {}): { out: string; msg: string | undefined; status: number | null } {
-  const r = spawnSync("bash", [script], {
+function run(script: string, env: Record<string, string> = {}, args: string[] = []): { out: string; msg: string | undefined; status: number | null } {
+  const r = spawnSync("bash", [script, ...args], {
     encoding: "utf8", timeout: 20_000,
     env: { ...process.env, SDRR_SESSION_NO_GH: "1", SDRR_SESSION_ROLE: "dev", ...env },
   });
@@ -121,13 +121,16 @@ test("session-context: without a Node that can run TypeScript, the person is tol
     const noTs = join(dir, "node-no-ts");
     writeFileSync(noTs, `#!/bin/sh\nexec "${process.execPath}" --no-experimental-strip-types "$@"\n`, { mode: 0o755 });
     for (const nodes of ["", noTs]) {
-      const r = run(SCRIPT, { SDRR_SESSION_ROLE: "machine", SDRR_SESSION_NODES: nodes });
+      const r = run(SCRIPT, { SDRR_SESSION_ROLE: "machine" }, ["--candidates", ...nodes.split(" ").filter(Boolean)]);
       assert.equal(r.status, 0);
       assert.match(r.msg ?? "", /^FIRST: this computer has no Node\.js 22\.18\+ with TypeScript support.*\.\/setup\.sh node.*type \/join-rack/);
       assert.match(r.out, /guard Node: MISSING/);
     }
     // With this (TypeScript-capable) Node: no such note.
-    const ok = run(SCRIPT, { SDRR_SESSION_ROLE: "machine", SDRR_SESSION_NODES: process.execPath });
+    const ok = run(SCRIPT, { SDRR_SESSION_ROLE: "machine" }, ["--candidates", process.execPath]);
+    // An environment variable can't choose the Node (the old knob is gone).
+    const env = run(SCRIPT, { SDRR_SESSION_ROLE: "machine", SDRR_SESSION_NODES: noTs, USE_CANDIDATES: "1" }, ["--candidates", process.execPath]);
+    assert.match(env.out, /guard Node: ok/);
     assert.doesNotMatch(ok.msg ?? "", /FIRST:/);
     assert.match(ok.out, /guard Node: ok/);
   } finally {
