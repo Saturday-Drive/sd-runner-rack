@@ -128,17 +128,18 @@ jobs:
   publish:
     name: publish and sign
     # Every leg needs `test`. Only the wp leg needs `test-wp`: it refuses to
-    # build unless test-wp passed, and that leg alone may fail without failing
-    # the job (continue-on-error). Its digest output is then empty, which
-    # config/bump-pins.ts accepts ONLY for a flavor that has no pin yet; once
-    # sdrr-wp is pinned, a missing wp digest refuses the whole pin PR, like any
-    # other image (fail closed).
+    # build unless test-wp passed. The legs of the images not pinned yet (wp,
+    # cache_mirror) may fail without failing the job (continue-on-error), so
+    # they can't hold back the pins of the images the rack runs. Their digest
+    # output is then empty, which config/bump-pins.ts accepts ONLY for an
+    # image that has no pin yet; once one is pinned, its missing digest refuses
+    # the whole pin PR, like any other image (fail closed).
     needs: [test, test-wp]
     if: >-
       github.ref == 'refs/heads/main' &&
       !cancelled() && needs.test.result == 'success' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.schedule == '17 4 * * 1')
-    continue-on-error: ${{ matrix.key == 'wp' }}
+    continue-on-error: ${{ matrix.key == 'wp' || matrix.key == 'cache_mirror' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:

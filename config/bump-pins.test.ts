@@ -407,6 +407,14 @@ test("images.yml: the publish matrix builds exactly PUBLISHED_IMAGES, each leg s
   }
   assert.match(publish, /cosign sign --yes "\$\{IMAGE\}@\$\{DIGEST\}"\n\s+echo "\$\{KEY\}=\$\{DIGEST\}" >> "\$GITHUB_OUTPUT"/, "the output is set only after cosign sign succeeded");
   assert.match(wf, /DIGESTS: \$\{\{ toJSON\(needs\.publish\.outputs\) \}\}/);
+  // Every image not pinned yet has a leg that may fail alone (it can't hold back the pinned images).
+  const coe = /^ {4}continue-on-error: \$\{\{ (.+) \}\}$/m.exec(publish)?.[1] ?? "";
+  const mayFail = [...coe.matchAll(/matrix\.key == '([a-z_]+)'/g)].map((m) => m[1]!);
+  assert.equal(coe, mayFail.map((k) => `matrix.key == '${k}'`).join(" || "), "only plain key comparisons");
+  const unpinned = PUBLISHED_IMAGES.filter((i) => currentPins()[i] === null).map(outputKey);
+  assert.deepEqual(unpinned, ["wp", "cache_mirror"]);
+  for (const k of unpinned) assert.ok(mayFail.includes(k), `${k}: an unpinned image's leg must be continue-on-error`);
+  assert.ok(!mayFail.includes("base"), "base, every job's default, never fails alone");
 });
 
 test("end to end against fakes: the real bump's patch passes open-pin-pr.sh's value-only check and is pushed to the bot branch", async () => {

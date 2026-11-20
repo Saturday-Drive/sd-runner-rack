@@ -210,7 +210,7 @@ export interface CacheMirrorSettings {
   /** Hostname suffix of the signed storage URLs GitHub hands out. */
   blobSuffix: string;
   dataPath: string;
-  /** Largest object stored (bigger ones are served but not kept). */
+  /** Cap on everything stored, and so on any one object (beyond it: served, not kept). */
   quotaBytes: number;
   /** Its fixed sdrr-svc address: the only address it listens on. */
   listenHost: string;

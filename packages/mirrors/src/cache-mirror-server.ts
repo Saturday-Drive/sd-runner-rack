@@ -17,8 +17,9 @@
  *     can't send it to a LAN or arbitrary host).
  *
  * Objects go to the data volume (DiskBlobStore): one file per storage object,
- * named by the SHA-256 of its key, written to a temp file and renamed only
- * when complete, so a half-written object is never served. Request bodies are
+ * named by the SHA-256 of its key, holding the ETag it came with, written to
+ * a temp file and renamed only when complete, so a half-written object is
+ * never served; the total is capped at the catalog's quota. Request bodies are
  * capped (1 MiB: lookups and the other cache calls are small JSON; uploads go
  * from the job straight to the storage host's signed URL, never through
  * here). Logs carry no token, signed URL, grant id or request header (C8).
@@ -135,23 +136,43 @@ export function guardedFetch(s: Pick<CacheMirrorSettings, "resultsHost" | "blobS
  * Objects on the data volume: <dataPath>/objects/<sha256 of the key>, mode
  * 0600, written via <dataPath>/tmp and renamed when complete. Never a path
  * built from the key itself, so no key can name a file outside objects/.
+ *
+ * Each file is one JSON header line ({"etag", "size"}) and then the bytes,
+ * so the ETag and the bytes it vouches for arrive together in one rename.
+ * A file whose header doesn't match its length is ignored (never served).
+ *
+ * `totalBytes` caps everything stored (the catalog's quota): once full,
+ * nothing more is kept (still served). There's no eviction yet; `sdrr cache
+ * purge` empties it.
  */
 export class DiskBlobStore implements BlobStore {
   readonly objects: string;
   readonly tmp: string;
   private readonly log: (l: string) => void;
-  constructor(dataPath: string, log: (l: string) => void = () => {}) {
+  private readonly totalBytes: number;
+  /** Bytes in objects/ (committed) and in temp files being written. */
+  private used = 0;
+  private inFlight = 0;
+  constructor(dataPath: string, totalBytes: number, log: (l: string) => void = () => {}) {
     this.objects = join(dataPath, "objects");
     this.tmp = join(dataPath, "tmp");
+    this.totalBytes = totalBytes;
     this.log = log;
   }
 
-  /** Create the directories and drop temp files a crash left behind. */
+  /** Create the directories, drop temp files a crash left behind, and count what's stored. */
   async init(): Promise<void> {
     await mkdir(this.objects, { recursive: true, mode: 0o700 });
     await mkdir(this.tmp, { recursive: true, mode: 0o700 });
     for (const f of await readdir(this.tmp)) await rm(join(this.tmp, f), { force: true, recursive: true });
+    this.used = 0;
+    for (const f of await readdir(this.objects)) {
+      try { this.used += (await stat(join(this.objects, f))).size; } catch { /* gone meanwhile */ }
+    }
   }
+
+  /** Bytes stored now (for tests and the log). */
+  usedBytes(): number { return this.used; }
 
   private file(key: string): string {
     return join(this.objects, createHash("sha256").update(key).digest("hex"));
@@ -159,19 +180,30 @@ export class DiskBlobStore implements BlobStore {
 
   async get(key: string): Promise<StoredBlob | null> {
     const f = this.file(key);
+    let fh: FileHandle | null = null;
     try {
-      const st = await stat(f);
+      fh = await open(f, "r");
+      const st = await fh.stat();
       if (!st.isFile()) return null;
-      return { size: st.size, body: Readable.toWeb(createReadStream(f)) as ReadableStream<Uint8Array> };
-    } catch { return null; }
+      const head = Buffer.alloc(Math.min(HEADER_MAX, st.size));
+      await fh.read(head, 0, head.length, 0);
+      const nl = head.indexOf(0x0a);
+      if (nl < 0) return null;
+      const meta = JSON.parse(head.subarray(0, nl).toString("utf8")) as { etag?: unknown; size?: unknown };
+      const start = nl + 1;
+      if (typeof meta.etag !== "string" || !meta.etag || typeof meta.size !== "number" || meta.size !== st.size - start) return null;
+      const size = meta.size;
+      return { size, etag: meta.etag, open: () => Readable.toWeb(createReadStream(f, { start })) as ReadableStream<Uint8Array> };
+    } catch { return null; } finally { await fh?.close().catch(() => {}); }
   }
 
-  async begin(key: string, maxBytes: number): Promise<BlobWriter> {
+  async begin(key: string, maxBytes: number, etag: string): Promise<BlobWriter> {
     const tmp = join(this.tmp, randomBytes(16).toString("hex"));
     let fh: FileHandle | null = null;
     let size = 0;
     let dead = false;
     const drop = async () => {
+      if (!dead) this.inFlight -= size;
       dead = true;
       const h = fh;
       fh = null;
@@ -179,26 +211,56 @@ export class DiskBlobStore implements BlobStore {
       await rm(tmp, { force: true }).catch(() => {});
     };
     try { fh = await open(tmp, "wx", 0o600); } catch { dead = true; this.log("store: can't create a temp file, not storing"); }
+    // The header's size is written last-known at commit; reserve its place now.
+    const header = (n: number) => Buffer.from(`${JSON.stringify({ etag, size: n })}\n`);
+    let headerLen = 0;
     return {
       write: async (chunk) => {
         if (dead || !fh) return;
         size += chunk.byteLength;
-        if (size > maxBytes) { await drop(); return; }
-        try { await fh.write(chunk); } catch { this.log("store: write failed, not storing"); await drop(); }
+        this.inFlight += chunk.byteLength;
+        if (size > maxBytes || this.used + this.inFlight > this.totalBytes) {
+          if (this.used + this.inFlight > this.totalBytes) this.log("store: the cache mirror's disk cap is reached, not storing");
+          await drop();
+          return;
+        }
+        try {
+          if (headerLen === 0) {
+            // Fixed-width size field, so the header doesn't move when the real size is known.
+            const h = header(Number.MAX_SAFE_INTEGER);
+            headerLen = h.length;
+            await fh.write(Buffer.alloc(headerLen, 0x20), 0, headerLen, 0);
+          }
+          await fh.write(chunk, 0, chunk.byteLength, headerLen + size - chunk.byteLength);
+        } catch { this.log("store: write failed, not storing"); await drop(); }
       },
       commit: async () => {
         if (dead || !fh) return;
         try {
+          if (headerLen === 0) { await drop(); return; } // an empty object isn't worth a file
+          const h = header(size);
+          // Pad the JSON to the reserved width with spaces before the newline (still one valid JSON line).
+          const padded = Buffer.concat([h.subarray(0, h.length - 1), Buffer.alloc(headerLen - h.length, 0x20), Buffer.from("\n")]);
+          await fh.write(padded, 0, padded.length, 0);
           await fh.datasync();
           await fh.close();
           fh = null;
-          await rename(tmp, this.file(key));
+          const dest = this.file(key);
+          let replaced = 0;
+          try { replaced = (await stat(dest)).size; } catch { /* new object */ }
+          await rename(tmp, dest);
+          this.inFlight -= size;
+          this.used += headerLen + size - replaced;
+          dead = true;
         } catch { this.log("store: commit failed, not storing"); await drop(); }
       },
       abort: drop,
     };
   }
 }
+
+/** Room for the JSON header line (an ETag is at most 202 characters here). */
+const HEADER_MAX = 512;
 
 /** The client's IPv4 address, or null (IPv6 and anything odd are refused). */
 function clientIp(req: IncomingMessage): string | null {
@@ -283,7 +345,7 @@ export async function main(argv: string[], log: (l: string) => void = (l) => pro
   const [configPath, ...rest] = argv;
   if (!configPath || rest.length) throw new Error("usage: cache-mirror-server.ts <config.json>");
   const s = parseCacheMirrorSettings(readFileSync(configPath, "utf8"));
-  const store = new DiskBlobStore(s.dataPath, log);
+  const store = new DiskBlobStore(s.dataPath, s.quotaBytes, log);
   await store.init();
   const server = createCacheMirrorServer(s, { fetch: guardedFetch(s), store, log });
   await new Promise<void>((resolve, reject) => {

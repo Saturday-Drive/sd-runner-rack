@@ -14,10 +14,14 @@
  *      requesting client address, valid a few minutes, held in memory only.
  *      The job gets back a URL to this mirror carrying that id.
  *   3. Download. A blob request is served only with a live grant from the same
- *      client. The bytes come from local disk if this exact storage object
- *      (keyed by the signed URL's host and path, without its query) is already
- *      stored; otherwise they're fetched once through the signed URL, stored,
- *      and served.
+ *      client. The bytes come from local disk only if this exact storage
+ *      object (keyed by the signed URL's host and path, without its query) is
+ *      already stored AND a HEAD through the grant's signed URL returns the
+ *      same ETag it had when it was stored: so C1 doesn't rest on GitHub never
+ *      reusing a storage path for other bytes. Otherwise the bytes are fetched
+ *      through the signed URL and served, and stored if they came with a
+ *      strong ETag (without one they could never be revalidated, so they
+ *      aren't kept).
  *   4. Uploads and everything else go straight to GitHub and are never
  *      stored. A new entry reaches local disk only later, through step 3,
  *      after GitHub authorizes some job to read it.
@@ -41,8 +45,11 @@ export const GITHUB_BLOB_SUFFIX = ".blob.core.windows.net";
 /** Bytes backed by a plain ArrayBuffer (what a Response body accepts). */
 export type Bytes = Uint8Array<ArrayBuffer>;
 
-/** A stored object: its size and its bytes (in memory, or streamed from disk). */
-export interface StoredBlob { size: number; body: Bytes | ReadableStream<Uint8Array> }
+/**
+ * A stored object: its size, the storage host's ETag when it was fetched, and
+ * a way to read its bytes (opened only once the ETag is revalidated).
+ */
+export interface StoredBlob { size: number; etag: string; open(): Bytes | ReadableStream<Uint8Array> }
 
 /**
  * One object being written. `write` never throws: an over-size object or a
@@ -58,19 +65,20 @@ export interface BlobWriter {
 /** Where cached objects go. Keys are storage object identities, never URLs with credentials. */
 export interface BlobStore {
   get(objectKey: string): Promise<StoredBlob | null>;
-  /** Start writing objectKey, at most maxBytes (more: nothing is stored). */
-  begin(objectKey: string, maxBytes: number): Promise<BlobWriter>;
+  /** Start writing objectKey with its ETag, at most maxBytes (more: nothing is stored). */
+  begin(objectKey: string, maxBytes: number, etag: string): Promise<BlobWriter>;
 }
 
 /** The in-memory store the unit tests use. */
 export class MemoryBlobStore implements BlobStore {
   readonly items = new Map<string, Bytes>();
+  readonly etags = new Map<string, string>();
   async get(k: string): Promise<StoredBlob | null> {
     const b = this.items.get(k);
-    return b ? { size: b.byteLength, body: b } : null;
+    return b ? { size: b.byteLength, etag: this.etags.get(k) ?? "", open: () => b } : null;
   }
-  async put(k: string, b: Bytes) { this.items.set(k, b); }
-  async begin(k: string, maxBytes: number): Promise<BlobWriter> {
+  async put(k: string, b: Bytes, etag = "") { this.items.set(k, b); this.etags.set(k, etag); }
+  async begin(k: string, maxBytes: number, etag: string): Promise<BlobWriter> {
     let parts: Uint8Array[] | null = [];
     let size = 0;
     return {
@@ -86,6 +94,7 @@ export class MemoryBlobStore implements BlobStore {
         let at = 0;
         for (const p of parts) { all.set(p, at); at += p.byteLength; }
         this.items.set(k, all);
+        this.etags.set(k, etag);
         parts = null;
       },
       abort: async () => { parts = null; },
@@ -112,6 +121,8 @@ interface Grant { objectKey: string; signedUrl: string; client: string; expiresA
 export const LOOKUP_PATH = "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL";
 const BLOB_PREFIX = "/sdrr-blob/";
 const GRANT_TTL_MS = 5 * 60 * 1000;
+/** Largest answer read from GitHub's cache API (lookups and the other calls are small JSON). */
+export const MAX_API_ANSWER_BYTES = 1024 * 1024;
 const MAX_GRANTS = 4096;
 
 /** Storage identity of a signed URL: host + path, no query (the SAS signature lives in the query). */
@@ -121,6 +132,9 @@ export function objectKeyOf(signedUrl: string, blobSuffix: string): string | nul
   if (u.protocol !== "https:") return null;
   if (!u.hostname.endsWith(blobSuffix) || u.hostname === blobSuffix.slice(1)) return null;
   if (u.username || u.password || (u.port && u.port !== "443")) return null;
+  // A snapshot or version selects other bytes at the same path: the key
+  // (host + path) couldn't tell them apart, so such a URL is never granted.
+  for (const k of u.searchParams.keys()) if (/^(snapshot|versionid)$/i.test(k)) return null;
   return `${u.hostname}${u.pathname}`;
 }
 
@@ -128,6 +142,33 @@ function defaultRandomId(): string {
   const b = new Uint8Array(16);
   crypto.getRandomValues(b);
   return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** A strong ETag the storage host sent, or null (none, or a weak W/ one: it can't prove the same bytes). */
+export function strongEtag(r: Response): string | null {
+  const v = r.headers.get("etag");
+  return v !== null && /^"[\x21\x23-\x7e]{1,200}"$/.test(v) ? v : null;
+}
+
+/** An answer's body, or null if it's over `max` bytes (declared or actually sent). */
+async function readCapped(r: Response, max: number): Promise<Bytes | null> {
+  const declared = declaredLength(r);
+  if (declared !== null && declared > max) { await r.body?.cancel().catch(() => {}); return null; }
+  if (!r.body) return new Uint8Array(0);
+  const reader = r.body.getReader();
+  const parts: Uint8Array[] = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.byteLength;
+    if (n > max) { await reader.cancel().catch(() => {}); return null; }
+    parts.push(value);
+  }
+  const all = new Uint8Array(n);
+  let at = 0;
+  for (const part of parts) { all.set(part, at); at += part.byteLength; }
+  return all;
 }
 
 /** The storage host's content-length, if it sent a plain one. */
@@ -154,6 +195,9 @@ function forwardHeaders(h: Headers): Headers {
   return out;
 }
 
+/** A writer that keeps nothing (an object that can't be revalidated). */
+const NO_STORE: BlobWriter = { write: async () => {}, commit: async () => {}, abort: async () => {} };
+
 export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirrorDeps) {
   const grants = new Map<string, Grant>();
   const now = deps.now ?? Date.now;
@@ -171,7 +215,9 @@ export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirr
   async function lookup(req: Request, client: string): Promise<Response> {
     const body = await req.arrayBuffer();
     const upstream = await deps.fetch(`${github}${LOOKUP_PATH}`, { method: "POST", headers: forwardHeaders(req.headers), body });
-    const text = await upstream.text();
+    const raw = await readCapped(upstream, MAX_API_ANSWER_BYTES);
+    if (raw === null) return new Response("upstream answer too large", { status: 502 });
+    const text = new TextDecoder().decode(raw);
     if (!upstream.ok) {
       log(`lookup: GitHub answered ${upstream.status}`);
       return new Response(text, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "application/json" } });
@@ -187,7 +233,8 @@ export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirr
     sweep();
     const id = randomId();
     grants.set(id, { objectKey, signedUrl: parsed.signed_download_url, client, expiresAt: now() + GRANT_TTL_MS });
-    log(`lookup: granted ${objectKey}`);
+    // Storage paths can name the repo's cache entries: never logged (C8).
+    log("lookup: granted");
     const rewritten = { ...parsed, signed_download_url: `${deps.publicBase}${BLOB_PREFIX}${id}` };
     return new Response(JSON.stringify(rewritten), { status: 200, headers: { "content-type": "application/json" } });
   }
@@ -198,10 +245,11 @@ export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirr
     // No live grant for this client: nothing is served, whatever is on disk.
     if (!g || g.client !== client) return new Response("not authorized", { status: 403 });
     const local = await deps.store.get(g.objectKey);
-    if (local) {
-      log(`blob: local hit ${g.objectKey}`);
-      return new Response(local.body, { status: 200, headers: { "content-type": "application/octet-stream", "content-length": String(local.size) } });
+    if (local && await stillTheSame(g.signedUrl, local.etag)) {
+      log(`blob: local hit (${local.size} bytes)`);
+      return new Response(local.open(), { status: 200, headers: { "content-type": "application/octet-stream", "content-length": String(local.size) } });
     }
+    if (local) log("blob: the stored copy's ETag doesn't match (or couldn't be checked): downloading again");
     const upstream = await deps.fetch(g.signedUrl, { method: "GET" });
     // Only a plain, whole 200 is stored (a 206 partial or a redirect isn't the object).
     if (upstream.status !== 200 || !upstream.body) {
@@ -209,6 +257,21 @@ export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirr
       return new Response("upstream download failed", { status: 502 });
     }
     return new Response(storeWhileServing(g.objectKey, upstream), { status: 200, headers: downloadHeaders(upstream) });
+  }
+
+  /**
+   * Does the storage object behind this signed URL still carry the ETag the
+   * stored copy had? A HEAD through the grant's own signed URL (so GitHub's
+   * authorization for this request covers it too). Anything but a 200 with
+   * the identical strong ETag: no (fail closed: download instead).
+   */
+  async function stillTheSame(signedUrl: string, etag: string): Promise<boolean> {
+    if (!etag) return false;
+    try {
+      const head = await deps.fetch(signedUrl, { method: "HEAD" });
+      await head.body?.cancel().catch(() => {});
+      return head.status === 200 && strongEtag(head) === etag;
+    } catch { return false; }
   }
 
   /**
@@ -220,21 +283,23 @@ export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirr
    */
   function storeWhileServing(objectKey: string, upstream: Response): ReadableStream<Uint8Array> {
     const expected = declaredLength(upstream);
+    const etag = strongEtag(upstream);
     const reader = upstream.body!.getReader();
     let writer: BlobWriter | null = null;
     let size = 0;
     return new ReadableStream<Uint8Array>({
       async pull(c) {
         try {
-          writer ??= await deps.store.begin(objectKey, settings.quotaBytes);
+          // Without a strong ETag the copy could never be revalidated: serve, don't keep.
+          writer ??= etag ? await deps.store.begin(objectKey, settings.quotaBytes, etag) : NO_STORE;
           const { done, value } = await reader.read();
           if (done) {
             if (expected === null || expected === size) {
               await writer.commit();
-              log(`blob: fetched ${objectKey} (${size} bytes)`);
+              log(`blob: fetched (${size} bytes${etag ? "" : ", no ETag: not stored"})`);
             } else {
               await writer.abort();
-              log(`blob: ${objectKey} ended at ${size} of ${expected} bytes, not stored`);
+              log(`blob: ended at ${size} of ${expected} bytes, not stored`);
             }
             c.close();
             return;
@@ -244,7 +309,7 @@ export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirr
           c.enqueue(value);
         } catch {
           await writer?.abort();
-          log(`blob: download of ${objectKey} failed, not stored`);
+          log("blob: download failed, not stored");
           c.error(new Error("upstream download failed"));
         }
       },
@@ -256,11 +321,16 @@ export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirr
     }, { highWaterMark: 0 });
   }
 
-  /** Everything else (uploads, finalize, other methods): straight to GitHub, never stored. */
+  /**
+   * The other cache calls (create, finalize, ...): POST only, as the Twirp
+   * service is; straight to GitHub, never stored. (A GET of the lookup path
+   * would otherwise return GitHub's raw signed URL, bypassing the grant.)
+   */
   async function passthrough(req: Request, path: string): Promise<Response> {
-    const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
-    const upstream = await deps.fetch(`${github}${path}`, { method: req.method, headers: forwardHeaders(req.headers), body });
-    return new Response(await upstream.arrayBuffer(), { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "application/octet-stream" } });
+    const upstream = await deps.fetch(`${github}${path}`, { method: "POST", headers: forwardHeaders(req.headers), body: await req.arrayBuffer() });
+    const raw = await readCapped(upstream, MAX_API_ANSWER_BYTES);
+    if (raw === null) return new Response("upstream answer too large", { status: 502 });
+    return new Response(raw, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "application/octet-stream" } });
   }
 
   async function handle(req: Request, client: string): Promise<Response> {
@@ -272,7 +342,7 @@ export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirr
       if (!/^[0-9a-f]{32}$/.test(id)) return new Response("not authorized", { status: 403 });
       return blob(id, client);
     }
-    if (!path.startsWith("/twirp/github.actions.results.api.v1.CacheService/")) return new Response("not found", { status: 404 });
+    if (req.method !== "POST" || !path.startsWith("/twirp/github.actions.results.api.v1.CacheService/")) return new Response("not found", { status: 404 });
     return passthrough(req, path);
   }
 

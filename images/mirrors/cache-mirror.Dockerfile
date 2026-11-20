@@ -8,6 +8,9 @@
 # Build context is the repo root, kept to exactly the files COPYed below by
 # images/mirrors/cache-mirror.Dockerfile.dockerignore:
 #   docker build -f images/mirrors/cache-mirror.Dockerfile -t sdrr-cache-mirror .
+# BuildKit is required (the default since Docker 23): the legacy builder
+# ignores a Dockerfile-specific .dockerignore and would send the whole repo
+# as context (the image would still hold only the COPYed files).
 #
 # Node is fetched and verified exactly as for the job images (fetch-toolchains.sh:
 # the GPG-signed SHASUMS256.txt from a pinned release key, plus our pinned

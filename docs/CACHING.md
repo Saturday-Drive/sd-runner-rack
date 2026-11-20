@@ -81,14 +81,16 @@ The traffic involved: cache lookups and uploads go to `results-receiver.actions.
 - refuses to start unless its config is exactly what `configs.ts` writes: GitHub's two hosts fixed in code (C3), its own `sdrr-svc` address, the job subnet;
 - listens only on its `sdrr-svc` address (never `0.0.0.0`) and answers only clients in the job subnet (`sdrr0`); the isolation rules already enforce both (C6), this is a second layer;
 - checks every upstream URL again before sending it (https, port 443, GitHub's results host or a storage host) and never follows a redirect (C3);
-- streams a download to the job and to its data volume at the job's pace (memory stays flat), and keeps it only when the whole object arrived: a temp file renamed when complete. A cut-off or abandoned download, or one over the per-object cap, is never stored;
-- caps request bodies at 1 MiB and logs no token, signed URL, grant id or request header (C8).
+- serves a stored copy only after a `HEAD` through that request's signed URL returns the same strong ETag the copy was stored with; otherwise it downloads again. So C1 doesn't depend on GitHub never reusing a storage path for other bytes. A download without a strong ETag is served but never kept, and a signed URL naming a `snapshot` or `versionid` is never granted;
+- streams a download to the job and to its data volume at the job's pace (memory stays flat), and keeps it only when the whole object arrived: a temp file renamed when complete. A cut-off or abandoned download is never stored;
+- caps everything it stores at its quota (20 GiB): once full, it serves without keeping (no eviction yet; `sdrr cache purge` empties it);
+- caps request bodies and GitHub's API answers at 1 MiB, and logs no token, signed URL, grant id, request header or storage path (C8).
 
 Its digest stays `null` (`OUR_IMAGE_DIGESTS`) until a person's first pin PR ([MANUAL-CHECKLIST 6.3](MANUAL-CHECKLIST.md#63-verify-a-signature-then-pin)), so it can't run even if switched on; the bot never pins it. 🔶 Tested against a fake GitHub (`packages/mirrors/test/cache-mirror-server.test.ts`) and as a container in CI on an internal network with no route to GitHub (`packages/mirrors/test/runtime.test.ts`, without gVisor). No real cache entry has gone through it.
 
 Spike questions:
 - How to route the runner's cache calls to the mirror: an endpoint override in our runner image (preferred), or intercepting only GitHub's cache hostnames with a rack CA trusted only inside job images.
-- Confirming that the storage object path is stable for each cache entry, and never reused for different bytes (C1 depends on it: the local copy is keyed by that path).
+- Confirming that the storage object path is stable for each cache entry (otherwise local hits are rare), and that the storage host's `HEAD` and `GET` return the same strong ETag (otherwise nothing is ever served locally). C1 holds either way: a stored copy is served only after its ETag is revalidated.
 - Confirming the cache client downloads the mirror's URL with one plain `GET`: the mirror answers whole objects only, never `Range` requests.
 
 ### DNS cache 🔶

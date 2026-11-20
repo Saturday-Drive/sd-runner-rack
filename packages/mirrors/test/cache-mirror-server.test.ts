@@ -149,11 +149,19 @@ interface FakeGithub {
   calls: string[];
 }
 
-/** GitHub authorizes key "deps-1" for TOKEN; the signed URL serves `blob()`. */
-function fakeGithub(blob: () => Response = () => new Response("CACHE-BYTES-ON-DISK")): FakeGithub {
+const ETAG = '"0x8DCSERVER01"';
+
+/**
+ * GitHub authorizes key "deps-1" for TOKEN; the signed URL serves `blob()`,
+ * with ETAG added unless `blob()` set one (or `etag` is null). A HEAD gets
+ * the same status and headers without the body. `calls` records each URL
+ * (HEADs as "HEAD <url>").
+ */
+function fakeGithub(blob: () => Response = () => new Response("CACHE-BYTES-ON-DISK"), etag: string | null = ETAG): FakeGithub {
   const calls: string[] = [];
   const fetch = async (url: string, init: RequestInit = {}) => {
-    calls.push(url);
+    const method = init.method ?? "GET";
+    calls.push(method === "HEAD" ? `HEAD ${url}` : url);
     const h = new Headers(init.headers);
     if (url.endsWith(LOOKUP_PATH)) {
       if (h.get("authorization") !== `Bearer ${TOKEN}`) return new Response('{"msg":"unauthorized"}', { status: 401 });
@@ -161,7 +169,13 @@ function fakeGithub(blob: () => Response = () => new Response("CACHE-BYTES-ON-DI
       if (body.key !== "deps-1") return new Response('{"ok":false}');
       return new Response(JSON.stringify({ ok: true, signed_download_url: BLOB_URL, matched_key: "deps-1" }));
     }
-    if (url === BLOB_URL) return blob();
+    if (url === BLOB_URL) {
+      const r = blob();
+      const headers = new Headers(r.headers);
+      if (etag && !headers.has("etag")) headers.set("etag", etag);
+      if (method === "HEAD") { await r.body?.cancel(); return new Response(null, { status: r.status, headers }); }
+      return new Response(r.body, { status: r.status, headers });
+    }
     return new Response("nope", { status: 404 });
   };
   return { fetch, calls };
@@ -172,11 +186,11 @@ interface Running { base: string; server: Server; dir: string; store: DiskBlobSt
 async function start(opts: { gh?: FakeGithub; settings?: Partial<CacheMirrorSettings>; fetch?: (url: string, init?: RequestInit) => Promise<Response> } = {}): Promise<Running> {
   const dir = mkdtempSync(join(tmpdir(), "sdrr-cm-"));
   const logs: string[] = [];
-  const store = new DiskBlobStore(join(dir, "data"), (l) => logs.push(l));
-  await store.init();
   const gh = opts.gh ?? fakeGithub();
   // Loopback stands in for sdrr0 here (the parser refuses loopback in a real config).
   const s: CacheMirrorSettings = { ...GENERATED, dataPath: join(dir, "data"), listenHost: "127.0.0.1", port: 8088, jobSubnet: "127.0.0.0/8", ...opts.settings };
+  const store = new DiskBlobStore(join(dir, "data"), s.quotaBytes, (l) => logs.push(l));
+  await store.init();
   const server = createCacheMirrorServer(s, { fetch: opts.fetch ?? gh.fetch, store, log: (l) => logs.push(l) });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as { port: number }).port;
@@ -196,6 +210,12 @@ async function grantUrl(r: Running): Promise<string> {
   return j.signed_download_url.replace("http://cache.mirror.sdrr.internal:8088", r.base);
 }
 const objectFile = (r: Running) => join(r.store.objects, createHash("sha256").update(KEY).digest("hex"));
+/** A stored file: its JSON header line (ETag, size) and the bytes after it. */
+function stored(r: Running): { meta: { etag: string; size: number }; bytes: Buffer } {
+  const f = readFileSync(objectFile(r));
+  const nl = f.indexOf(0x0a);
+  return { meta: JSON.parse(f.subarray(0, nl).toString("utf8")), bytes: f.subarray(nl + 1) };
+}
 /**
  * Wait for the store to settle: with a content-length the job has every byte
  * before the mirror reads the end of the upstream body and commits.
@@ -213,7 +233,8 @@ test("server: an authorized download is stored whole on disk, then served from d
     const res = await fetch(await grantUrl(r));
     assert.equal(res.status, 200);
     assert.equal(await res.text(), "CACHE-BYTES-ON-DISK");
-    assert.equal(readFileSync(objectFile(r), "utf8"), "CACHE-BYTES-ON-DISK", "stored under the SHA-256 of its storage key");
+    assert.equal(stored(r).bytes.toString("utf8"), "CACHE-BYTES-ON-DISK", "stored under the SHA-256 of its storage key");
+    assert.deepEqual(stored(r).meta, { etag: ETAG, size: 19 }, "with the ETag it came with");
     assert.deepEqual(readdirSync(r.store.tmp), [], "no temp file left");
     // Another job, a new grant: served from disk, not downloaded again.
     const again = await fetch(await grantUrl(r));
@@ -346,7 +367,7 @@ test("server: a big object streams through in chunks and lands on disk byte for 
     const got = Buffer.from(await (await fetch(await grantUrl(r))).arrayBuffer());
     assert.ok(got.equals(data), "the job got the exact bytes");
     assert.ok(await eventually(() => readdirSync(r.store.objects).length === 1), "stored");
-    assert.ok(readFileSync(objectFile(r)).equals(data), "the store has the exact bytes");
+    assert.ok(stored(r).bytes.equals(data), "the store has the exact bytes");
   } finally { await r.close(); }
 });
 
@@ -406,7 +427,8 @@ test("server: tokens, signed URLs and grant ids are never logged or written to d
     const disk = readdirSync(r.store.objects).map((f) => f + readFileSync(join(r.store.objects, f), "utf8")).join("");
     const everything = r.logs.join("\n") + disk;
     for (const secret of [TOKEN, "SERVERSECRETSIG", id]) assert.ok(!everything.includes(secret), `${secret.slice(0, 12)}... leaked`);
-    assert.ok(r.logs.some((l) => /granted acct1\.blob/.test(l)), "it does log what it did (positive control)");
+    assert.ok(r.logs.some((l) => /granted/.test(l)), "it does log what it did (positive control)");
+    assert.ok(!r.logs.join("\n").includes("entry-xyz"), "never the storage object's path");
   } finally { await r.close(); }
 });
 
@@ -428,26 +450,93 @@ test("server: a request target that isn't a path is refused; disabled answers 50
   } finally { await off.close(); }
 });
 
+test("server: a stored copy whose ETag changed upstream is downloaded again, never served (C1, negative case)", async () => {
+  let version = 1;
+  const gh = fakeGithub(() => new Response(`BYTES-V${version}`, { headers: { etag: `"v${version}"` } }));
+  const r = await start({ gh });
+  try {
+    assert.equal(await (await fetch(await grantUrl(r))).text(), "BYTES-V1");
+    assert.equal(await (await fetch(await grantUrl(r))).text(), "BYTES-V1", "same ETag: a local hit");
+    assert.equal(blobCalls(r), 1);
+    version = 2; // the path now holds other bytes
+    assert.equal(await (await fetch(await grantUrl(r))).text(), "BYTES-V2");
+    assert.equal(blobCalls(r), 2);
+    assert.ok(await eventually(() => stored(r).meta.etag === '"v2"'), "the copy was replaced");
+  } finally { await r.close(); }
+});
+
+test("server: a download without an ETag is served but never stored (it couldn't be revalidated)", async () => {
+  const r = await start({ gh: fakeGithub(undefined, null) });
+  try {
+    assert.equal(await (await fetch(await grantUrl(r))).text(), "CACHE-BYTES-ON-DISK");
+    await new Promise((d) => setTimeout(d, 50));
+    assert.deepEqual(readdirSync(r.store.objects), []);
+  } finally { await r.close(); }
+});
+
+test("server: the store's total stays under the quota: once full, objects are served but not kept (negative case)", async () => {
+  let n = 0;
+  const keys = ["a", "b", "c"].map((x) => `https://acct1.blob.core.windows.net/cache/${x}?${SAS}`);
+  const gh: FakeGithub = { calls: [], fetch: async (url, init = {}) => {
+    if (url.endsWith(LOOKUP_PATH)) return new Response(JSON.stringify({ ok: true, signed_download_url: keys[n++ % 3] }));
+    const h = { etag: `"${url.slice(-60, -50)}"`, "content-length": "600" };
+    return (init.method ?? "GET") === "HEAD" ? new Response(null, { headers: h }) : new Response("Z".repeat(600), { headers: h });
+  } };
+  const r = await start({ gh, settings: { quotaBytes: 1500 } });
+  try {
+    for (let i = 0; i < 3; i++) assert.equal((await (await fetch(await grantUrl(r))).text()).length, 600, `object ${i} served`);
+    await new Promise((d) => setTimeout(d, 100));
+    assert.equal(readdirSync(r.store.objects).length, 2, "the third would pass the cap");
+    assert.ok(r.store.usedBytes() <= 1500, String(r.store.usedBytes()));
+    assert.deepEqual(readdirSync(r.store.tmp), []);
+    assert.ok(r.logs.some((l) => /disk cap is reached/.test(l)));
+    // A restart counts what's already there.
+    const again = new DiskBlobStore(join(r.dir, "data"), 1500);
+    await again.init();
+    assert.equal(again.usedBytes(), r.store.usedBytes());
+  } finally { await r.close(); }
+});
+
+test("disk store: a file whose header doesn't match its bytes is never served (negative case)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sdrr-cm-hdr-"));
+  try {
+    const store = new DiskBlobStore(join(dir, "data"), 1024 * 1024);
+    await store.init();
+    const w = await store.begin("k", 100, ETAG);
+    await w.write(new TextEncoder().encode("hello"));
+    await w.commit();
+    const got = await store.get("k");
+    assert.ok(got && got.size === 5 && got.etag === ETAG);
+    const f = join(store.objects, createHash("sha256").update("k").digest("hex"));
+    writeFileSync(f, readFileSync(f).toString("utf8") + "extra");
+    assert.equal(await store.get("k"), null, "a longer file than its header says");
+    writeFileSync(f, "no header at all");
+    assert.equal(await store.get("k"), null);
+    writeFileSync(f, '{"size":3}\nabc');
+    assert.equal(await store.get("k"), null, "no ETag");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("disk store: keys never name a path, temp files from a crash are cleared, over-cap writes leave nothing", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sdrr-cm-store-"));
   try {
-    const store = new DiskBlobStore(join(dir, "data"));
+    const store = new DiskBlobStore(join(dir, "data"), 1024 * 1024);
     await store.init();
     writeFileSync(join(store.tmp, "left-by-a-crash"), "x");
     mkdirSync(join(store.tmp, "a-dir"));
     await store.init();
     assert.deepEqual(readdirSync(store.tmp), []);
-    const w = await store.begin("../../etc/passwd", 100);
+    const w = await store.begin("../../etc/passwd", 100, ETAG);
     await w.write(new TextEncoder().encode("hi"));
     await w.commit();
     assert.deepEqual(readdirSync(join(dir, "data")).sort(), ["objects", "tmp"], "nothing written outside objects/");
     assert.deepEqual(readdirSync(store.objects), [createHash("sha256").update("../../etc/passwd").digest("hex")]);
-    const big = await store.begin("big", 4);
+    const big = await store.begin("big", 4, ETAG);
     await big.write(new Uint8Array(5));
     await big.commit();
     assert.equal(await store.get("big"), null);
     assert.deepEqual(readdirSync(store.tmp), []);
-    const aborted = await store.begin("aborted", 100);
+    const aborted = await store.begin("aborted", 100, ETAG);
     await aborted.write(new Uint8Array(3));
     await aborted.abort();
     assert.equal(await store.get("aborted"), null);
