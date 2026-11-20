@@ -50,7 +50,7 @@ check_exact_rw() { # check_exact without --read-only (see run_job)
 	if out_exact "$out" "$4"; then ok; else bad "$1 (writable root): expected exactly '$4', got: $out"; fi
 }
 
-for flavor in base node php wp; do
+for flavor in base node php wp wp-e2e; do
 	img="${PREFIX}${flavor}:dev"
 	if ! docker image inspect "$img" >/dev/null 2>&1; then echo "$img not built: skipped"; skipped=$((skipped + 1)); continue; fi
 	check_exact "$flavor: runs as 61000" "$img" 'id -u; id -g; id -G' $'61000\n61000\n61000'
@@ -172,6 +172,43 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	check_exact "wp: native AIO off on request" "$img" 'eval "$(wp-test-setup latest --no-native-aio 2>/dev/null)"; mariadb --no-defaults --socket="$SDRR_WP_DB_SOCKET" -N -B -e "SELECT @@innodb_use_native_aio"' '0'
 	label="$(docker image inspect "$img" --format '{{index .Config.Labels "org.saturdaydrive.sdrr.php-versions"}}')"
 	[ "$label" = "${php_versions:-php-not-built}" ] && ok || bad "wp: php-versions label '$label' (inherited from php)"
+fi
+
+img="${PREFIX}wp-e2e:dev"
+if docker image inspect "$img" >/dev/null 2>&1; then
+	# Written out by hand (packages/mirrors/test/wp-e2e-flavor.test.ts keeps
+	# them equal to the Dockerfile's pins).
+	cypress_version='14.5.4'
+	chrome_version='158.0.8127.36'
+	check_exact "wp-e2e: wp flavor underneath" "$img" 'wp-test-setup versions | wc -l; tr "\n" " " < /opt/php/versions' $'3\n'"${php_versions:-php-not-built} "
+	check_exact "wp-e2e: Chrome for Testing" "$img" 'chrome --version | sed "s/ *$//"' "Google Chrome for Testing $chrome_version"
+	check_exact "wp-e2e: Cypress binary, verified at build" "$img" 'cd /tmp && $SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress version --component binary; cat "$CYPRESS_CACHE_FOLDER/'"$cypress_version"'/binary_state.json" | tr -d " \n"' "$cypress_version"$'\n{"verified":true}'
+	check_exact "wp-e2e: Cypress env" "$img" 'echo "$CYPRESS_CACHE_FOLDER|$CYPRESS_INSTALL_BINARY|$CYPRESS_CRASH_REPORTS|$CYPRESS_COMMERCIAL_RECOMMENDATIONS"' '/opt/cypress-cache|0|0|0'
+	# Offline: Cypress finds the baked browser (and nothing else) without a download.
+	check "wp-e2e: Cypress sees chrome-for-testing $chrome_version" "$img" 'mkdir -p /tmp/p && cd /tmp/p && ln -s "$SDRR_WP_E2E_TOOLKIT/node_modules" node_modules && npx --no-install cypress info 2>&1 | tr -s " " | grep -A3 "Name: chrome-for-testing"' "Version: $chrome_version"
+	check_exact "wp-e2e: no setuid sandbox helpers shipped" "$img" 'ls /opt/chrome/chrome_sandbox /opt/cypress-cache/*/Cypress/chrome-sandbox 2>/dev/null | wc -l' '0'
+	check_exact "wp-e2e: nothing under /opt/chrome, /opt/cypress-cache, /opt/wp-e2e the job can change" "$img" 'find /opt/chrome /opt/cypress-cache /opt/wp-e2e ! -type l \( ! -user 0 -o -perm /022 \) -print | wc -l' '0'
+	check_exact_rw "wp-e2e: Cypress cache not writable by the job" "$img" 'touch /opt/cypress-cache/'"$cypress_version"'/x 2>/dev/null && echo WROTE || echo blocked' 'blocked'
+	check_exact_rw "wp-e2e: toolkit not writable by the job" "$img" 'touch "$SDRR_WP_E2E_TOOLKIT/node_modules/x" 2>/dev/null && echo WROTE || echo blocked' 'blocked'
+	# The toolkit snapshot: its own CLI runs offline; locked tree without the
+	# peer `node`, dev tools or wp-env's Playground runtime; never the workflow template.
+	check_exact "wp-e2e: toolkit CLI runs" "$img" 'cd /tmp && node "$SDRR_WP_E2E_TOOLKIT/bin/cli.js" --version' '1.1.0'
+	check_exact "wp-e2e: toolkit cypress module matches the binary" "$img" 'node -p "require(process.env.SDRR_WP_E2E_TOOLKIT + \"/node_modules/cypress/package.json\").version"' "$cypress_version"
+	check_exact "wp-e2e: no peer node, dev tools, Playground runtime or workflow template" "$img" 'cd "$SDRR_WP_E2E_TOOLKIT"; ls -d node_modules/node node_modules/.bin/node node_modules/jest node_modules/eslint node_modules/@php-wasm node_modules/@wp-playground templates/github-workflow.yml 2>/dev/null | wc -l' '0'
+	check_exact "wp-e2e: test data snapshot" "$img" 'test -f "$SDRR_WP_E2E_DATA/README.md" && test -d "$SDRR_WP_E2E_DATA/ninja-forms" && echo present' 'present'
+	# wp-e2e-setup for real: the site answers on 127.0.0.1 only, served by the
+	# job user, and wp-cli (through the toolkit's prefix) runs on that PHP.
+	check_exact "wp-e2e: setup serves WordPress on 127.0.0.1 only, as the job user" "$img" 'set -e; eval "$(wp-e2e-setup latest 8.3 2>/dev/null)"; curl -fsS -o /dev/null -w "%{http_code}\n" "$SDRR_WP_E2E_URL/wp-login.php"; awk "\$4 == \"0A\" {print \$2}" /proc/net/tcp /proc/net/tcp6 2>/dev/null; stat -c %u "/proc/$(cat /tmp/sdrr-wp/server.pid)"; ${SDRR_WP_CLI_PREFIX}wp eval "echo PHP_MAJOR_VERSION, \".\", PHP_MINOR_VERSION, \" \", get_option(\"permalink_structure\"), \" \", get_stylesheet();"; echo; wp-e2e-setup stop >/dev/null 2>&1; echo stopped' $'200\n0100007F:22B8\n61000\n8.3 /%postname%/ twentytwentyfive\nstopped'
+	for v in 8.0 8.1 8.2 8.3 8.4 8.5; do
+		check_exact "wp-e2e: PHP $v serves the front page" "$img" "set -e; eval \"\$(wp-e2e-setup latest $v 2>/dev/null)\"; curl -fsS \"\$SDRR_WP_E2E_URL/\" | grep -o 'wp-theme-twentytwentyfive' | head -1; curl -fsS -o /dev/null -w '%{http_code}' \"\$SDRR_WP_E2E_URL/wp-json/\"" $'wp-theme-twentytwentyfive\n200'
+	done
+	for v in previous minimum; do
+		check_exact "wp-e2e: WordPress $v serves" "$img" "set -e; eval \"\$(wp-e2e-setup $v 8.3 --theme twentytwentyfour 2>/dev/null)\"; curl -fsS \"\$SDRR_WP_E2E_URL/\" | grep -o 'wp-theme-twentytwentyfour' | head -1" 'wp-theme-twentytwentyfour'
+	done
+	check_exact "wp-e2e: refuses a non-loopback listen address" "$img" 'for h in 0.0.0.0 localhost 172.17.0.2; do wp-e2e-setup latest 8.3 --host $h >/dev/null 2>&1 && echo "LISTENED $h"; done; test ! -e /tmp/sdrr-wp && echo refused' 'refused'
+	check_exact "wp-e2e: refuses tmpfs" "$img" 'SDRR_WP_DIR=/dev/shm/wp wp-e2e-setup latest 8.3 >/dev/null 2>&1 && echo STARTED || echo refused' 'refused'
+	label="$(docker image inspect "$img" --format '{{index .Config.Labels "org.saturdaydrive.sdrr.php-versions"}}')"
+	[ "$label" = "${php_versions:-php-not-built}" ] && ok || bad "wp-e2e: php-versions label '$label' (inherited from php)"
 fi
 
 echo "passed $pass, failed $fail, skipped images $skipped"

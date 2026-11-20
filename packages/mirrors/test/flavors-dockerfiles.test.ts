@@ -37,7 +37,9 @@ export function dockerfileProblems(text: string): string[] {
     if (op === "FROM") {
       const [ref, as, name] = args.split(/\s+/);
       const resolved = ref!.replace(/^\$\{(\w+)\}$/, (_, k: string) => argDefaults.get(k) ?? `<unset ${k}>`);
-      if (!stages.has(resolved) && !DIGEST_REF.test(resolved)) p.push(`FROM ${ref} is not pinned by digest`);
+      // `scratch` is Docker's reserved empty base, never pulled (the named-context
+      // placeholder stages of the wp-e2e flavor use it).
+      if (!stages.has(resolved) && !DIGEST_REF.test(resolved) && resolved !== "scratch") p.push(`FROM ${ref} is not pinned by digest`);
       if (as?.toUpperCase() === "AS" && name) stages.add(name);
     }
     if (op === "ADD" && /https?:\/\//.test(args)) p.push("ADD from a URL (unverified download)");
@@ -83,7 +85,9 @@ test("flavor contract: each broken field is caught (negative cases)", () => {
     [(c) => { c.flavors[1].label = "node"; }, /label must be img-node/],
     [(c) => { c.flavors[0].label = "img-base"; }, /base carries no label/],
     [(c) => { c.flavors[2].digest = "sha256:short"; }, /digest/],
-    [(c) => { c.flavors.pop(); }, /exactly base, node, php, wp/],
+    [(c) => { c.flavors.pop(); }, /exactly base, node, php, wp, wp-e2e/],
+    [(c) => { c.flavors[4].image = "sdrr-wp"; }, /wp-e2e: image must be sdrr-<name>/],
+    [(c) => { c.flavors[1].image = "sdrr-Node"; }, /node: image must be sdrr-<name>/],
     [(c) => { c.extra = 1; }, /unknown key extra/],
     [(c) => { c.jitConfigFiles = ["../x"]; }, /dot-file/],
     [(c) => { delete c.pinnedRunnerVersion; }, /pinnedRunnerVersion must be x\.y\.z/],
@@ -114,7 +118,7 @@ test("flavorImage: refuses until a digest is pinned, then returns the pinned ref
   assert.equal(flavorImage(pinned, "node"), `ghcr.io/saturday-drive/sdrr-node@sha256:${"f".repeat(64)}`);
 });
 
-test("images/flavors.json: every published flavor is pinned to a well-formed, distinct digest; wp waits for its first pin (the agent runs base by default)", () => {
+test("images/flavors.json: every published flavor is pinned to a well-formed, distinct digest; wp and wp-e2e wait for their first pin (the agent runs base by default)", () => {
   const pinned = contract.flavors.filter((f) => f.digest !== null);
   assert.deepEqual(pinned.map((f) => f.name), ["base", "node", "php"], "published and pinned");
   for (const f of pinned) {
@@ -122,13 +126,16 @@ test("images/flavors.json: every published flavor is pinned to a well-formed, di
     assert.equal(flavorImage(contract, f.name), `ghcr.io/saturday-drive/${f.image}@${f.digest}`);
   }
   // Not runnable while null: no image ref at all (the agent refuses the flavor).
-  assert.equal(contract.flavors.find((f) => f.name === "wp")?.digest, null);
-  assert.throws(() => flavorImage(contract, "wp"), /no pinned digest/);
+  for (const n of ["wp", "wp-e2e"] as const) {
+    assert.equal(contract.flavors.find((f) => f.name === n)?.digest, null, n);
+    assert.throws(() => flavorImage(contract, n), /no pinned digest/, n);
+  }
   const digests = pinned.map((f) => f.digest);
   assert.equal(new Set(digests).size, digests.length, "no digest pasted twice");
-  // Each flavor is a matrix entry of the publish job (the digest comes from that job).
+  // Each flavor is a matrix entry of the publish job (the digest comes from that
+  // job; the key is a job-output identifier, so "-" becomes "_").
   const wf = read(".github/workflows/images.yml");
-  for (const f of contract.flavors) assert.match(wf, new RegExp(`- \\{ name: ${f.image}, key: ${f.name}, file: images/flavors\\.Dockerfile, target: ${f.target},`), f.name);
+  for (const f of contract.flavors) assert.match(wf, new RegExp(`- \\{ name: ${f.image}, key: ${f.name.replaceAll("-", "_")}, file: images/flavors\\.Dockerfile, target: ${f.target},`), f.name);
 });
 
 test("JIT config: exactly the expected files, base64 only (fail closed)", () => {
@@ -154,6 +161,8 @@ test("dockerfile checker catches each problem (negative cases)", () => {
   const cases: Array<[string, RegExp]> = [
     ["FROM ubuntu:24.04\n", /not pinned by digest/],
     ["ARG B=ubuntu:noble\nFROM ${B}\n", /not pinned by digest/],
+    ["FROM scratchy AS x\n", /not pinned by digest/],
+    ["FROM scratch:latest\n", /not pinned by digest/],
     ["FROM x@sha256:" + "a".repeat(64) + "\nADD https://example.com/x /x\n", /ADD from a URL/],
     ["FROM x@sha256:" + "a".repeat(64) + "\nRUN curl -fsSL https://get.example | sh\n", /pipes a download/],
     ["FROM x@sha256:" + "a".repeat(64) + "\nRUN curl -fsSLo /x https://example.com/x\n", /outside the verifying fetch script/],
@@ -168,6 +177,8 @@ test("dockerfile checker catches each problem (negative cases)", () => {
     const problems = dockerfileProblems(text);
     assert.ok(problems.some((x) => want.test(x)), `${want} in ${JSON.stringify(problems)}`);
   }
+  // The empty `scratch` base is never pulled: no digest needed.
+  assert.deepEqual(dockerfileProblems("FROM scratch AS ctx\nFROM x@sha256:" + "a".repeat(64) + "\nCOPY --from=ctx / /x\n"), []);
   // A package name in an apt list is not a download.
   assert.deepEqual(dockerfileProblems("FROM x@sha256:" + "a".repeat(64) + "\nRUN apt-get install -y curl gnupg\n"), []);
   // Continuation lines are joined, so a split command can't hide.

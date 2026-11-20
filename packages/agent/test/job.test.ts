@@ -163,6 +163,15 @@ test("img-wp: refused while the rack has no wp image (its digest isn't pinned ye
   assert.ok(![...wp.host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "no job container started");
 }));
 
+test("img-wp-e2e: refused while the rack has no wp-e2e image (its digest isn't pinned yet), never falls back to wp or base", () => withTmp(async (dir) => {
+  assert.equal(flavorFor(["img-wp-e2e"]), "wp-e2e");
+  assert.ok("error" in (flavorFor(["img-wp", "img-wp-e2e"]) as object), "two flavors at once are refused");
+  const e2e = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-wp-e2e"] }) });
+  const r = await runOneJob(e2e.d, CONFIG, 0);
+  assert.ok(r.kind === "refused" && /img-wp-e2e, but that image isn't ready here/.test(r.problems[0]!), JSON.stringify(r));
+  assert.ok(![...e2e.host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "no job container started");
+}));
+
 test("img-node labels run the node image", () => withTmp(async (dir) => {
   const { d, host } = await setup(dir, {}, { jit: async () => ({ ...JIT, labels: [...JIT.labels, "img-node"] }) });
   assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");

@@ -143,6 +143,16 @@ test("config: a good one parses and yields the ruleset spec; every bad field is 
   assert.ok(!parseAgentConfig("{not json").ok);
 });
 
+test("config: a wp-e2e image is accepted by digest only, next to wp; an unknown flavor key is refused", () => {
+  const digest = BASE_IMAGE.slice(BASE_IMAGE.indexOf("@"));
+  const ok = parseAgentConfig(JSON.stringify({ ...CFG, images: { base: BASE_IMAGE, wp: `ghcr.io/saturday-drive/sdrr-wp${digest}`, "wp-e2e": `ghcr.io/saturday-drive/sdrr-wp-e2e${digest}` } }));
+  assert.ok(ok.ok, ok.ok ? "" : ok.error);
+  for (const images of [{ base: BASE_IMAGE, "wp-e2e": "ghcr.io/saturday-drive/sdrr-wp-e2e:latest" }, { base: BASE_IMAGE, wp_e2e: `ghcr.io/saturday-drive/sdrr-wp-e2e${digest}` }]) {
+    const b = parseAgentConfig(JSON.stringify({ ...CFG, images }));
+    assert.ok(!b.ok && /images/.test(b.error), `${JSON.stringify(images)} -> ${b.ok ? "accepted" : b.error}`);
+  }
+});
+
 test("machine key: must be root-only; a world-readable key is refused (fail closed)", () => withTmp(async (dir) => {
   const k = await generateMachineKey();
   const p = join(dir, "machine.key");

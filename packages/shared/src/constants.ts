@@ -58,10 +58,11 @@ export const BLOCKED_IPV4 = [
 /**
  * Rack image flavors (CACHING "Toolchains baked into images"). `base` is the
  * default and carries no label; the others advertise `img-<flavor>` only
- * when the machine has that image locally. v1 ships base, node, php and wp
- * (wp stays unrunnable until its digest is pinned: images/flavors.json).
+ * when the machine has that image locally. v1 ships base, node, php, wp and
+ * wp-e2e (wp and wp-e2e stay unrunnable until their digests are pinned:
+ * images/flavors.json).
  */
-export const FLAVORS = ["base", "node", "php", "wp"] as const;
+export const FLAVORS = ["base", "node", "php", "wp", "wp-e2e"] as const;
 export type Flavor = (typeof FLAVORS)[number];
 
 /**

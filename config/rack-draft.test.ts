@@ -266,7 +266,7 @@ test("MANUAL-CHECKLIST 6.3's cosign verify loop names exactly the pinned digests
   const doc = read(join(REPO, "docs", "MANUAL-CHECKLIST.md"));
   const loop = /for ref in \\\n([\s\S]*?); do\n  cosign verify/.exec(doc);
   assert.ok(loop, "the loop is there");
-  const inDoc = [...loop![1]!.matchAll(/(sdrr-[a-z-]+)@(sha256:[0-9a-f]{64})/g)].map((m) => `${m[1]}@${m[2]}`).sort();
+  const inDoc = [...loop![1]!.matchAll(/(sdrr-[a-z0-9-]+)@(sha256:[0-9a-f]{64})/g)].map((m) => `${m[1]}@${m[2]}`).sort();
   const flavors = parseFlavorContract(flavorsText);
   const pinned = [
     ...flavors.flavors.filter((f) => f.digest !== null).map((f) => `${f.image}@${f.digest}`),
@@ -274,7 +274,7 @@ test("MANUAL-CHECKLIST 6.3's cosign verify loop names exactly the pinned digests
   ].sort();
   assert.deepEqual(inDoc, pinned);
   // The digest table above the loop names the same pins, one row each (a hand pin must add both).
-  const table = [...doc.matchAll(/^\| `(sdrr-[a-z-]+)` \| `(sha256:[0-9a-f]{64})` \|$/gm)].map((m) => `${m[1]}@${m[2]}`).sort();
+  const table = [...doc.matchAll(/^\| `(sdrr-[a-z0-9-]+)` \| `(sha256:[0-9a-f]{64})` \|$/gm)].map((m) => `${m[1]}@${m[2]}`).sort();
   assert.deepEqual(table, pinned, "the 6.3 digest table");
   assert.match(doc, /--certificate-identity 'https:\/\/github\.com\/Saturday-Drive\/sd-runner-rack\/\.github\/workflows\/images\.yml@refs\/heads\/main'/);
   assert.match(doc, /--certificate-oidc-issuer https:\/\/token\.actions\.githubusercontent\.com/);

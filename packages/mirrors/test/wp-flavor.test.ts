@@ -181,5 +181,5 @@ test("CI runs the wp tests: offline scripts, the built image at runtime, and the
   for (const s of ["images/test-wp-pins.sh", "images/test-wp-db.sh", "images/test-wp-test-setup.sh"]) assert.ok(wf.includes(`bash ${s}\n`), s);
   assert.match(wf, /for t in base node php wp; do/);
   assert.match(wf, /bash images\/test-wp-smoke\.sh sdrr-flavor\/wp:dev/);
-  assert.match(read("images/test-flavors-runtime.sh"), /^for flavor in base node php wp; do$/m);
+  assert.match(read("images/test-flavors-runtime.sh"), /^for flavor in base node php wp wp-e2e; do$/m);
 });
