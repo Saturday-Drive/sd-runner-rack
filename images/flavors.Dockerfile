@@ -1,8 +1,10 @@
 # sd-runner-rack image flavors (docs/CACHING.md "Toolchains baked into images").
 #
 # One file, four build targets, all on GitHub's official runner image:
-#   base   (default, no label)  git, curl, jq, build-essential, Python 3, Node 24 LTS
-#   node   (label img-node)     base + Node 22, Corepack with pnpm 10 and 9, yarn 1
+#   base   (default, no label)  git, curl, jq, build-essential, Python 3, Node 24 LTS,
+#                               GitHub CLI; a read-only tool cache with Node 24
+#   node   (label img-node)     base + Node 22 (also in the tool cache), Corepack
+#                               with pnpm 10 and 9, yarn 1
 #   php    (label img-php)      node + PHP 8.0-8.5 side by side (default 8.3),
 #                               Xdebug and pcov installed but off, Composer 2, wp-cli
 #   wp     (label img-wp)       php + MariaDB (socket only), WordPress latest,
@@ -25,7 +27,9 @@
 #   - Every download is pinned and verified before use: base images by digest,
 #     Node by a GPG-signed SHASUMS256.txt plus a pinned SHA-256, Composer by
 #     its GPG signature plus a pinned SHA-256, wp-cli by its GPG signature,
-#     its published SHA-512 and a pinned SHA-256, pnpm/yarn by sha512 through
+#     its published SHA-512 and a pinned SHA-256, the GitHub CLI by a pinned
+#     SHA-256 that must equal its release's published checksum (attestation
+#     checked by a person when the pin moves), pnpm/yarn by sha512 through
 #     Corepack, WordPress core and the wordpress-develop test library (wp) by
 #     our own SHA-256 in images/wp/versions.txt (wordpress.org signs nothing
 #     we could check). Ubuntu packages come from the signed Ubuntu archive; the php
@@ -82,13 +86,24 @@ ARG COMPOSER_SHA256=dd158c0afd41d15fac89e1b4e47b5d42911fe316c3687cd5edac98319b25
 # .sha512 and this SHA-256 checked on 2026-11-19; checked again at build time.
 ARG WPCLI_VERSION=2.12.0
 ARG WPCLI_SHA256=ce34ddd838f7351d6759068d09793f26755463b4a4610a5a5c0a97b68220d85c
+# GitHub CLI 2.103.3 (released 2026-10-26, the newest release at least 14 days
+# old on 2026-11-20), the static release tarball from cli/cli. These SHA-256
+# values agree with the release's gh_2.103.3_checksums.txt, the release API's
+# asset digests and our own download, and both tarballs passed
+# `gh attestation verify <tarball> --repo cli/cli` (signer
+# cli/cli/.github/workflows/deployment.yml@refs/heads/trunk) on 2026-11-20.
+# The build checks the pin against the published checksums file again.
+ARG GH_VERSION=2.103.3
+ARG GH_SHA256_AMD64=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d
+ARG GH_SHA256_ARM64=ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
-      amd64) arch=x64;   s24="$NODE24_SHA256_X64";   s22="$NODE22_SHA256_X64" ;; \
-      arm64) arch=arm64; s24="$NODE24_SHA256_ARM64"; s22="$NODE22_SHA256_ARM64" ;; \
+      amd64) arch=x64;   s24="$NODE24_SHA256_X64";   s22="$NODE22_SHA256_X64";   sgh="$GH_SHA256_AMD64" ;; \
+      arm64) arch=arm64; s24="$NODE24_SHA256_ARM64"; s22="$NODE22_SHA256_ARM64"; sgh="$GH_SHA256_ARM64" ;; \
       *) echo "unsupported arch ${TARGETARCH}"; exit 1 ;; \
     esac; \
+    bash /fetch/fetch-toolchains.sh gh "$GH_VERSION" "${TARGETARCH:-amd64}" "$sgh" /out/gh; \
     bash /fetch/fetch-toolchains.sh node "$NODE24_VERSION" "$arch" "$s24" \
       /fetch/keys/nodejs-release-keys.asc /fetch/keys/nodejs-release-keys.fingerprints /out/node24; \
     bash /fetch/fetch-toolchains.sh node "$NODE22_VERSION" "$arch" "$s22" \
@@ -156,10 +171,31 @@ RUN set -eux; \
     for f in .runner .credentials .credentials_rsaparams; do ln -s "_cfg/$f" "/home/runner/$f"; done
 
 COPY --from=fetch /out/node24 /opt/node24
+COPY --from=fetch /out/gh /usr/local/bin/gh
+
+# The read-only tool cache (CACHING.md layer 2): actions/setup-node looks here
+# (the runner passes RUNNER_TOOL_CACHE to every step) and finds the baked,
+# verified Node without a download. Each entry is a link to /opt/node<N>, the
+# fetch stage's verified install; a version that isn't baked makes setup-*
+# fail (it can't write here), never download silently. images/toolcache.sh
+# has the layout and the source it follows. The version directory is the
+# verified binary's own version (setup-node refuses any other name); the
+# runtime test checks it against the pin above.
+ARG TARGETARCH
+RUN --mount=type=bind,source=toolcache.sh,target=/sdrr/toolcache.sh \
+    set -eu; v="$(/opt/node24/bin/node --version)"; \
+    bash /sdrr/toolcache.sh add /opt/hostedtoolcache node "${v#v}" "${TARGETARCH:-amd64}" /opt/node24; \
+    bash /sdrr/toolcache.sh verify /opt/hostedtoolcache
 
 ENV PATH=/opt/node24/bin:$PATH \
     HOME=/tmp/home \
     TMPDIR=/tmp \
+    RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
+    # GitHub CLI: no telemetry, no update checks, never a prompt.
+    GH_TELEMETRY=false \
+    GH_NO_UPDATE_NOTIFIER=1 \
+    GH_NO_EXTENSION_UPDATE_NOTIFIER=1 \
+    GH_PROMPT_DISABLED=1 \
     # Local mirrors on the sdrr-svc bridge, by name (the rack DNS cache serves
     # *.mirror.sdrr.internal). Values must match packages/mirrors.
     NPM_CONFIG_REGISTRY=http://npm.mirror.sdrr.internal:4873/ \
@@ -203,6 +239,13 @@ RUN set -eux; \
       pnpm@9.15.0+sha512.76e2379760a4328ec4415815bcd6628dee727af3779aaa4c914e3944156c4299921a89f976381ee107d41f12cfa4b66681ca9c718f0668fa0831ed4c6d8ba56c \
       yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e; \
     chmod -R a+rX,go-w /opt/corepack /opt/node22
+# Node 22 joins Node 24 in the read-only tool cache (see the base stage), so
+# setup-node with node-version 22 (or an .nvmrc of 22) finds it offline.
+ARG TARGETARCH
+RUN --mount=type=bind,source=toolcache.sh,target=/sdrr/toolcache.sh \
+    set -eu; v="$(/opt/node22/bin/node --version)"; \
+    bash /sdrr/toolcache.sh add /opt/hostedtoolcache node "${v#v}" "${TARGETARCH:-amd64}" /opt/node22; \
+    bash /sdrr/toolcache.sh verify /opt/hostedtoolcache
 RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
 LABEL org.saturdaydrive.sdrr.flavor="node" \
       org.saturdaydrive.sdrr.label="img-node"

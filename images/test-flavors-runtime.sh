@@ -79,6 +79,27 @@ for flavor in base node php wp; do
 	check "$flavor: python3" "$img" 'python3 --version' 'Python 3.'
 	check "$flavor: build tools" "$img" 'gcc --version | head -1; make --version | head -1' 'GNU Make'
 	check_exact "$flavor: npm mirror env" "$img" 'echo "$NPM_CONFIG_REGISTRY|$PIP_INDEX_URL|$HOME"' 'http://npm.mirror.sdrr.internal:4873/|http://pypi.mirror.sdrr.internal:5000/index/|/tmp/home'
+	# GitHub CLI, pinned (images/fetch-toolchains.sh gh), quiet: no telemetry,
+	# no update checks, no prompts. Offline, so this proves it's baked.
+	check_exact "$flavor: gh" "$img" 'gh --version | head -1 | cut -d" " -f3' '2.103.3'
+	check_exact "$flavor: gh quiet env" "$img" 'echo "$GH_TELEMETRY|$GH_NO_UPDATE_NOTIFIER|$GH_NO_EXTENSION_UPDATE_NOTIFIER|$GH_PROMPT_DISABLED"' 'false|1|1|1'
+	check_exact "$flavor: gh runs as the job user without a config" "$img" 'gh config get git_protocol; echo rc=$?' $'https\nrc=0'
+	# The read-only tool cache (images/toolcache.sh): the layout
+	# @actions/tool-cache's find() accepts, an entry per baked Node whose
+	# binary reports exactly its directory's version (setup-node's
+	# verifyNodeVersion), and nothing in it the job can change.
+	tc_arch='a=x64; [ "$(uname -m)" = aarch64 ] && a=arm64'
+	want_tc=$'./node/24.22.3/ARCH\n./node/24.22.3/ARCH.complete'
+	[ "$flavor" != base ] && want_tc=$'./node/22.23.5/ARCH\n./node/22.23.5/ARCH.complete\n'"$want_tc"
+	check_exact "$flavor: tool cache layout" "$img" "$tc_arch"'; echo "$RUNNER_TOOL_CACHE"; cd "$RUNNER_TOOL_CACHE" && find . -mindepth 3 | sed "s/$a/ARCH/" | sort' $'/opt/hostedtoolcache\n'"$want_tc"
+	check_exact "$flavor: tool cache entries match their binaries" "$img" "$tc_arch"'; for e in "$RUNNER_TOOL_CACHE"/node/*/"$a"; do v="${e%/*}"; v="${v##*/}"; [ -f "$e.complete" ] && [ "$("$e/bin/node" --version)" = "v$v" ] || echo "BAD $e"; done; echo checked' 'checked'
+	check_exact "$flavor: tool cache root-owned, not group/other-writable" "$img" 'find -L "$RUNNER_TOOL_CACHE" \( ! -user 0 -o -perm /022 \) -print | wc -l' '0'
+	# Negative: even with a writable root fs the job can't add a version,
+	# mark one complete, or change a baked binary.
+	check_exact_rw "$flavor: tool cache: no version can be added" "$img" 'mkdir "$RUNNER_TOOL_CACHE/node/20.19.0" 2>/dev/null && echo WROTE || echo blocked' 'blocked'
+	check_exact_rw "$flavor: tool cache: no marker can be planted" "$img" 'touch "$RUNNER_TOOL_CACHE/node/24.22.3/arm64.complete" "$RUNNER_TOOL_CACHE/node/24.22.3/x64.complete" 2>/dev/null && echo WROTE || echo blocked' 'blocked'
+	check_exact_rw "$flavor: tool cache: baked node not replaceable" "$img" 'cp /bin/true "$RUNNER_TOOL_CACHE"/node/24.22.3/*/bin/node 2>/dev/null && echo WROTE || echo blocked' 'blocked'
+	check_exact_rw "$flavor: tool cache: nothing in it writable by the job" "$img" 'find -L "$RUNNER_TOOL_CACHE" -writable 2>/dev/null | wc -l' '0'
 	label="$(docker image inspect "$img" --format '{{index .Config.Labels "org.saturdaydrive.sdrr.label"}}')"
 	want=""; [ "$flavor" != base ] && want="img-$flavor"
 	[ "$label" = "$want" ] && ok || bad "$flavor: label '$label', want '$want'"
@@ -90,6 +111,11 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	# Offline (no network): only baked versions can work, proving they're baked.
 	check_exact "node: pnpm 10 offline" "$img" 'cd /tmp && pnpm --version' '10.34.9'
 	check_exact "node: pnpm 9.15.0 offline" "$img" 'mkdir -p /tmp/p && cd /tmp/p && echo "{\"packageManager\":\"pnpm@9.15.0\"}" > package.json && pnpm --version' '9.15.0'
+	# What a rack job gets after setup-node puts the tool cache's Node 22 on
+	# PATH (no pnpm/action-setup: it always downloads): Corepack's baked pnpm
+	# 9.15.0 runs on it offline, and `pnpm store path` (setup-node's
+	# cache: pnpm) answers inside the job's scratch.
+	check_exact "node: pnpm 9.15.0 on the tool cache's Node 22, offline" "$img" 'a=x64; [ "$(uname -m)" = aarch64 ] && a=arm64; mkdir -p /tmp/p2 && cd /tmp/p2 && echo "{\"packageManager\":\"pnpm@9.15.0\"}" > package.json && PATH="$RUNNER_TOOL_CACHE/node/22.23.5/$a/bin:$PATH" && node --version && pnpm --version && pnpm store path | grep -c "^/tmp/"' $'v22.23.5\n9.15.0\n1'
 	check_exact "node: yarn 1 offline" "$img" 'mkdir -p /tmp/y && cd /tmp/y && echo "{\"packageManager\":\"yarn@1.22.22\"}" > package.json && yarn --version' '1.22.22'
 fi
 img="${PREFIX}php:dev"

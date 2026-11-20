@@ -47,3 +47,4 @@
 1. **Default egress policy:** `lan-deny` (internet allowed) for v1, or `github-only` from day one?
 2. **The runtime:** gVisor or a micro-VM. Measured in M2.
 3. **Electricity:** do teammates hosting machines get reimbursed?
+4. **Node 20 for the ninja-forms JS unit lane (Nico):** nf-workflows' `unit.yml` defaults to `nodeJS: '20'`, and the images ship only Node 22 and 24 (Node 20 reached end of life in April 2026). Either nf-workflows moves that default to 22, which the images already have, or Node 20 is baked as a test-only target, like PHP 8.0 and 8.1. Not built either way. It unblocks nothing alone: the JS lane also needs the private toolkit without the App token (WP-TESTING 2.5).
