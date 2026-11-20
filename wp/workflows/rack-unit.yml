@@ -1,0 +1,177 @@
+# rack-unit.yml: the rack lane for WordPress PHP unit tests
+# (docs/WP-TESTING.md 2.1-2.4, rollout step 5).
+#
+# A TEMPLATE kept in sd-runner-rack for review. It goes live only when an
+# engineer copies it to Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml
+# (see wp/workflows/README.md for the order: branch protection and CODEOWNERS
+# on nf-workflows first). wp/workflows/check-rack-workflow.ts checks the rules
+# below; it is a guardrail for review, not the boundary (CODEOWNERS review on
+# nf-workflows and pick-runner's runtime secrets guard are). Run it on the copy:
+#   node wp/workflows/check-rack-workflow.ts path/to/rack-unit.yml
+#
+# Generic for any WordPress plugin, theme or site whose PHP unit suite needs
+# no database (Brain Monkey / Mockery style). The caller picks the PHP
+# versions; the rack's php flavor ships 8.0-8.5 side by side.
+#
+# The rules (WP-TESTING 2.2, THREAT-MODEL rule 3), each checked by the checker:
+#   - permissions: {} here; `contents: read` on the rack job; `id-token: write`
+#     only on the hosted pick job (pick-runner asks the broker with an OIDC
+#     token). The caller's job must grant at least those two, since a called
+#     workflow can only lower what the caller grants.
+#   - No secrets: nothing here reads `secrets.*`, no input is meant for a
+#     credential, and the pick job fails the run unless the secrets context
+#     holds nothing but github_token (a caller passing `secrets: inherit`
+#     stops here). The rack job `needs: pick` plainly, never with always().
+#   - Events: the job-level if: allows only push and same-repo pull_request.
+#     Forks, pull_request_target and workflow_run never reach the rack.
+#   - Checkout keeps no credentials. The job's own GITHUB_TOKEN reaches
+#     Composer through COMPOSER_AUTH on the composer install step only.
+#   - No coverage, no Codecov, no private packages, every uses: pinned to a
+#     full commit SHA. No `${{ }}` inside a run: body: values go through env.
+#
+# Nothing here has run on a real rack runner yet (tested against fakes).
+
+name: rack-unit
+
+on:
+  workflow_call:
+    inputs:
+      php-versions:
+        description: PHP versions to test, as a JSON array of strings, e.g. '["8.0","8.5"]'. Each must be one the rack's php flavor ships (8.0-8.5); any other fails the job, never falls back.
+        type: string
+        required: true
+      test-command:
+        description: The test command, run with bash in the working directory. No coverage (pcov and Xdebug are not loaded). Split across processes here if the suite allows it (paratest).
+        type: string
+        required: false
+        default: vendor/bin/phpunit
+      working-directory:
+        description: Directory with composer.json, relative to the repo root (no .. and not absolute).
+        type: string
+        required: false
+        default: "."
+      composer-flags:
+        description: Extra flags for composer install, e.g. "--no-scripts". Only --flag or --flag=value words. --prefer-dist is always set.
+        type: string
+        required: false
+        default: ""
+      hosted-runner:
+        description: The GitHub-hosted runner for hosted fallback, as JSON, e.g. '"ubuntu-latest"'. pick-runner refuses anything but ubuntu-*, windows-* or macos-* labels.
+        type: string
+        required: false
+        default: '"ubuntu-latest"'
+
+permissions: {}
+
+jobs:
+  # Hosted, a few seconds: refuses secrets, then asks the broker whether an
+  # idle img-php rack runner exists (else the hosted fallback).
+  pick:
+    name: rack pick
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      source: ${{ steps.pick.outputs.source }}
+    steps:
+      - id: pick
+        uses: Saturday-Drive/sd-runner-rack/actions/pick-runner@84b6c8cbbb46142a1c7ee1ff69d1a29cbc034a7c # main 2026-11-20
+        with:
+          labels: '["self-hosted","sd-rack","linux","x64","img-php"]'
+          fallback: ${{ inputs.hosted-runner }}
+          secrets-json: ${{ toJSON(secrets) }}
+
+  # The rack job (or its hosted fallback): one per PHP version, no coverage.
+  unit:
+    name: rack unit (PHP ${{ matrix.php }})
+    needs: pick
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
+    permissions:
+      contents: read
+    timeout-minutes: 30 # fixed: a rack job holds a team machine (the checker allows 1-60)
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ${{ fromJSON(inputs.php-versions) }}
+    steps:
+      - name: Check out (no credentials kept)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Before anything uses them: the inputs this job turns into paths or
+      # command words. A wrong value is a workflow bug, so the job fails.
+      - name: Check inputs
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+          WORKDIR: ${{ inputs.working-directory }}
+          COMPOSER_FLAGS: ${{ inputs.composer-flags }}
+        run: |
+          [[ "$PHP_VERSION" =~ ^8\.[0-9]$ ]] || { echo "::error::bad PHP version '$PHP_VERSION' (want 8.X)"; exit 1; }
+          case "$WORKDIR" in
+            /*|..|../*|*/..|*/../*) echo "::error::working-directory must be relative, without .."; exit 1 ;;
+          esac
+          [[ "$WORKDIR" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::working-directory has unexpected characters"; exit 1; }
+          [ -f "$WORKDIR/composer.json" ] || { echo "::error::no composer.json in $WORKDIR"; exit 1; }
+          read -ra flags <<< "$COMPOSER_FLAGS"
+          for f in "${flags[@]}"; do
+            [[ "$f" =~ ^--[a-z][a-z0-9-]*(=[A-Za-z0-9._,/-]+)?$ ]] || { echo "::error::composer flag '$f' is not --flag or --flag=value"; exit 1; }
+          done
+
+      # Rack: the php flavor ships every version under /opt/php/<ver>/bin,
+      # listed in /opt/php/versions (images/php-setup.sh). A version the
+      # image doesn't have fails here; there is no fallback.
+      - name: PHP from the image (rack)
+        if: needs.pick.outputs.source == 'rack'
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+        run: |
+          [ -r /opt/php/versions ] || { echo "::error::/opt/php/versions missing: not the php flavor"; exit 1; }
+          grep -qxF "$PHP_VERSION" /opt/php/versions || { echo "::error::PHP $PHP_VERSION is not in this image: $(tr '\n' ' ' < /opt/php/versions)"; exit 1; }
+          [ -x "/opt/php/$PHP_VERSION/bin/php" ] || { echo "::error::/opt/php/$PHP_VERSION/bin/php missing"; exit 1; }
+          echo "/opt/php/$PHP_VERSION/bin" >> "$GITHUB_PATH"
+
+      # Hosted fallback: GitHub's images have no /opt/php, so setup-php (it
+      # uses sudo, which only hosted runners have). Coverage off here too.
+      - name: PHP via setup-php (hosted fallback)
+        if: needs.pick.outputs.source != 'rack'
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: composer
+
+      # Same check on both: the right version, and no coverage extension loaded.
+      - name: Show PHP (no coverage)
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+        run: |
+          got="$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')"
+          [ "$got" = "$PHP_VERSION" ] || { echo "::error::php is $got, wanted $PHP_VERSION"; exit 1; }
+          if php -m | grep -qixE 'xdebug|pcov'; then echo "::error::a coverage extension is loaded"; exit 1; fi
+          php -v
+          composer --version
+
+      # The only step that sees a token: the job's own GITHUB_TOKEN (read-only,
+      # this repo, ends with the job), so GitHub's anonymous API rate limit
+      # from a home IP doesn't break dist downloads. Never job-wide, never
+      # `composer config -g github-oauth` (that writes it under COMPOSER_HOME).
+      - name: composer install
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
+          COMPOSER_FLAGS: ${{ inputs.composer-flags }}
+        run: |
+          read -ra flags <<< "$COMPOSER_FLAGS"
+          composer install --prefer-dist --no-interaction --no-progress "${flags[@]}"
+
+      - name: Tests (no coverage)
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          XDEBUG_MODE: "off"
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: bash -c "$TEST_COMMAND"

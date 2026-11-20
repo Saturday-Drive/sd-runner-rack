@@ -1,0 +1,12 @@
+# nf-workflows: lines to add to .github/CODEOWNERS (docs/WP-TESTING.md 2.2).
+#
+# rack-unit.yml decides what runs on team machines, so every change to it
+# needs an engineer's review (Stuart or any other engineer), with the rack
+# admins notified. Replace the two team placeholders with the real teams
+# (they must have write access to nf-workflows, or GitHub ignores the line).
+# This only bites once branch protection on main has "Require review from
+# Code Owners" turned on, and CODEOWNERS itself must be owned too, or a PR
+# could drop the rule and the review in one go.
+
+/.github/workflows/rack-unit.yml   @Saturday-Drive/ENGINEERS-TEAM @Saturday-Drive/RACK-ADMINS-TEAM
+/.github/CODEOWNERS                @Saturday-Drive/ENGINEERS-TEAM @Saturday-Drive/RACK-ADMINS-TEAM
