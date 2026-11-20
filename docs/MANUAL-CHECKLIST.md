@@ -266,7 +266,7 @@ jobs:
 
 **Who:** Nico. **Where:** WSL (cosign installed from its signed release).
 
-The digests from the first publish (run `44639545571` on `main`, commit `51c1e37`) are **already pinned** by PR #12 ("v1-rack-config"): `images/flavors.json` (`digest`) and `OUR_IMAGE_DIGESTS` in `packages/mirrors/src/catalog.ts`. Each was read from that run's job logs: the build step's `exporting manifest list sha256:…` is the same value the sign step passed to `cosign sign` (its `DIGEST:` line, then `Pushing signature to: ghcr.io/saturday-drive/<name>`). They were **not** verified by pulling or with `cosign verify`: the `gh` token used had no `read:packages`, so ghcr refused. That check is yours, once, with registry access:
+The digests from the first publish (run `44639545571` on `main`, commit `51c1e37`) are **already pinned** by PR #13 (`v1-rack-config`): `images/flavors.json` (`digest`) and `OUR_IMAGE_DIGESTS` in `packages/mirrors/src/catalog.ts`. Each was read from that run's job logs: the build step's `exporting manifest list sha256:…` is the same value the sign step passed to `cosign sign` (its `DIGEST:` line, then `Pushing signature to: ghcr.io/saturday-drive/<name>`). They were **not** verified by pulling or with `cosign verify`: the `gh` token used had no `read:packages`, so ghcr refused. That check is yours, once, with registry access:
 
 | Image | Digest |
 |---|---|
@@ -308,7 +308,7 @@ done
 
 ### 6.5 Publish `config/rack.json`
 
-*New: PR #12. Needs step 4 (the broker deployed, its URL known, `broker/wrangler.toml` filled in on `main`) and 6.3.*
+*New: PR #13. Needs step 4 (the broker deployed, its URL known, `broker/wrangler.toml` filled in on `main`) and 6.3.*
 
 **Who:** a rack admin. **Where:** WSL, in a clean checkout of `main` after `npm ci --ignore-scripts`.
 
@@ -424,7 +424,7 @@ sudo nft -c -f /tmp/sdrr.nft && echo "syntax ok"
 
 ### 7.8 The clone test, before the rack is published
 
-*New: PR #12. Can run any time while `config/rack.json` on `main` is `rack_config_version: 0`.*
+*New: PR #13. Can run any time while `config/rack.json` on `main` is `rack_config_version: 0`.*
 
 **Who:** Nico. **Where:** s5 (and any spare Ubuntu box), at its terminal, in a fresh clone.
 
