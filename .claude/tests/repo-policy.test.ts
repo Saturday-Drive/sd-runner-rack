@@ -286,3 +286,138 @@ test("action policy: each violation is caught (negative cases)", () => {
     assert.ok(problems.some((p) => want.test(p)), `expected ${want} in ${JSON.stringify(problems)}`);
   }
 });
+
+// ---------------------------------------------------------------- images.yml: no pin-PR loop
+
+/**
+ * GitHub's `paths` filter, as documented: patterns in order, `*` within one
+ * path segment, `**` across segments, and a later `!pattern` that matches
+ * excludes a path an earlier pattern matched (a later positive pattern can
+ * include it again). The workflow runs when at least one changed file is
+ * still included at the end.
+ */
+export function pathsFilterMatches(patterns: string[], files: string[]): boolean {
+  const re = (glob: string) => new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/\u0000/g, ".*")}$`);
+  return files.some((f) => {
+    let inc = false;
+    for (const p of patterns) {
+      if (p.startsWith("!")) { if (re(p.slice(1)).test(f)) inc = false; }
+      else if (re(p).test(f)) inc = true;
+    }
+    return inc;
+  });
+}
+
+/** The `paths:` list of one trigger (`push` or `pull_request`) in a workflow, block or flow style. */
+export function triggerPaths(text: string, event: string): string[] {
+  const on = /^on:\s*\n((?:[ \t]+.*\n|\s*\n)*)/m.exec(text);
+  if (!on) return [];
+  const block = new RegExp(`^ {2}${event}:\\s*\\n((?: {4,}.*\\n|\\s*\\n)*)`, "m").exec(on[1]!);
+  if (!block) return [];
+  const flow = /^ {4}paths:\s*\[(.*)\]\s*$/m.exec(block[1]!);
+  if (flow) return flow[1]!.split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+  const list = /^ {4}paths:\s*\n((?: {6}(?:-.*|#.*)\n|\s*\n)*)/m.exec(block[1]!);
+  return list ? [...list[1]!.matchAll(/^ {6}- ["']?([^"'\n]+?)["']?\s*$/gm)].map((m) => m[1]!) : [];
+}
+
+const IMAGES_WF = readFileSync(join(WF_DIR, "images.yml"), "utf8");
+
+test("images.yml: merging the digest-pins PR doesn't publish again (no pin-PR loop)", async () => {
+  const { PIN_FILES } = await import("../../config/bump-pins.ts");
+  const pins: string[] = Object.values(PIN_FILES);
+  const push = triggerPaths(IMAGES_WF, "push");
+  assert.ok(push.length > 0, "push has a paths filter");
+  assert.equal(pathsFilterMatches(push, pins), false, `a pin-only push must not trigger images.yml: ${JSON.stringify(push)}`);
+  for (const p of pins) assert.equal(pathsFilterMatches(push, [p]), false, p);
+  // Every real build input still triggers the publish, alone or next to the pins.
+  const inputs = [
+    "images/flavors.Dockerfile", "images/fetch-toolchains.sh", "images/keys/nodejs.asc", "images/apt/ondrej-php.sources",
+    "images/mirrors/unbound.Dockerfile", "images/mirrors/verdaccio.Dockerfile", "packages/mirrors/src/configs.ts", ".github/workflows/images.yml",
+  ];
+  for (const f of inputs) {
+    assert.equal(pathsFilterMatches(push, [f]), true, `${f} must still publish`);
+    assert.equal(pathsFilterMatches(push, [...pins, f]), true, `${f} with the pins must still publish`);
+  }
+  // A runner pin PR (Dockerfile + flavors.json) publishes, so the digest PR follows it.
+  assert.equal(pathsFilterMatches(push, ["images/flavors.Dockerfile", "images/flavors.json"]), true);
+  // Pull requests still test a pin change (once CI is started on the bot's PR).
+  const pr = triggerPaths(IMAGES_WF, "pull_request");
+  assert.equal(pathsFilterMatches(pr, ["images/flavors.json"]), true);
+  assert.equal(pathsFilterMatches(pr, ["packages/mirrors/src/catalog.ts"]), true);
+});
+
+test("images.yml: the excluded pin files really aren't build inputs", async () => {
+  const { PIN_FILES } = await import("../../config/bump-pins.ts");
+  const excluded = triggerPaths(IMAGES_WF, "push").filter((p) => p.startsWith("!")).map((p) => p.slice(1));
+  assert.ok(excluded.length > 0);
+  assert.deepEqual(excluded.filter((p) => !(Object.values(PIN_FILES) as string[]).includes(p)), [], "only pin files are excluded");
+  // Each Dockerfile copies named files only (no `COPY .` or globs), and never an excluded one.
+  const dockerfiles = ["images/flavors.Dockerfile", ...readdirSync(join(REPO, "images", "mirrors")).filter((f) => f.endsWith(".Dockerfile")).map((f) => `images/mirrors/${f}`)];
+  for (const d of dockerfiles) {
+    for (const m of readFileSync(join(REPO, d), "utf8").matchAll(/^(?:COPY|ADD)\s+(?!--from=)(?:--\S+\s+)*(.+)$/gm)) {
+      const srcs = m[1]!.trim().split(/\s+/).slice(0, -1);
+      for (const s of srcs) {
+        assert.ok(!/[*?]/.test(s) && s !== "." && s !== "./", `${d}: ${m[0]} copies a whole directory or glob`);
+        const base = s.replace(/\/$/, "");
+        for (const e of excluded) assert.ok(!e.endsWith(`/${base}`) && !e.startsWith(`images/${base}/`), `${d} copies ${s}, which is excluded from the publish trigger`);
+      }
+    }
+  }
+});
+
+test("path filter model: GitHub's documented semantics (negative cases)", () => {
+  assert.equal(pathsFilterMatches(["images/**"], ["images/flavors.json"]), true, "without the exclusion a pin-only push would publish (the loop)");
+  assert.equal(pathsFilterMatches(["images/**", "!images/flavors.json"], ["images/flavors.json"]), false);
+  assert.equal(pathsFilterMatches(["!images/flavors.json", "images/**"], ["images/flavors.json"]), true, "order matters: a later positive re-includes");
+  assert.equal(pathsFilterMatches(["images/*"], ["images/mirrors/x"]), false, "* stays within a segment");
+  assert.equal(pathsFilterMatches(["images/**", "!images/flavors.json"], ["images/flavors.json", "images/x.sh"]), true, "any included file triggers");
+  assert.deepEqual(triggerPaths('on:\n  push:\n    paths: ["a/**", "b"]\n', "push"), ["a/**", "b"]);
+  assert.deepEqual(triggerPaths('on:\n  push:\n    paths:\n      - "a/**"\n      # c\n      - "!a/x"\n  schedule:\n', "push"), ["a/**", "!a/x"]);
+});
+
+/** One job's block in a workflow (its lines under `  <name>:`). */
+const jobBlock = (text: string, name: string) => new RegExp(`\\n {2}${name}:\\n([\\s\\S]*?)(?=\\n {2}[a-z-]+:\\n|$)`).exec(text)?.[1] ?? "";
+const jobPerms = (job: string) => [...(/^ {4}permissions:\n((?: {6}.*\n)+)/m.exec(job)?.[1] ?? "").matchAll(/^ {6}([a-z-]+):\s*(\w+)/gm)].map((m) => `${m[1]}:${m[2]}`).sort();
+
+test("images.yml: the digest bump runs npm without a write token; the PR job has the token and runs no npm", () => {
+  const bump = jobBlock(IMAGES_WF, "pin-digests"), open = jobBlock(IMAGES_WF, "open-pin-pr");
+  assert.ok(bump && open, "both jobs exist");
+  // pin-digests: after publish, read-only, the digests from publish's outputs.
+  assert.match(bump, /^ {4}needs: publish$/m);
+  assert.match(bump, /^ {4}if: github\.ref == 'refs\/heads\/main'$/m);
+  assert.deepEqual(jobPerms(bump), ["contents:read"]);
+  assert.match(bump, /DIGESTS: \$\{\{ toJSON\(needs\.publish\.outputs\) \}\}/);
+  assert.match(bump, /node config\/bump-pins\.ts digests/);
+  assert.ok(!/GH_TOKEN|secrets\.|ghcr\.io|imagetools|docker (pull|buildx)/.test(bump), "no token, and no registry re-read");
+  // open-pin-pr: the only writer of the pin branch, no npm, no repo TypeScript.
+  assert.match(open, /^ {4}needs: pin-digests$/m);
+  assert.match(open, /^ {4}if: github\.ref == 'refs\/heads\/main' && needs\.pin-digests\.outputs\.changed == 'true'$/m);
+  assert.deepEqual(jobPerms(open), ["contents:write", "issues:write", "pull-requests:write"]);
+  for (const job of [bump, open]) {
+    assert.match(job, /^ {4}runs-on: ubuntu-24\.04$/m);
+    assert.ok(!/id-token|packages:/.test(job), "no signing identity or registry write");
+  }
+  const openCode = open.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.ok(!/\bnpm\b|\bnode\b|setup-node|\.ts\b/.test(openCode), "the token job runs no npm and no repo TypeScript");
+  assert.match(open, /bash images\/open-pin-pr\.sh "\$RUNNER_TEMP\/pins\.patch"/);
+});
+
+test("open-pin-pr.sh: one fixed branch, a leased rewrite, never main, hooks off", () => {
+  // Code lines only: the header comment may say "main".
+  const sh = readFileSync(join(REPO, "images", "open-pin-pr.sh"), "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.match(sh, /^branch="bot\/image-digests"$/m, "one fixed branch");
+  assert.match(sh, /^\s*git -c "http\.extraheader=\$auth" push -q origin "HEAD:refs\/heads\/\$branch"$/m, "a new branch is pushed to bot/image-digests only");
+  assert.match(sh, /--force-with-lease="refs\/heads\/\$branch:\$remote"/, "a rewrite of the bot branch is leased");
+  assert.ok(!/push[^\n]*(?:\s-f\b|--force(?!-with-lease))/.test(sh), "no blind force push");
+  assert.ok(!/push[^\n]*\bmain\b/.test(sh), "never pushes to main");
+  assert.match(sh, /^export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core\.hooksPath GIT_CONFIG_VALUE_0=\/dev\/null$/m, "no git hook runs with the token");
+});
+
+test("images.yml and open-pin-pr.sh: every authenticated git call passes the token per call (private repo, persist-credentials false)", () => {
+  const sh = readFileSync(join(REPO, "images", "open-pin-pr.sh"), "utf8");
+  for (const [name, text, min] of [["images.yml", IMAGES_WF, 2], ["open-pin-pr.sh", sh, 4]] as const) {
+    const calls = [...text.matchAll(/^[^\n#]*\bgit\b[^\n]*\b(?:ls-remote|fetch|push)\b[^\n]*$/gm)].map((m) => m[0]);
+    assert.ok(calls.length >= min, `${name}: ${JSON.stringify(calls)}`);
+    for (const c of calls) assert.match(c, /git -c "http\.extraheader=\$auth"/, `${name}: ${c.trim()}`);
+  }
+});

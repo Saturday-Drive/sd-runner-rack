@@ -86,11 +86,22 @@ test("flavor contract: each broken field is caught (negative cases)", () => {
     [(c) => { c.flavors.pop(); }, /exactly base, node, php/],
     [(c) => { c.extra = 1; }, /unknown key extra/],
     [(c) => { c.jitConfigFiles = ["../x"]; }, /dot-file/],
+    [(c) => { delete c.pinnedRunnerVersion; }, /pinnedRunnerVersion must be x\.y\.z/],
+    [(c) => { c.pinnedRunnerVersion = "2.338"; }, /pinnedRunnerVersion must be x\.y\.z/],
+    [(c) => { c.runnerVersion = "2.338.2"; c.pinnedRunnerVersion = "2.338.10"; }, /can't be newer than runnerVersion/],
   ];
   for (const [mut, want] of cases) {
     const problems = bad(mut);
     assert.ok(problems.some((x) => want.test(x)), `${want} in ${JSON.stringify(problems)}`);
   }
+});
+
+test("flavor contract: pinnedRunnerVersion may lag runnerVersion (between the runner PR and the digest PR)", () => {
+  const c = structuredClone(JSON.parse(contractText));
+  c.runnerVersion = "2.339.0"; c.pinnedRunnerVersion = "2.338.2";
+  assert.deepEqual(flavorContractProblems(c), []);
+  c.runnerVersion = "2.10.0"; c.pinnedRunnerVersion = "2.9.0";
+  assert.deepEqual(flavorContractProblems(c), [], "numeric, not string, ordering");
 });
 
 test("flavorImage: refuses until a digest is pinned, then returns the pinned ref", () => {
@@ -112,7 +123,7 @@ test("images/flavors.json: every flavor is pinned to a well-formed, distinct dig
   assert.equal(new Set(digests).size, digests.length, "no digest pasted twice");
   // Each flavor is a matrix entry of the publish job (the digest comes from that job).
   const wf = read(".github/workflows/images.yml");
-  for (const f of contract.flavors) assert.match(wf, new RegExp(`- \\{ name: ${f.image}, file: images/flavors\\.Dockerfile, target: ${f.target},`), f.name);
+  for (const f of contract.flavors) assert.match(wf, new RegExp(`- \\{ name: ${f.image}, key: ${f.name}, file: images/flavors\\.Dockerfile, target: ${f.target},`), f.name);
 });
 
 test("JIT config: exactly the expected files, base64 only (fail closed)", () => {

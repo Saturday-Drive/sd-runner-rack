@@ -3,6 +3,7 @@
   "dockerfile": "images/flavors.Dockerfile",
   "registry": "ghcr.io/saturday-drive",
   "runnerVersion": "2.338.2",
+  "pinnedRunnerVersion": "2.338.2",
   "user": "61000:61000",
   "writablePaths": ["/home/runner/_work", "/home/runner/_diag", "/home/runner/_cfg", "/tmp"],
   "configDir": "/home/runner/_cfg",

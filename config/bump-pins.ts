@@ -1,0 +1,303 @@
+/**
+ * Move the image digest pins to what images.yml just published and signed,
+ * in every place that names them, in one change for one reviewed PR
+ * (docs/MANUAL-CHECKLIST.md step 6.3, docs/ARCHITECTURE.md "Runner version
+ * lifecycle"). Run by images.yml's pin-digests job after publish succeeded on
+ * main; a person can run it too:
+ *
+ *   node config/bump-pins.ts digests --digests <file.json> --run-url <url> --sha <commit> [--body <file.md>]
+ *   node config/bump-pins.ts files
+ *
+ * `digests` reads the publish job's outputs (toJSON(needs.publish.outputs):
+ * one key per image, `base`, `node`, `php`, `unbound`, `verdaccio`,
+ * `apt_cacher_ng`, each the signed index digest) and refuses, writing
+ * nothing (exit 1), unless:
+ *   - every image the publish job builds is there exactly once (a partial
+ *     set means a matrix leg failed or lost its output: no pins move);
+ *   - nothing else is there (an unknown image);
+ *   - every value is sha256:<64 hex> and no two are equal;
+ *   - the run URL is a GitHub Actions run and the commit a 40-hex SHA (both
+ *     go into the PR body);
+ *   - the pin locations agree with each other today (each holds a pin, the
+ *     same images as the publish job).
+ * When every digest already matches, and the pinned runner is the one the
+ * Dockerfile builds, it changes nothing and says "no change" (exit 0).
+ * Otherwise it rewrites, as exact text edits verified afterwards:
+ *   - images/flavors.json: each flavor's `digest`, and `pinnedRunnerVersion`
+ *     := `runnerVersion` (the publish run built this commit's Dockerfile, so
+ *     its images carry that runner);
+ *   - packages/mirrors/src/catalog.ts: OUR_IMAGE_DIGESTS;
+ *   - config/rack.draft.json: `images` and `runner_version`, then checks the
+ *     result with publish-rack's draftProblems;
+ *   - docs/MANUAL-CHECKLIST.md 6.3: the digest table and the cosign loop;
+ *   - config/rack.json, only once published (version > 0): re-published
+ *     from the new draft with its own broker URL (publishRack: version + 1,
+ *     validated by the agent's and the broker's code), since CI requires it
+ *     to equal the draft.
+ * It prints "changed" and writes the PR body (old -> new per image, the run
+ * URL, the cosign step) to --body.
+ *
+ * It never commits, pushes or opens anything: the workflow does that, on a
+ * fixed branch, and the pins reach main only when a person merges the PR.
+ * `files` prints the files `digests` may write (the workflow refuses to
+ * commit anything else; .claude/tests/repo-policy.test.ts proves none of them
+ * triggers a publish, so merging the PR can't start a rebuild loop).
+ *
+ * Exit codes: 0 changed or no change, 1 refused, 2 usage.
+ */
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Result } from "@sdrr/shared";
+import { DIGEST, parseFlavorContract, type FlavorContract } from "@sdrr/mirrors";
+import { draftProblems, publishRack } from "./publish-rack.ts";
+
+const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** Every image images.yml's publish job builds, pushes and signs, in its matrix order. */
+export const PUBLISHED_IMAGES = ["sdrr-base", "sdrr-node", "sdrr-php", "sdrr-unbound", "sdrr-apt-cacher-ng", "sdrr-verdaccio"] as const;
+export type PublishedImage = (typeof PUBLISHED_IMAGES)[number];
+
+/** The publish job's output key for an image (job outputs are plain identifiers): sdrr-apt-cacher-ng -> apt_cacher_ng. */
+export const outputKey = (image: string): string => image.replace(/^sdrr-/, "").replaceAll("-", "_");
+
+/** The files `digests` may write, relative to the repo root. Nothing else is ever committed by the pin job. */
+export const PIN_FILES = {
+  flavors: "images/flavors.json",
+  catalog: "packages/mirrors/src/catalog.ts",
+  draft: "config/rack.draft.json",
+  rack: "config/rack.json",
+  checklist: "docs/MANUAL-CHECKLIST.md",
+} as const;
+/** Read for checks, never written. */
+export const INPUT_FILES = { dockerfile: "images/flavors.Dockerfile", wrangler: "broker/wrangler.toml" } as const;
+
+export type PinTexts = Record<keyof typeof PIN_FILES, string>;
+export type Digests = Record<PublishedImage, string>;
+export interface Row { image: PublishedImage; from: string; to: string }
+export interface Plan {
+  changed: boolean;
+  texts: PinTexts;
+  rows: Row[];
+  runner: { from: string; to: string };
+  rack: { from: number; to: number } | null;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const no = <T>(error: string): Result<T> => ({ ok: false, error });
+
+/**
+ * The publish job's outputs, checked: exactly one well-formed, distinct
+ * digest per published image. Anything else is refused (fail closed).
+ */
+export function parseDigests(text: string): Result<Digests> {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { return no("digests: invalid JSON"); }
+  if (!isObj(raw)) return no("digests: must be a JSON object of <image key>: <digest>");
+  const byKey = new Map(PUBLISHED_IMAGES.map((i) => [outputKey(i), i] as const));
+  const unknown = Object.keys(raw).filter((k) => !byKey.has(k));
+  if (unknown.length) return no(`digests: unknown image ${unknown.map((k) => JSON.stringify(k.slice(0, 40))).join(", ")} (the publish job builds only ${[...byKey.keys()].join(", ")})`);
+  // An empty output is how a failed or lost matrix leg looks: same as missing.
+  const missing = [...byKey.keys()].filter((k) => raw[k] === undefined || raw[k] === "");
+  if (missing.length) return no(`digests: partial set, missing ${missing.join(", ")}: every image must be published and signed before any pin moves`);
+  const out: Partial<Digests> = {};
+  for (const [k, image] of byKey) {
+    const v = raw[k];
+    if (typeof v !== "string" || !DIGEST.test(v)) return no(`digests: ${k} is not sha256:<64 hex> (got ${JSON.stringify(String(v).slice(0, 80))})`);
+    out[image] = v;
+  }
+  if (new Set(Object.values(out)).size !== PUBLISHED_IMAGES.length) return no("digests: two images have the same digest (a pasting or output mix-up): refusing");
+  return { ok: true, value: out as Digests };
+}
+
+/** OUR_IMAGE_DIGESTS lines in catalog.ts: `"<name>": "sha256:<hex>",`. */
+const CATALOG_BLOCK = /export const OUR_IMAGE_DIGESTS = Object\.freeze\(\{\n([\s\S]*?)\n\} as const\);/;
+const CATALOG_LINE = /^ {2}"(sdrr-[a-z-]+)": "(sha256:[0-9a-f]{64})",$/;
+
+/** The mirror image pins in catalog.ts's text, or why they can't be read. */
+export function catalogPins(text: string): Result<Record<string, string>> {
+  const block = CATALOG_BLOCK.exec(text);
+  if (!block) return no("packages/mirrors/src/catalog.ts: no OUR_IMAGE_DIGESTS block in the expected shape");
+  const pins: Record<string, string> = {};
+  for (const line of block[1]!.split("\n")) {
+    const m = CATALOG_LINE.exec(line);
+    if (!m) return no(`packages/mirrors/src/catalog.ts: OUR_IMAGE_DIGESTS line not in the expected shape: ${JSON.stringify(line.slice(0, 120))}`);
+    pins[m[1]!] = m[2]!;
+  }
+  return { ok: true, value: pins };
+}
+
+/** The 6.3 cosign loop's refs (the same pattern config/rack-draft.test.ts reads). */
+const COSIGN_LOOP = /for ref in \\\n([\s\S]*?); do\n {2}cosign verify/;
+export function checklistPins(text: string): string[] | null {
+  const loop = COSIGN_LOOP.exec(text);
+  return loop ? [...loop[1]!.matchAll(/(sdrr-[a-z-]+)@(sha256:[0-9a-f]{64})/g)].map((m) => `${m[1]}@${m[2]}`).sort() : null;
+}
+
+/** Replace `from` with `to` in `text`, which must hold `from` exactly once. */
+function replaceOnce(text: string, from: string, to: string, where: string): Result<string> {
+  const n = text.split(from).length - 1;
+  if (n !== 1) return no(`${where}: expected ${JSON.stringify(from.slice(0, 120))} exactly once, found it ${n} times`);
+  return { ok: true, value: text.replace(from, () => to) };
+}
+
+/** Every current pin, by image, from flavors.json and catalog.ts (they must cover exactly the published images). */
+function currentPins(flavors: FlavorContract, catalogText: string): Result<Digests> {
+  const cat = catalogPins(catalogText);
+  if (!cat.ok) return cat;
+  const all: Record<string, string | null> = { ...Object.fromEntries(flavors.flavors.map((f) => [f.image, f.digest])), ...cat.value };
+  const names = Object.keys(all).sort(), want = [...PUBLISHED_IMAGES].sort();
+  if (JSON.stringify(names) !== JSON.stringify(want)) {
+    return no(`the pinned images (${names.join(", ")}) aren't the ones the publish job builds (${want.join(", ")}): fix images.yml or the pins first`);
+  }
+  const unpinned = names.filter((n) => all[n] === null);
+  if (unpinned.length) return no(`${unpinned.join(", ")} has no digest pinned yet: pin the first one by hand (MANUAL-CHECKLIST 6.3)`);
+  return { ok: true, value: all as Digests };
+}
+
+/**
+ * Plan the change on texts (nothing is read or written here): either "no
+ * change", the new text of every pin file, or why not.
+ */
+export async function planBump(texts: PinTexts, inputs: { dockerfile: string; wrangler: string }, digests: Digests): Promise<Result<Plan>> {
+  let flavors: FlavorContract;
+  try { flavors = parseFlavorContract(texts.flavors); } catch (e) { return no((e as Error).message); }
+  const cur = currentPins(flavors, texts.catalog);
+  if (!cur.ok) return cur;
+  let draft: unknown;
+  try { draft = JSON.parse(texts.draft); } catch { return no("config/rack.draft.json: invalid JSON"); }
+  if (!isObj(draft)) return no("config/rack.draft.json must be a JSON object");
+  // The locations must agree before we move them, or "old -> new" would lie.
+  const before = draftProblems(draft, { flavors, dockerfile: inputs.dockerfile });
+  if (before.length) return no(`config/rack.draft.json disagrees with images/flavors.json before the bump: ${before.join("; ")}`);
+  const inDoc = checklistPins(texts.checklist);
+  const curRefs = PUBLISHED_IMAGES.map((i) => `${i}@${cur.value[i]}`).sort();
+  if (JSON.stringify(inDoc) !== JSON.stringify(curRefs)) return no("docs/MANUAL-CHECKLIST.md 6.3's cosign loop doesn't name the current pins: fix it first");
+
+  const rows: Row[] = PUBLISHED_IMAGES.filter((i) => cur.value[i] !== digests[i]).map((i) => ({ image: i, from: cur.value[i], to: digests[i] }));
+  const runner = { from: flavors.pinnedRunnerVersion, to: flavors.runnerVersion };
+  if (!rows.length && runner.from === runner.to) return { ok: true, value: { changed: false, texts, rows, runner, rack: null } };
+  // A new runner can only arrive in new images: same digests with a runner bump is a contradiction.
+  if (!rows.length) return no(`runnerVersion ${runner.to} differs from pinnedRunnerVersion ${runner.from} but no digest changed: these images weren't built from this Dockerfile`);
+
+  // Each edit is [file, exact old text, new text]; applied in order, each to
+  // the latest text, and each old text must occur exactly once.
+  const edits: Array<[keyof PinTexts, string, string, string]> = [];
+  for (const row of rows) {
+    if (flavors.flavors.some((f) => f.image === row.image)) {
+      edits.push(["flavors", `"digest": "${row.from}"`, `"digest": "${row.to}"`, PIN_FILES.flavors]);
+      edits.push(["draft", `"${flavors.registry}/${row.image}@${row.from}"`, `"${flavors.registry}/${row.image}@${row.to}"`, PIN_FILES.draft]);
+    } else {
+      edits.push(["catalog", `  "${row.image}": "${row.from}",`, `  "${row.image}": "${row.to}",`, PIN_FILES.catalog]);
+    }
+    edits.push(["checklist", `  ${row.image}@${row.from}`, `  ${row.image}@${row.to}`, `${PIN_FILES.checklist} cosign loop`]);
+    edits.push(["checklist", `| \`${row.image}\` | \`${row.from}\` |`, `| \`${row.image}\` | \`${row.to}\` |`, `${PIN_FILES.checklist} digest table`]);
+  }
+  if (runner.from !== runner.to) {
+    edits.push(["flavors", `"pinnedRunnerVersion": "${runner.from}"`, `"pinnedRunnerVersion": "${runner.to}"`, PIN_FILES.flavors]);
+    edits.push(["draft", `"runner_version": "${runner.from}"`, `"runner_version": "${runner.to}"`, PIN_FILES.draft]);
+  }
+  const out = { ...texts };
+  for (const [key, from, to, where] of edits) {
+    const r = replaceOnce(out[key], from, to, where);
+    if (!r.ok) return r;
+    out[key] = r.value;
+  }
+  return verifyAndPublish(out, inputs, digests, rows, runner);
+}
+
+/** Check every rewritten file says exactly the new pins, then re-publish rack.json if it's live. */
+async function verifyAndPublish(out: PinTexts, inputs: { dockerfile: string; wrangler: string }, digests: Digests, rows: Row[], runner: Plan["runner"]): Promise<Result<Plan>> {
+  let flavors: FlavorContract;
+  try { flavors = parseFlavorContract(out.flavors); } catch (e) { return no(`after the bump: ${(e as Error).message}`); }
+  const now = currentPins(flavors, out.catalog);
+  if (!now.ok) return no(`after the bump: ${now.error}`);
+  for (const i of PUBLISHED_IMAGES) if (now.value[i] !== digests[i]) return no(`after the bump: ${i} is pinned to ${now.value[i]}, not ${digests[i]} (this is a bug)`);
+  if (flavors.pinnedRunnerVersion !== flavors.runnerVersion) return no("after the bump: pinnedRunnerVersion didn't follow runnerVersion (this is a bug)");
+  const draft = JSON.parse(out.draft) as Record<string, unknown>;
+  const dp = draftProblems(draft, { flavors, dockerfile: inputs.dockerfile });
+  if (dp.length) return no(`after the bump, config/rack.draft.json: ${dp.join("; ")}`);
+  const want = PUBLISHED_IMAGES.map((i) => `${i}@${digests[i]}`).sort();
+  if (JSON.stringify(checklistPins(out.checklist)) !== JSON.stringify(want)) return no("after the bump: the 6.3 cosign loop doesn't name exactly the new pins (this is a bug)");
+
+  let rack: Plan["rack"] = null;
+  let current: unknown;
+  try { current = JSON.parse(out.rack); } catch { return no("config/rack.json: invalid JSON"); }
+  const version = isObj(current) ? current.rack_config_version : undefined;
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 0) return no("config/rack.json has no valid rack_config_version");
+  if (version > 0) {
+    const url = isObj(current) ? current.broker_url : undefined;
+    if (typeof url !== "string") return no("config/rack.json is published but has no broker_url");
+    const r = await publishRack({ brokerUrl: url, draftText: out.draft, currentText: out.rack, flavorsText: out.flavors, dockerfileText: inputs.dockerfile, wranglerText: inputs.wrangler });
+    if (!r.ok) return no(`re-publishing config/rack.json: ${r.error}`);
+    out.rack = r.value.text;
+    rack = { from: version, to: r.value.version };
+  }
+  return { ok: true, value: { changed: true, texts: out, rows, runner, rack } };
+}
+
+const RUN_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\/actions\/runs\/\d{1,20}(?:\/attempts\/\d{1,5})?$/;
+const SHA = /^[0-9a-f]{40}$/;
+
+/** The PR body: what moves, where it came from, and what the reviewer must do before merging. */
+export function prBody(plan: Plan, ctx: { runUrl: string; sha: string }): string {
+  const lines = [
+    `Pins the images that images.yml built, pushed and signed in ${ctx.runUrl} (commit \`${ctx.sha}\`), taken from that run's publish job outputs (the digest each leg passed to \`cosign sign\`).`,
+    "",
+    "| Image | Old digest | New digest |",
+    "|---|---|---|",
+    ...plan.rows.map((r) => `| \`${r.image}\` | \`${r.from}\` | \`${r.to}\` |`),
+    "",
+  ];
+  if (plan.runner.from !== plan.runner.to) lines.push(`actions/runner in the pinned images: ${plan.runner.from} -> ${plan.runner.to} (\`pinnedRunnerVersion\`, the draft's \`runner_version\`).`, "");
+  if (plan.rack) lines.push(`\`config/rack.json\` is re-published from the draft: \`rack_config_version\` ${plan.rack.from} -> ${plan.rack.to}. After merging, deploy the broker from main (MANUAL-CHECKLIST 4.4), then \`./setup.sh update\` on every machine.`, "");
+  lines.push(
+    "**Before merging:** run the `cosign verify` loop in docs/MANUAL-CHECKLIST.md step 6.3 (this PR updates it to the new digests) on WSL with registry access. Every line must say `OK` with this repo's `images.yml@refs/heads/main` as the identity. Any `FAILED`: close this PR, don't merge.",
+    "",
+    "This PR was opened with the workflow's `GITHUB_TOKEN`, so CI doesn't start on it by itself: push an empty commit to the branch (or close and reopen the PR) so `ci` runs. The bot rewrites this branch when a newer publish has other digests: re-run the loop if the table above changed after you checked it.",
+    "",
+    "Merging doesn't rebuild the images: the pin files are excluded from images.yml's push paths.",
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+const USAGE = "usage: node config/bump-pins.ts digests --digests <file.json> --run-url <url> --sha <commit> [--body <file.md>]\n       node config/bump-pins.ts files\n";
+
+export async function main(argv: string[], io: { out: (s: string) => void; err: (s: string) => void } = {
+  out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s),
+}, root: string = REPO): Promise<number> {
+  const [cmd, ...rest] = argv;
+  if (cmd === "files" && rest.length === 0) { io.out(`${Object.values(PIN_FILES).join("\n")}\n`); return 0; }
+  if (cmd !== "digests") { io.err(USAGE); return 2; }
+  const opt: Record<string, string> = {};
+  for (let i = 0; i < rest.length; i += 2) {
+    const k = rest[i]!, v = rest[i + 1];
+    if (!["--digests", "--run-url", "--sha", "--body"].includes(k) || v === undefined) { io.err(USAGE); return 2; }
+    opt[k] = v;
+  }
+  if (!opt["--digests"] || !opt["--run-url"] || !opt["--sha"]) { io.err(USAGE); return 2; }
+  const refuse = (why: string) => { io.err(`bump-pins: refused: ${why}\n  Nothing was written.\n`); return 1; };
+  if (!RUN_URL.test(opt["--run-url"])) return refuse(`--run-url must be a GitHub Actions run URL (got ${JSON.stringify(opt["--run-url"].slice(0, 200))})`);
+  if (!SHA.test(opt["--sha"])) return refuse("--sha must be a 40-hex commit SHA");
+  let digestsText: string;
+  try { digestsText = readFileSync(opt["--digests"], "utf8"); } catch { return refuse(`can't read ${opt["--digests"]}`); }
+  const digests = parseDigests(digestsText);
+  if (!digests.ok) return refuse(digests.error);
+  const read = (p: string) => readFileSync(join(root, p), "utf8");
+  const texts = Object.fromEntries(Object.entries(PIN_FILES).map(([k, p]) => [k, read(p)])) as PinTexts;
+  const plan = await planBump(texts, { dockerfile: read(INPUT_FILES.dockerfile), wrangler: read(INPUT_FILES.wrangler) }, digests.value);
+  if (!plan.ok) return refuse(plan.error);
+  if (!plan.value.changed) { io.out("no change\n"); io.err("bump-pins: every pin already matches the published digests.\n"); return 0; }
+  // Write only after everything checked out, and only the files that changed.
+  for (const [k, p] of Object.entries(PIN_FILES) as Array<[keyof PinTexts, string]>) {
+    if (plan.value.texts[k] !== texts[k]) writeFileSync(join(root, p), plan.value.texts[k]);
+  }
+  const body = prBody(plan.value, { runUrl: opt["--run-url"], sha: opt["--sha"] });
+  if (opt["--body"]) writeFileSync(opt["--body"], body);
+  io.out("changed\n");
+  io.err(plan.value.rows.map((r) => `bump-pins: ${r.image} ${r.from} -> ${r.to}\n`).join(""));
+  return 0;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) process.exitCode = await main(process.argv.slice(2));
