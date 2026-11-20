@@ -27,7 +27,7 @@ description: Pick a rack runner when one is idle, else a hosted runner. Also ref
 
 inputs:
   labels:
-    description: The rack runner labels as a JSON array, e.g. '["self-hosted","sd-rack","linux","x64","img-node"]'. Must include self-hosted and sd-rack.
+    description: The rack runner labels as a JSON array, e.g. '["self-hosted","sd-rack","linux","x64","img-node"]'. Must include self-hosted and exactly one of sd-rack or sd-rack-small (the low-memory machines).
     required: true
   fallback:
     description: The GitHub-hosted runner to use otherwise, as JSON, e.g. '"ubuntu-latest"' or '["ubuntu-24.04"]'. Only ubuntu-*, windows-* or macos-* labels.

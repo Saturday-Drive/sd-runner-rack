@@ -164,7 +164,7 @@ test("cache purge removes each mirror's Docker volume (the mirrors package's pla
   const pinned = mirrorCatalog().map((m) => ({ ...m, image: { ...m.image, digest: `sha256:${"d".repeat(64)}` } }));
   // A mirror never started: stop/rm say "No such container", which is fine.
   const exec = fakeExec((c) => (c.args[2] === "stop" || c.args[2] === "rm" ? { code: 1, stderr: "Error: No such container: x" } : undefined));
-  assert.deepEqual(await cachePurge(new Docker(exec), pinned, mirrorOptions("gvisor")), []);
+  assert.deepEqual(await cachePurge(new Docker(exec), pinned, mirrorOptions("gvisor", 7.1)), []);
   const calls = exec.calls.map((c) => c.args.slice(2));
   assert.ok(exec.calls.every((c) => c.cmd === "docker"), "only the rack engine: no rm of /var/lib/sdrr/mirrors/<name>");
   for (const m of pinned) assert.ok(calls.some((a) => a.join(" ") === `volume rm -f ${volumeName(m)}`), m.name);
@@ -174,12 +174,12 @@ test("cache purge removes each mirror's Docker volume (the mirrors package's pla
   assert.deepEqual(calls.filter((a) => a[0] === "run").map((a) => a[a.indexOf("--name") + 1]), ["sdrr-mirror-dns", "sdrr-mirror-npm", "sdrr-mirror-pypi"]);
   // Failures are reported per mirror (negative cases).
   const busy = fakeExec((c) => (c.args[2] === "volume" && c.args.at(-1) === "sdrr-mirror-npm-data" ? { code: 1, stderr: "volume is in use" } : undefined));
-  assert.deepEqual(await cachePurge(new Docker(busy), pinned, mirrorOptions("gvisor")), ["npm: rm-volume failed: volume is in use"]);
+  assert.deepEqual(await cachePurge(new Docker(busy), pinned, mirrorOptions("gvisor", 7.1)), ["npm: rm-volume failed: volume is in use"]);
   const noStart = fakeExec((c) => (c.args[2] === "run" && c.args.includes("sdrr-mirror-pypi") ? { code: 125, stderr: "boom" } : undefined));
-  assert.deepEqual(await cachePurge(new Docker(noStart), pinned, mirrorOptions("gvisor")), ["pypi: start failed: boom"]);
+  assert.deepEqual(await cachePurge(new Docker(noStart), pinned, mirrorOptions("gvisor", 7.1)), ["pypi: start failed: boom"]);
   // A plan that can't be built (runc) runs nothing.
   const none = fakeExec();
-  const e = await cachePurge(new Docker(none), pinned, (m) => ({ ...mirrorOptions("gvisor")(m), runtime: "runc" }));
+  const e = await cachePurge(new Docker(none), pinned, (m) => ({ ...mirrorOptions("gvisor", 7.1)(m), runtime: "runc" }));
   assert.match(e[0]!, /purge plan: .*never allowed/);
   assert.equal(none.calls.length, 0);
 });

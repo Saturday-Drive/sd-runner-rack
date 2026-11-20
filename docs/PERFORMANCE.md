@@ -10,7 +10,7 @@ Every claim in this doc is either **measured** (with a link to raw results in `b
 
 | Tier | Typical machine | CPU | RAM | Disk | Network | Where |
 |------|-----------------|-----|-----|------|---------|-------|
-| **T1** old machine | Spare laptop or desktop, 2012–2019 | 2–4 threads | 4–8 GB | SATA SSD (HDD discouraged) | Wi-Fi or 1 GbE, home uplink | Teammates' homes |
+| **T1** old machine | Spare laptop or desktop, 2012–2019 | 2–4 threads | 4–8 GB (3–4 GiB: a [low-memory machine](HARDWARE.md#low-memory-machines), `sd-rack-small` only) | SATA SSD (HDD discouraged) | Wi-Fi or 1 GbE, home uplink | Teammates' homes |
 | **T2** strong desktop | Recent desktop or workstation | 8–16 threads | 16–64 GB | NVMe | 1 GbE, home or office uplink | Homes or office |
 | **T3** server | Rack or tower server, bare-metal rental | 32+ threads | 64 GB+ | NVMe (RAID) | 1–10 GbE, datacenter or office uplink | Office closet or datacenter |
 

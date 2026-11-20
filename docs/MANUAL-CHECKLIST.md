@@ -440,6 +440,21 @@ git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-r
 **Expect:** `Step 1/5` with `OK: Ubuntu 26.04 LTS, x86_64, at a terminal.`, `Step 2/5` looks for Node without installing it (with a system-wide Node 22.18+, `Step 3/5` runs `sdrr doctor` as you), then `setup.sh: stopped: the rack isn't published yet, so this machine can't enroll. Nothing on this machine was changed.`, a `Doctor:` line, `Rack readiness: NOT READY` with what the admin still has to do (deploy the broker, publish `config/rack.json`, record the runner group id), and **`exit 4`**. **No sudo password prompt.** Afterwards `ls /opt/sdrr /var/lib/sdrr-setup /usr/local/sbin/sdrr-setup` finds none of them. `./setup.sh status` starts with the same `Rack readiness:` lines.
 **Proves:** the unpublished-rack stop on a real host (`test-setup.sh` proves it against a fake root).
 
+### 7.9 A low-memory machine
+
+**Where:** a machine with 3.0 GiB up to the 4 GB class, e.g. the Acer Aspire V3-371 (3.2 GiB, Ubuntu 26.04). It needs a Node that can run TypeScript (Ubuntu's `nodejs` package can't: issue #20).
+
+```bash
+node packages/cli/src/index.ts doctor; echo "exit $?"
+```
+
+- [ ] **Expect:** `RAM` `warn`: `3.2 GiB: a low-memory machine. One small job slot, labelled sd-rack-small instead of sd-rack ... no package mirrors`. `labels it would get:` includes `sd-rack-small` and `ram-2gb`, and **not** `sd-rack`. Exit 0 unless another line fails.
+- [ ] After enroll and approval (steps 8–9 on this machine): `docker --host unix:///run/sdrr/docker.sock ps` (as root) shows only the DNS cache among the mirrors; `systemctl show -p OOMScoreAdjust sdrr-agent sdrr-agent-net sdrr-docker` shows `-500` for each.
+- [ ] A job on `[self-hosted, sd-rack-small, linux, x64]` that allocates past its cap (e.g. `node -e 'const a=[];for(;;)a.push(Buffer.alloc(64<<20,1))'`) is killed inside its container. The agent, the DNS cache and the host keep running, and the next job starts normally.
+- [ ] A job on `[self-hosted, sd-rack, linux, x64]` never lands on this machine.
+
+**Proves:** the tier on a real host, including that gVisor's own memory stays inside the job's cap (HARDWARE "Low-memory machines" 🔶). The tests only use fakes.
+
 ## Step 8: `./setup.sh` on s5
 
 *From: m4 §5, §9c; m3 §6 (enrollment row); PR #8 (setup.sh, the two agent processes, one rack configuration).*

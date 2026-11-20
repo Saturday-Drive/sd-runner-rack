@@ -404,7 +404,7 @@ export async function cacheCmd(rest: string[], sys: Sys, io: Out, help: string):
   // may run start again empty. A mirror that isn't there isn't an error
   // (runPurge tolerates "no such container/volume"); anything else is.
   const mirrors = mirrorCatalog();
-  const failed = await cachePurge(new Docker(m.exec), mirrors, mirrorOptions(c.runtime));
+  const failed = await cachePurge(new Docker(m.exec), mirrors, mirrorOptions(c.runtime, m.memTotalGib));
   for (const x of mirrors) if (!failed.some((e) => e.startsWith(`${x.name}:`))) io.out(`- ${x.name}: cache emptied\n`);
   if (failed.length) { io.err(`sdrr cache purge: failed:\n  - ${failed.map((e) => safe(e)).join("\n  - ")}\n`); return EXIT_PROBLEM; }
   io.out("Cache purged.\n");

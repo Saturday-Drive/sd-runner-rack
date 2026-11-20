@@ -28,7 +28,7 @@
  */
 
 import {
-  MAX_LOG_BYTES, ORG, deriveLabels, enrollFinishRequest, enrollStartRequest, fromBase64Url,
+  MAX_LOG_BYTES, MIN_RAM_GIB, ORG, deriveLabels, memoryTier, enrollFinishRequest, enrollStartRequest, fromBase64Url,
   heartbeatRequest, isRackRunnerName, jitRequest, logsRequest, mayRequestJit, parseCapacityLabels,
   parseJson, parseRunnerName, randomBase64Url, revokeRequest, runnerName, runnerGroupConfigured, utf8, verifyRequest,
   HEADERS, type ApproveResponse, type Bytes, type CapacityResponse, type EnrollFinishResponse, type EnrollStartResponse,
@@ -296,6 +296,8 @@ export class Broker {
     const r = parse(await body(req, LIMITS.jsonBody), enrollStartRequest);
     if (!(RUNTIMES as readonly string[]).includes(r.runtime)) stop(400, "bad_request", `runtime must be one of ${RUNTIMES.join(", ")} (never plain runc)`);
     if (!(await isAcceptableMachineKey(r.public_key))) stop(400, "bad_request", "public_key is not an acceptable Ed25519 key");
+    // Same rule as sdrr doctor and slotsFor (shared labels.ts): below the floor there is no slot to give it.
+    if (memoryTier(r.facts.ram_gib) === "too-small") stop(400, "bad_request", `facts.ram_gib ${r.facts.ram_gib} is below the rack's ${MIN_RAM_GIB} GiB minimum`);
     if (await this.d.store.publicKeyInUse(r.public_key)) stop(409, "conflict", "this key is already enrolled");
     if ((await this.d.store.countOpenEnrollments(iso(now))) >= LIMITS.openEnrollmentsMax) stop(429, "rate_limited", "too many enrollments in progress");
     const enrollmentId = randomBase64Url(24);

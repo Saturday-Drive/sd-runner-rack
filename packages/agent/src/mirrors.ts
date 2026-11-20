@@ -45,7 +45,7 @@
  */
 
 import { posix } from "node:path";
-import { NETWORK, PATHS } from "@sdrr/shared";
+import { NETWORK, PATHS, memoryTier } from "@sdrr/shared";
 import { DOCKER_RUNTIME_NAME, printable, type RackRuntime } from "@sdrr/isolation";
 import {
   AGENT_ENFORCED_QUOTAS, containerName, jobEnvOverrides, notRunnable, purgePlan, runPurge, volumeName,
@@ -220,6 +220,15 @@ export class MirrorManager {
    */
   async checkQuotas(): Promise<QuotaOutcome[]> {
     const out: QuotaOutcome[] = [];
+    // A mirror the options turn OFF (a low-memory machine) must not keep
+    // running unwatched from before (containers restart unless-stopped):
+    // stop it. Checked every round, so the first round after start-up too.
+    for (const m of this.catalog) {
+      if (this.d.options(m).enabled !== false || !(await containerRunning(this.d, m))) continue;
+      const ok = await stopMirror(this.d, m);
+      this.d.log(`mirror ${m.name}: turned off on this machine${ok ? ": stopped" : ", but it couldn't be stopped"}`);
+      if (!ok) out.push({ kind: "stopped", mirror: m.name, reason: "turned off on this machine, but still running (docker stop and rm failed)" });
+    }
     for (const m of this.watched()) {
       const o = await checkQuota(this.d, m);
       if (o.kind === "stopped") this.stopped.set(m.name, o.reason);
@@ -234,11 +243,26 @@ export class MirrorManager {
   }
 }
 
-/** The run options the agent (re)starts a mirror with: the rack runtime, its config under /var/lib/sdrr/mirrors, the pinned resolvers. */
-export function mirrorOptions(runtime: RackRuntime): (m: MirrorSpec) => MirrorRunOptions {
+/**
+ * The one mirror a low-memory machine still runs: the DNS cache is the only
+ * resolver jobs may reach (THREAT-MODEL rule 4), so it is never switched off.
+ */
+export const SMALL_TIER_MIRRORS: ReadonlySet<string> = new Set(["dns"]);
+
+/**
+ * The run options the agent (re)starts a mirror with: the rack runtime, its
+ * config under /var/lib/sdrr/mirrors, the pinned resolvers. On a small
+ * machine (shared memoryTier, RAM measured like slotCount: MemTotal GiB to
+ * one decimal) every package mirror is off: purge never starts it, the
+ * watchdog doesn't watch it, and jobs get the public registries instead
+ * (jobEnvOverrides; lockfile integrity still checked, CACHING C9).
+ */
+export function mirrorOptions(runtime: RackRuntime, memTotalGib: number): (m: MirrorSpec) => MirrorRunOptions {
+  const small = memoryTier(Math.round(memTotalGib * 10) / 10) !== "standard";
   return (m) => ({
     runtime: DOCKER_RUNTIME_NAME[runtime],
     configHostPath: `${PATHS.stateDir}/mirrors/${m.name}/${posix.basename(m.configPath)}`,
     resolvers: [...NETWORK.upstreamResolvers],
+    ...(small && !SMALL_TIER_MIRRORS.has(m.name) ? { enabled: false } : {}),
   });
 }

@@ -785,6 +785,13 @@ export const AGENT_UNIT = "sdrr-agent.service";
 export const NET_UNIT = "sdrr-agent-net.service";
 
 /**
+ * Both agent processes, like the rack engine (packages/isolation engine.ts):
+ * a job is what the kernel kills when the host runs out of memory, never
+ * the side that enforces isolation or talks to the broker.
+ */
+export const AGENT_OOM_SCORE_ADJ = -500;
+
+/**
  * The ROOT agent: nft, the rack engine, containers, scratch, mirrors. As
  * tight as nft and Docker allow (they need root and netlink): no home, no
  * kernel modules/logs/clock, no realtime, no setuid files, native syscalls
@@ -801,6 +808,8 @@ Wants=network-online.target ${NET_UNIT}
 ExecStart=${execStart}
 Restart=always
 RestartSec=10
+# Under host memory pressure the kernel kills a job, never the enforcer (as the rack engine).
+OOMScoreAdjust=${AGENT_OOM_SCORE_ADJ}
 # Root (it manages the rack engine and nft), but it never needs anyone's home.
 ProtectHome=yes
 PrivateTmp=yes
@@ -841,6 +850,7 @@ Group=${NET_USER}
 ExecStart=${execStart}
 Restart=always
 RestartSec=5
+OOMScoreAdjust=${AGENT_OOM_SCORE_ADJ}
 RuntimeDirectory=sdrr-status
 RuntimeDirectoryMode=0755
 UMask=0077

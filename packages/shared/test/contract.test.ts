@@ -28,6 +28,13 @@ test("slotsFor: 1 slot below 15 GiB, 2 from 15 GiB (a 16 GB machine), never more
   assert.equal(MAX_SLOTS_V1, 2);
 });
 
+test("slotsFor: a small machine gets exactly 1 slot, a too-small one none (the broker then refuses every /jit)", () => {
+  assert.equal(slotsFor({ ram_gib: 3.2 }), 1);
+  assert.equal(slotsFor({ ram_gib: 3 }), 1);
+  assert.equal(slotsFor({ ram_gib: 2.99 }), 0);
+  assert.equal(slotsFor({ ram_gib: 0.5 }), 0);
+});
+
 test("error codes: known codes validate, anything else is refused; statuses as documented", () => {
   assert.ok(errorResponse({ error: "slot_busy", message: "x" }).ok);
   assert.equal(errorResponse({ error: "made_up_code", message: "x" }).ok, false);
