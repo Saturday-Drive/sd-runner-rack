@@ -11,6 +11,13 @@
  *   - advertise `label` only when the image is present locally (CACHING.md).
  * Digests stay null until images.yml publishes a build and a reviewed PR pins
  * them; the agent refuses a flavor without one (`flavorImage`).
+ *
+ * Two runner versions, on purpose (docs/ARCHITECTURE.md "Runner version
+ * lifecycle"): `runnerVersion` is what images/flavors.Dockerfile builds now
+ * (moved by the watch-runner PR); `pinnedRunnerVersion` is the runner inside
+ * the images at the pinned `digest`s, and moves only with them (the
+ * digest-pins PR, config/bump-pins.ts). Between those two PRs they differ;
+ * the rack keeps running, and reporting, the pinned one.
  */
 
 import { FLAVORS, JOB_USER, type Flavor } from "@sdrr/shared";
@@ -22,12 +29,20 @@ export interface FlavorContract {
   dockerfile: string;
   registry: string;
   runnerVersion: string;
+  pinnedRunnerVersion: string;
   user: string;
   writablePaths: string[];
   configDir: string;
   jitConfigFiles: string[];
   runnerCommand: string[];
   flavors: FlavorEntry[];
+}
+
+/** Compare two x.y.z versions numerically (-1, 0, 1). */
+export function versionCmp(a: string, b: string): number {
+  const x = a.split(".").map(Number), y = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return (x[i] ?? 0) < (y[i] ?? 0) ? -1 : 1;
+  return 0;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -37,11 +52,15 @@ const strs = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "st
 export function flavorContractProblems(c: unknown): string[] {
   const p: string[] = [];
   if (!isObj(c)) return ["not an object"];
-  const known = ["schema", "dockerfile", "registry", "runnerVersion", "user", "writablePaths", "configDir", "jitConfigFiles", "runnerCommand", "flavors"];
+  const known = ["schema", "dockerfile", "registry", "runnerVersion", "pinnedRunnerVersion", "user", "writablePaths", "configDir", "jitConfigFiles", "runnerCommand", "flavors"];
   for (const k of Object.keys(c)) if (!known.includes(k)) p.push(`unknown key ${k}`);
   if (c.schema !== 1) p.push("schema must be 1");
   if (c.user !== JOB_USER) p.push(`user must be ${JOB_USER} (never a possible host account)`);
   if (typeof c.runnerVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(c.runnerVersion)) p.push("runnerVersion must be x.y.z");
+  if (typeof c.pinnedRunnerVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(c.pinnedRunnerVersion)) p.push("pinnedRunnerVersion must be x.y.z");
+  else if (typeof c.runnerVersion === "string" && /^\d+\.\d+\.\d+$/.test(c.runnerVersion) && versionCmp(c.pinnedRunnerVersion, c.runnerVersion) > 0) {
+    p.push("pinnedRunnerVersion can't be newer than runnerVersion (the pinned images came from an older Dockerfile, never a newer one)");
+  }
   if (!strs(c.writablePaths) || !(c.writablePaths as string[]).every((x) => x.startsWith("/"))) p.push("writablePaths must be absolute paths");
   if (typeof c.configDir !== "string" || !strs(c.writablePaths) || !(c.writablePaths as string[]).includes(c.configDir)) p.push("configDir must be one of writablePaths");
   if (!strs(c.jitConfigFiles) || !(c.jitConfigFiles as string[]).every((f) => /^\.[a-z_]+$/.test(f))) p.push("jitConfigFiles must be plain dot-file names");

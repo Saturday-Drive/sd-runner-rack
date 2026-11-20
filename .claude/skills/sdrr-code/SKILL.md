@@ -22,7 +22,7 @@ TypeScript (strict, ESM) run directly by Node 22.18+ (type stripping: erasable s
 | `packages/mirrors` | Warm-start layers: flavors contract, mirror catalog, sdrr-svc network plan, mirror configs and container args, cache purge, the (off) GitHub cache mirror | `packages/mirrors/README.md` |
 | `packages/scanner` | `sdrr scan` (ported from deviceRack); `guards.ts` refuses without a person | `packages/scanner/src/guards.ts` |
 | `broker/` | Cloudflare Worker + D1 + R2 + 5-min cron. The only holder of the GitHub App key | `broker/README.md` |
-| `images/` | Job image flavors (`flavors.Dockerfile`, `flavors.json`), verified toolchain fetch (`fetch-toolchains.sh`, pinned keys in `images/keys/`), runner pin bumps (`update-runner.sh`), mirror images (`images/mirrors/`) | `.github/workflows/images.yml` |
+| `images/` | Job image flavors (`flavors.Dockerfile`, `flavors.json`), verified toolchain fetch (`fetch-toolchains.sh`, pinned keys in `images/keys/`), runner pin bumps (`update-runner.sh`), the digest-pins PR writer (`open-pin-pr.sh`; the rewrite is `config/bump-pins.ts`), mirror images (`images/mirrors/`) | `.github/workflows/images.yml` |
 | `config/` | `rack.json` (the one rack configuration; version 0 = unpublished), `rack.draft.json` (every setting but `broker_url`; read only by `publish-rack.ts`, the one-step admin publish), `runner-group.json` (what the watchdog enforces; `group_id: null` = paused), and their tests | `config/rack.test.ts`, `config/rack-draft.test.ts` |
 | `setup.sh` | Per-machine guided setup in bash (Node is verified/installed here, then the CLI). Root runs a root-owned copy of the code, never the working tree | `test-setup.sh` |
 | `test/e2e` | CLI + both agent processes + the real broker in-process, fake GitHub and fake machine | `test/e2e/rack.test.ts` |
@@ -64,7 +64,7 @@ Tests prove the code against fakes. Each 🔶 in the docs still needs its MANUAL
 | One workspace | `npm test -w @sdrr/agent` (or `@sdrr/shared`, `@sdrr/cli`, `@sdrr/isolation`, `@sdrr/mirrors`, `@sdrr/scanner`, `@sdrr/broker`) |
 | Config + e2e | `node --test config/*.test.ts` · `node --test test/e2e/*.test.ts` |
 | setup.sh | `bash test-setup.sh` (temp root, fake commands, throwaway key; no root, no network) |
-| Images (offline) | `bash images/test-check-lib.sh`, `bash images/test-fetch-toolchains.sh`, `bash images/test-update-runner.sh`, `bash images/test-php-setup.sh`; `images/test-flavors-runtime.sh` needs built images (CI `images.yml`) |
+| Images (offline) | `bash images/test-check-lib.sh`, `bash images/test-fetch-toolchains.sh`, `bash images/test-update-runner.sh`, `bash images/test-open-pin-pr.sh`, `bash images/test-php-setup.sh`; `images/test-flavors-runtime.sh` needs built images (CI `images.yml`) |
 | Bench | `node --test bench/tests/*.test.ts`, `bash bench/setup/test-install-runtimes.sh` |
 | Kit + docs | `node --test .claude/tests/*.test.ts`, `node .claude/scripts/check-docs.ts` |
 
@@ -81,7 +81,7 @@ Never root, never the network, never the real Docker in tests: every package has
 | Blocked ranges / DNS / bridges | `packages/shared/src/constants.ts`, `packages/isolation/src/ruleset.ts`, the probe; NETWORK-ISOLATION (source), SANDBOX self-test table; `isolation-auditor` |
 | Job container flags / runtime | `packages/isolation/src/container.ts` (args **and** checker), `runtime.ts`, `engine.ts`, pins in `packages/agent/src/install/pins.ts`; SANDBOX (source) |
 | An install step | its undo action (`packages/agent/src/install/manifest.ts`), INSTALL "What sdrr enroll installs", MANUAL-CHECKLIST step 13; `packages/agent/test/install.test.ts` |
-| A pin (apt key, runtime, image digest, Node, runner) | `supply-chain-auditor` / `/pin-check`; Node lives in `images/flavors.Dockerfile` and `setup.sh` reads it from there |
+| A pin (apt key, runtime, image digest, Node, runner) | `supply-chain-auditor` / `/pin-check`; image digests move only via `config/bump-pins.ts` (the `bot/image-digests` PR: flavors.json, `OUR_IMAGE_DIGESTS`, the draft, rack.json, MANUAL-CHECKLIST 6.3; `config/bump-pins.test.ts`), and a new pin file must be added to `PIN_FILES`, `images/open-pin-pr.sh` and the images.yml push exclusions; Node lives in `images/flavors.Dockerfile` and `setup.sh` reads it from there |
 | A rack setting | `config/rack.json` (bump `rack_config_version`), schema in `packages/shared/src/rack-config.ts` and `packages/agent/src/config.ts`; the broker bundles it at deploy; `config/rack.test.ts`; ARCHITECTURE "One rack configuration" |
 | Runner group expectation | `config/runner-group.json`, `packages/shared/src/runner-group.ts`, `broker/src/watchdog.ts`; ADMIN-SETUP |
 | A GitHub call in the broker | the allowlist in `broker/src/github.ts` and `broker/test/helpers/fake-github.ts`; ARCHITECTURE "Broker hardening". Never a runner-group write |

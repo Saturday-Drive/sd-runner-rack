@@ -112,7 +112,9 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
  * Everything that makes a draft (or the rack fields of a published
  * rack.json) disagree with this commit ([] = it agrees):
  *   - images: exactly each flavor's registry/image@digest from images/flavors.json;
- *   - runner_version: flavors.json's runnerVersion (the image's runner);
+ *   - runner_version: flavors.json's pinnedRunnerVersion (the runner inside the
+ *     pinned images; runnerVersion may already be newer while the digest-pins
+ *     PR is pending, and the rack keeps reporting what it really runs);
  *   - network: the mirror network plan (packages/mirrors DEFAULT_NETWORK),
  *     where the mirrors actually run;
  *   - mirrors: exactly the catalog mirrors that run by default (pinned,
@@ -125,7 +127,7 @@ export function draftProblems(rack: Record<string, unknown>, o: { flavors: Flavo
   const want = Object.fromEntries(o.flavors.flavors.map((f) => [f.name, f.digest ? `${o.flavors.registry}/${f.image}@${f.digest}` : null]));
   if (Object.values(want).some((v) => v === null)) p.push("images/flavors.json has a flavor without a digest: pin it first");
   if (JSON.stringify(rack.images) !== JSON.stringify(want)) p.push(`images must be exactly ${JSON.stringify(want)} (images/flavors.json)`);
-  if (rack.runner_version !== o.flavors.runnerVersion) p.push(`runner_version must be ${o.flavors.runnerVersion} (images/flavors.json runnerVersion)`);
+  if (rack.runner_version !== o.flavors.pinnedRunnerVersion) p.push(`runner_version must be ${o.flavors.pinnedRunnerVersion} (images/flavors.json pinnedRunnerVersion: the runner in the pinned images)`);
   const net = { job_subnet: DEFAULT_NETWORK.jobSubnet, svc_subnet: DEFAULT_NETWORK.serviceSubnet, dns_cache_ip: DEFAULT_NETWORK.dnsIp };
   const n = isObj(rack.network) ? rack.network : {};
   for (const [k, v] of Object.entries(net)) if (n[k] !== v) p.push(`network.${k} must be ${v} (packages/mirrors DEFAULT_NETWORK: where the mirrors run)`);

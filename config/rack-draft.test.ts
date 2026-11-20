@@ -83,6 +83,17 @@ test("draftProblems: drift from flavors.json, the catalog or the image is refuse
   }
 });
 
+test("draftProblems: a runner pin PR (runnerVersion moves, digests don't) leaves the draft valid; jumping ahead is refused", () => {
+  const flavors = parseFlavorContract(flavorsText);
+  // What images/update-runner.sh apply does: only runnerVersion (and the Dockerfile) move.
+  const bumped = { ...flavors, runnerVersion: "2.339.0" };
+  const o = { flavors: bumped, dockerfile: dockerfileText };
+  assert.deepEqual(draftProblems(draft, o), [], "the draft keeps the runner the pinned images really contain");
+  // The draft must not claim the new runner before the digest-pins PR moves the images.
+  const ahead = draftProblems({ ...draft, runner_version: "2.339.0" }, o);
+  assert.ok(ahead.some((x) => /runner_version must be 2\.338\.2 .*pinnedRunnerVersion/.test(x)), JSON.stringify(ahead));
+});
+
 test("publish: the result validates with the agent's loader and the broker's reader, with one hash, version 0 -> 1", async () => {
   const r = await publish();
   assert.ok(r.ok, r.ok ? "" : r.error);
@@ -249,5 +260,9 @@ test("one rack configuration: nothing but the publish step reads the draft", () 
   };
   for (const d of ["packages", "broker", "test", "images", "actions", ".github"]) walk(join(REPO, d));
   for (const f of ["setup.sh"]) if (read(join(REPO, f)).includes("rack.draft.json")) hits.push(f);
-  assert.deepEqual(hits, [], "the agent, CLI, broker, images and setup.sh never read config/rack.draft.json");
+  // The digest-pins PR writer only lists the draft as a file it may commit
+  // (config/bump-pins.ts rewrites it); it never reads a setting from it.
+  const PIN_PR = ["images/open-pin-pr.sh", "images/test-open-pin-pr.sh"];
+  for (const f of PIN_PR) assert.ok(!/\b(jq|node|cat|source|\.)\s[^\n]*rack\.draft\.json/.test(read(join(REPO, f))), `${f} reads the draft`);
+  assert.deepEqual(hits.filter((h) => !PIN_PR.includes(h)), [], "the agent, CLI, broker, images and setup.sh never read config/rack.draft.json");
 });

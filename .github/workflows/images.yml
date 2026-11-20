@@ -4,8 +4,8 @@
 #
 # Runs on GitHub-hosted runners only, never on the rack (rule 3). Actions are
 # pinned to full commit SHAs from their own repos (SECURITY.md). The top-level
-# token is read-only; the two jobs that write ask for exactly what they need,
-# and both require github.ref == 'refs/heads/main' (a push to main, a schedule,
+# token is read-only; the three jobs that write ask for exactly what they need,
+# and all require github.ref == 'refs/heads/main' (a push to main, a schedule,
 # which always runs main, or a manual run started on main). So neither a pull
 # request's code nor a manual run of another branch ever gets a write token.
 # .claude/tests/repo-policy.test.ts enforces the rules, this one included.
@@ -17,7 +17,17 @@ on:
     paths: ["images/**", "packages/mirrors/**", ".github/workflows/images.yml"]
   push:
     branches: [main]
-    paths: ["images/**", "packages/mirrors/**", ".github/workflows/images.yml"]
+    # The pin files are excluded (a later "!" pattern wins over an earlier
+    # match): they aren't build inputs, and merging the digest-pins PR must
+    # not publish again, or every merge would open the next pin PR forever.
+    # config/bump-pins.ts PIN_FILES lists them; .claude/tests/repo-policy.test.ts
+    # proves a pin-only push doesn't match and an image change still does.
+    paths:
+      - "images/**"
+      - "!images/flavors.json"
+      - "packages/mirrors/**"
+      - "!packages/mirrors/src/catalog.ts"
+      - ".github/workflows/images.yml"
   schedule:
     - cron: "17 4 * * 1"   # weekly rebuild for OS security updates (Mondays)
     - cron: "41 5 * * *"   # daily check for a new actions/runner release
@@ -45,11 +55,12 @@ jobs:
         with:
           node-version: 22.23.5
 
-      - name: Offline tests (signature checks, runner pin updates, check matchers, php install checks)
+      - name: Offline tests (signature checks, runner and digest pin PRs, check matchers, php install checks)
         run: |
           bash images/test-check-lib.sh
           bash images/test-fetch-toolchains.sh
           bash images/test-update-runner.sh
+          bash images/test-open-pin-pr.sh
           bash images/test-php-setup.sh
 
       - name: Build the flavors (verifies every download during the build)
@@ -85,16 +96,25 @@ jobs:
       contents: read
       packages: write   # push to ghcr.io/saturday-drive
       id-token: write   # cosign keyless signing (Sigstore OIDC), this job only
+    # One output per image (unique names: an empty output never overwrites
+    # another leg's), set only after cosign sign succeeded. pin-digests reads them.
+    outputs:
+      base: ${{ steps.sign.outputs.base }}
+      node: ${{ steps.sign.outputs.node }}
+      php: ${{ steps.sign.outputs.php }}
+      unbound: ${{ steps.sign.outputs.unbound }}
+      apt_cacher_ng: ${{ steps.sign.outputs.apt_cacher_ng }}
+      verdaccio: ${{ steps.sign.outputs.verdaccio }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: sdrr-base, file: images/flavors.Dockerfile, target: base, context: images }
-          - { name: sdrr-node, file: images/flavors.Dockerfile, target: node, context: images }
-          - { name: sdrr-php, file: images/flavors.Dockerfile, target: php, context: images }
-          - { name: sdrr-unbound, file: images/mirrors/unbound.Dockerfile, target: "", context: images/mirrors }
-          - { name: sdrr-apt-cacher-ng, file: images/mirrors/apt-cacher-ng.Dockerfile, target: "", context: images/mirrors }
-          - { name: sdrr-verdaccio, file: images/mirrors/verdaccio.Dockerfile, target: "", context: images/mirrors }
+          - { name: sdrr-base, key: base, file: images/flavors.Dockerfile, target: base, context: images }
+          - { name: sdrr-node, key: node, file: images/flavors.Dockerfile, target: node, context: images }
+          - { name: sdrr-php, key: php, file: images/flavors.Dockerfile, target: php, context: images }
+          - { name: sdrr-unbound, key: unbound, file: images/mirrors/unbound.Dockerfile, target: "", context: images/mirrors }
+          - { name: sdrr-apt-cacher-ng, key: apt_cacher_ng, file: images/mirrors/apt-cacher-ng.Dockerfile, target: "", context: images/mirrors }
+          - { name: sdrr-verdaccio, key: verdaccio, file: images/mirrors/verdaccio.Dockerfile, target: "", context: images/mirrors }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,13 +145,96 @@ jobs:
           tags: ghcr.io/saturday-drive/${{ matrix.name }}:${{ github.sha }}
 
       - name: Sign the pushed digest (keyless)
+        id: sign
         env:
           IMAGE: ghcr.io/saturday-drive/${{ matrix.name }}
+          KEY: ${{ matrix.key }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the build gave no digest"; exit 1; }
           cosign sign --yes "${IMAGE}@${DIGEST}"
+          echo "${KEY}=${DIGEST}" >> "$GITHUB_OUTPUT"
           echo "${IMAGE}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
-          echo "Pin this digest in images/flavors.json or packages/mirrors (reviewed PR)." >> "$GITHUB_STEP_SUMMARY"
+          echo "On main, pin-digests puts this digest in the bot/image-digests PR (cosign-verified by the reviewer before merge)." >> "$GITHUB_STEP_SUMMARY"
+
+  pin-digests:
+    name: rewrite the digest pins
+    # After every publish leg built, pushed and signed (needs + the implied
+    # success()), on main only. Takes the digests from publish's outputs, not
+    # from the registry. Read-only: it runs npm code, so it gets no write
+    # token; it hands the change to open-pin-pr as a patch.
+    needs: publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.bump.outputs.changed }}
+      patch: ${{ steps.bump.outputs.patch }}
+      body: ${{ steps.bump.outputs.body }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+
+      - name: Rewrite the pins (refuses a partial or malformed set)
+        id: bump
+        env:
+          DIGESTS: ${{ toJSON(needs.publish.outputs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          printf '%s' "$DIGESTS" > "$RUNNER_TEMP/digests.json"
+          node config/bump-pins.ts digests --digests "$RUNNER_TEMP/digests.json" --run-url "$RUN_URL" --sha "$SHA" --body "$RUNNER_TEMP/pr-body.md"
+          if git diff --quiet; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git diff --stat
+          {
+            echo "changed=true"
+            echo "patch=$(git diff --binary | base64 -w0)"
+            echo "body=$(base64 -w0 < "$RUNNER_TEMP/pr-body.md")"
+          } >> "$GITHUB_OUTPUT"
+
+  open-pin-pr:
+    name: open the digest-pins PR
+    # The only job here with a write token besides publish and watch-runner:
+    # it runs no npm and no repo TypeScript, only git, gh and
+    # images/open-pin-pr.sh. One fixed branch (bot/image-digests, a rewrite
+    # is leased), never main; refuses a patch outside the pin files.
+    needs: pin-digests
+    if: github.ref == 'refs/heads/main' && needs.pin-digests.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: images-open-pin-pr
+      cancel-in-progress: false
+    permissions:
+      contents: write        # push the bot/image-digests branch
+      pull-requests: write   # open or update the pin PR
+      issues: write          # fallback when Actions may not open PRs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Open or update the one pin PR
+        env:
+          PATCH_B64: ${{ needs.pin-digests.outputs.patch }}
+          BODY_B64: ${{ needs.pin-digests.outputs.body }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PATCH_B64" | base64 -d > "$RUNNER_TEMP/pins.patch"
+          printf '%s' "$BODY_B64" | base64 -d > "$RUNNER_TEMP/pr-body.md"
+          bash images/open-pin-pr.sh "$RUNNER_TEMP/pins.patch" "$RUNNER_TEMP/pr-body.md" "$GITHUB_RUN_ID"
 
   watch-runner:
     name: new actions/runner release?
@@ -162,15 +265,19 @@ jobs:
           have="$(bash images/update-runner.sh current images/flavors.json)"
           if [ -z "$want" ] || [ "$want" = "$have" ]; then echo "up to date ($have)"; exit 0; fi
           branch="bot/actions-runner-$want"
-          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then echo "$branch already exists"; exit 0; fi
+          # persist-credentials is off and the repo is private: pass the token
+          # only to the git calls that need it (an anonymous ls-remote fails
+          # here, which used to read as "no such branch").
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          heads="$(git -c "http.extraheader=$auth" ls-remote --heads origin "refs/heads/$branch")"
+          if [ -n "$heads" ]; then echo "$branch already exists"; exit 0; fi
           digest="$(docker buildx imagetools inspect "ghcr.io/actions/actions-runner:$want" --format '{{json .Manifest}}' | jq -er .digest)"
           bash images/update-runner.sh apply "$want" "$digest" images/flavors.Dockerfile images/flavors.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
           git commit -am "images: actions/runner $want"
-          # persist-credentials is off, so pass the token only to this push.
-          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push origin "$branch"
-          body="actions/runner $want has been out for 14+ days (rack runners on $have). Index digest $digest, from ghcr.io/actions/actions-runner:$want. GitHub stops sending jobs to a runner version 63 days after a newer one ships. Review, let CI rebuild and test the flavors, then merge."
+          git -c "http.extraheader=$auth" push origin "$branch"
+          body="actions/runner $want has been out for 14+ days (the Dockerfile builds $have). Index digest $digest, from ghcr.io/actions/actions-runner:$want. GitHub stops sending jobs to a runner version 63 days after a newer one ships. Review, let CI rebuild and test the flavors, then merge. The rack keeps running the pinned images (pinnedRunnerVersion, the rack's runner_version) until the merge publishes new ones and pin-digests opens the bot/image-digests PR for them: review and merge that one too."
           gh pr create --repo "$REPO" --head "$branch" --base main --title "images: actions/runner $want" --body "$body" \
             || gh issue create --repo "$REPO" --title "Pin actions/runner $want" --body "$body Branch $branch is pushed; open the PR by hand (Actions may not create PRs in this repo)."

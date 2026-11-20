@@ -1,0 +1,278 @@
+/**
+ * config/bump-pins.ts: the digest-pins PR's one writer. Proves, against the
+ * committed files (copied, never written in place):
+ *   - the publish job's outputs are refused unless they are exactly one
+ *     well-formed, distinct digest per published image (malformed, partial,
+ *     unknown, duplicate: negative cases);
+ *   - equal digests are a no-op, and a bump is idempotent;
+ *   - a bump moves every pin location together (flavors.json, catalog.ts,
+ *     the draft, the 6.3 table and cosign loop; rack.json once published)
+ *     and the result passes the same checks CI runs;
+ *   - the runner lag from a watch-runner PR is closed by the digest bump,
+ *     and a runner change without new digests is refused;
+ *   - drifted or unexpected inputs are refused, and a refusal writes nothing;
+ *   - the image list matches images.yml's publish matrix and its outputs.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { parseFlavorContract } from "@sdrr/mirrors";
+import { buildAgentConfig } from "@sdrr/agent";
+import {
+  INPUT_FILES, PIN_FILES, PUBLISHED_IMAGES, catalogPins, checklistPins, main, outputKey, parseDigests, planBump, prBody,
+  type Digests, type PinTexts,
+} from "./bump-pins.ts";
+import { draftProblems, publishRack, publishedProblems } from "./publish-rack.ts";
+
+const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
+const read = (p: string) => readFileSync(join(REPO, p), "utf8");
+const TEXTS = Object.fromEntries(Object.entries(PIN_FILES).map(([k, p]) => [k, read(p)])) as PinTexts;
+const INPUTS = { dockerfile: read(INPUT_FILES.dockerfile), wrangler: read(INPUT_FILES.wrangler) };
+const RUN_URL = "https://github.com/Saturday-Drive/sd-runner-rack/actions/runs/123456789";
+const SHA = "a".repeat(40);
+
+/** A fake digest per image: sha256 of n repeated. */
+const fake = (n: number) => `sha256:${n.toString(16).repeat(64).slice(0, 64)}`;
+const NEW: Digests = Object.fromEntries(PUBLISHED_IMAGES.map((i, n) => [i, fake(n + 1)])) as Digests;
+/** The publish job's outputs (toJSON(needs.publish.outputs)) for a digest set. */
+const outputs = (d: Record<string, string>) => JSON.stringify(Object.fromEntries(Object.entries(d).map(([i, v]) => [outputKey(i), v])));
+
+function currentDigests(texts: PinTexts = TEXTS): Digests {
+  const f = parseFlavorContract(texts.flavors);
+  const cat = catalogPins(texts.catalog);
+  assert.ok(cat.ok);
+  return { ...Object.fromEntries(f.flavors.map((x) => [x.image, x.digest])), ...(cat.ok ? cat.value : {}) } as Digests;
+}
+
+test("parseDigests: exactly one sha256 digest per published image", () => {
+  const r = parseDigests(outputs(NEW));
+  assert.ok(r.ok, r.ok ? "" : r.error);
+  assert.deepEqual(r.ok && r.value, NEW);
+  assert.deepEqual(PUBLISHED_IMAGES.map(outputKey), ["base", "node", "php", "unbound", "apt_cacher_ng", "verdaccio"]);
+});
+
+test("parseDigests: malformed, partial, unknown and duplicate sets are refused (negative cases)", () => {
+  const base = JSON.parse(outputs(NEW)) as Record<string, unknown>;
+  const cases: Array<[string, string, RegExp]> = [
+    ["invalid JSON", "{", /invalid JSON/],
+    ["not an object", "[]", /JSON object/],
+    ["short digest", JSON.stringify({ ...base, php: "sha256:abc" }), /php is not sha256/],
+    ["uppercase hex", JSON.stringify({ ...base, php: `sha256:${"A".repeat(64)}` }), /php is not sha256/],
+    ["a tag, not a digest", JSON.stringify({ ...base, node: "latest" }), /node is not sha256/],
+    ["another algorithm", JSON.stringify({ ...base, node: `sha512:${"a".repeat(64)}` }), /node is not sha256/],
+    ["trailing newline", JSON.stringify({ ...base, node: `${NEW["sdrr-node"]}\n` }), /node is not sha256/],
+    ["a number", JSON.stringify({ ...base, node: 5 }), /node is not sha256/],
+    ["a missing image (a failed leg)", JSON.stringify({ ...base, verdaccio: undefined }), /partial set, missing verdaccio/],
+    ["an empty output (a lost leg)", JSON.stringify({ ...base, base: "" }), /partial set, missing base/],
+    ["nothing at all", "{}", /partial set/],
+    ["an unknown image", JSON.stringify({ ...base, cache_mirror: fake(9) }), /unknown image "cache_mirror"/],
+    ["the image name instead of the key", JSON.stringify({ ...base, "sdrr-base": fake(9) }), /unknown image "sdrr-base"/],
+    ["the same digest twice", JSON.stringify({ ...base, node: NEW["sdrr-base"] }), /same digest/],
+  ];
+  for (const [name, text, want] of cases) {
+    const r = parseDigests(text);
+    assert.ok(!r.ok && want.test(r.error), `${name}: ${r.ok ? "accepted" : r.error}`);
+  }
+});
+
+test("planBump: the digests already pinned are a no-op", async () => {
+  const r = await planBump(TEXTS, INPUTS, currentDigests());
+  assert.ok(r.ok, r.ok ? "" : r.error);
+  assert.equal(r.ok && r.value.changed, false);
+  assert.deepEqual(r.ok && r.value.texts, TEXTS, "nothing rewritten");
+});
+
+test("planBump: every pin location moves together, and the result passes CI's own checks", async () => {
+  const r = await planBump(TEXTS, INPUTS, NEW);
+  assert.ok(r.ok, r.ok ? "" : r.error);
+  if (!r.ok) return;
+  const { texts, rows } = r.value;
+  assert.equal(r.value.changed, true);
+  assert.deepEqual(rows.map((x) => x.image), [...PUBLISHED_IMAGES]);
+  const old = currentDigests();
+  for (const row of rows) assert.deepEqual([row.from, row.to], [old[row.image], NEW[row.image]]);
+  assert.deepEqual(currentDigests(texts), NEW, "flavors.json and catalog.ts");
+  const flavors = parseFlavorContract(texts.flavors);
+  assert.deepEqual(draftProblems(JSON.parse(texts.draft), { flavors, dockerfile: INPUTS.dockerfile }), [], "the draft agrees (config/rack-draft.test.ts)");
+  assert.deepEqual(checklistPins(texts.checklist), PUBLISHED_IMAGES.map((i) => `${i}@${NEW[i]}`).sort(), "the 6.3 cosign loop");
+  for (const i of PUBLISHED_IMAGES) {
+    assert.ok(texts.checklist.includes(`| \`${i}\` | \`${NEW[i]}\` |`), `6.3 table row for ${i}`);
+    for (const k of Object.keys(texts) as Array<keyof PinTexts>) assert.ok(!texts[k].includes(old[i]), `${i}'s old digest left in ${k}`);
+  }
+  assert.equal(texts.rack, TEXTS.rack, "rack.json is unpublished (version 0): untouched");
+  assert.equal(r.value.rack, null);
+  // Only the pins changed: same lines otherwise.
+  for (const k of ["flavors", "catalog", "draft", "checklist"] as const) {
+    const a = TEXTS[k].split("\n"), b = texts[k].split("\n");
+    assert.equal(a.length, b.length, k);
+    const diff = a.filter((l, n) => l !== b[n]);
+    assert.ok(diff.every((l) => /sha256:[0-9a-f]{64}/.test(l)), `${k}: only digest lines change: ${JSON.stringify(diff)}`);
+  }
+  // Idempotent: the same digests again are a no-op.
+  const again = await planBump(texts, INPUTS, NEW);
+  assert.ok(again.ok && !again.value.changed);
+});
+
+test("planBump: one new digest moves only that pin", async () => {
+  const digests = { ...currentDigests(), "sdrr-verdaccio": fake(7) };
+  const r = await planBump(TEXTS, INPUTS, digests);
+  assert.ok(r.ok && r.value.changed, r.ok ? "" : r.error);
+  if (!r.ok) return;
+  assert.deepEqual(r.value.rows.map((x) => x.image), ["sdrr-verdaccio"]);
+  assert.equal(r.value.texts.flavors, TEXTS.flavors);
+  assert.equal(r.value.texts.draft, TEXTS.draft);
+  assert.notEqual(r.value.texts.catalog, TEXTS.catalog);
+});
+
+test("planBump: closes the runner lag a watch-runner PR leaves, and refuses a runner change without new images", async () => {
+  // What images/update-runner.sh apply leaves: runnerVersion ahead of the pinned images.
+  const lagging = { ...TEXTS, flavors: TEXTS.flavors.replace('"runnerVersion": "2.338.2"', '"runnerVersion": "2.339.0"') };
+  assert.equal(parseFlavorContract(lagging.flavors).pinnedRunnerVersion, "2.338.2");
+  const r = await planBump(lagging, INPUTS, NEW);
+  assert.ok(r.ok && r.value.changed, r.ok ? "" : r.error);
+  if (!r.ok) return;
+  assert.deepEqual(r.value.runner, { from: "2.338.2", to: "2.339.0" });
+  assert.equal(parseFlavorContract(r.value.texts.flavors).pinnedRunnerVersion, "2.339.0");
+  assert.equal((JSON.parse(r.value.texts.draft) as { runner_version: string }).runner_version, "2.339.0");
+  assert.match(prBody(r.value, { runUrl: RUN_URL, sha: SHA }), /actions\/runner in the pinned images: 2\.338\.2 -> 2\.339\.0/);
+  // The same digests can't carry a new runner.
+  const same = await planBump(lagging, INPUTS, currentDigests());
+  assert.ok(!same.ok && /no digest changed/.test(same.error), same.ok ? "accepted" : same.error);
+});
+
+test("planBump: drifted or unexpected pin files are refused (negative cases)", async () => {
+  const cur = currentDigests();
+  const cases: Array<[string, Partial<PinTexts>, RegExp]> = [
+    ["the cosign loop doesn't name the pins", { checklist: TEXTS.checklist.replace(`sdrr-php@${cur["sdrr-php"]}`, `sdrr-php@${fake(5)}`) }, /cosign loop doesn't name the current pins/],
+    ["the draft disagrees", { draft: TEXTS.draft.replace(cur["sdrr-node"], fake(5)) }, /disagrees with images\/flavors\.json before the bump/],
+    ["an unpinned flavor", { flavors: TEXTS.flavors.replace(`"digest": "${cur["sdrr-php"]}"`, '"digest": null') }, /disagrees|no digest pinned/],
+    ["catalog.ts reshaped", { catalog: TEXTS.catalog.replace(`"sdrr-unbound": "${cur["sdrr-unbound"]}",`, `"sdrr-unbound": DIGEST_X,`) }, /expected shape/],
+    ["an extra mirror image pinned", { catalog: TEXTS.catalog.replace(`  "sdrr-unbound":`, `  "sdrr-cache-mirror": "${fake(6)}",\n  "sdrr-unbound":`) }, /aren't the ones the publish job builds/],
+    ["the table row missing", { checklist: TEXTS.checklist.replace(`| \`sdrr-base\` | \`${cur["sdrr-base"]}\` |`, "") }, /digest table: expected/],
+    ["broken flavors.json", { flavors: "{" }, /JSON|Unexpected|Expected/],
+  ];
+  for (const [name, over, want] of cases) {
+    const r = await planBump({ ...TEXTS, ...over }, INPUTS, NEW);
+    assert.ok(!r.ok && want.test(r.error), `${name}: ${r.ok ? "accepted" : r.error}`);
+  }
+});
+
+test("planBump: a published rack.json is re-published from the new draft (version + 1), and still equals it", async () => {
+  const wrangler = INPUTS.wrangler.replace(/"REPLACE_WITH_[A-Z0-9_]+"/g, '"123456"');
+  const pub = await publishRack({
+    brokerUrl: "https://rack-broker.saturday-drive.dev", draftText: TEXTS.draft, currentText: TEXTS.rack, flavorsText: TEXTS.flavors,
+    dockerfileText: INPUTS.dockerfile, wranglerText: wrangler,
+  });
+  assert.ok(pub.ok, pub.ok ? "" : pub.error);
+  if (!pub.ok) return;
+  const texts = { ...TEXTS, rack: pub.value.text };
+  const r = await planBump(texts, { ...INPUTS, wrangler }, NEW);
+  assert.ok(r.ok && r.value.changed, r.ok ? "" : r.error);
+  if (!r.ok) return;
+  assert.deepEqual(r.value.rack, { from: 1, to: 2 });
+  const rack = JSON.parse(r.value.texts.rack) as Record<string, unknown>;
+  assert.equal(rack.broker_url, "https://rack-broker.saturday-drive.dev");
+  assert.deepEqual(publishedProblems(rack, JSON.parse(r.value.texts.draft)), [], "config/rack.test.ts's rule: rack.json equals the draft");
+  const agent = await buildAgentConfig(r.value.texts.rack, { slots: 1, lan: { hosts: [], names: [] } });
+  assert.ok(agent.ok && agent.value.rack.version === 2);
+  assert.match(prBody(r.value, { runUrl: RUN_URL, sha: SHA }), /rack_config_version` 1 -> 2\. After merging, deploy the broker/);
+  // A published rack whose broker can't be re-published (placeholders back) is refused, not half-bumped.
+  const stuck = await planBump(texts, INPUTS, NEW);
+  assert.ok(!stuck.ok && /re-publishing config\/rack\.json: .*placeholders/.test(stuck.error), stuck.ok ? "accepted" : stuck.error);
+});
+
+test("prBody: old -> new per image, the run URL, and the cosign step before merging", async () => {
+  const r = await planBump(TEXTS, INPUTS, NEW);
+  assert.ok(r.ok);
+  if (!r.ok) return;
+  const body = prBody(r.value, { runUrl: RUN_URL, sha: SHA });
+  const old = currentDigests();
+  for (const i of PUBLISHED_IMAGES) assert.ok(body.includes(`| \`${i}\` | \`${old[i]}\` | \`${NEW[i]}\` |`), i);
+  assert.ok(body.includes(RUN_URL) && body.includes(SHA));
+  assert.match(body, /Before merging:\*\* run the `cosign verify` loop in docs\/MANUAL-CHECKLIST\.md step 6\.3/);
+  assert.match(body, /FAILED`: close this PR, don't merge/);
+  assert.match(body, /doesn't start on it by itself/);
+});
+
+/** A temp root with copies of every file the CLI reads or writes. */
+function tempRoot(): string {
+  const dir = mkdtempSync(join(tmpdir(), "sdrr-bump-"));
+  for (const p of [...Object.values(PIN_FILES), ...Object.values(INPUT_FILES)]) {
+    mkdirSync(dirname(join(dir, p)), { recursive: true });
+    cpSync(join(REPO, p), join(dir, p));
+  }
+  return dir;
+}
+
+test("CLI: writes every pin file and the PR body, prints changed; then no change", async () => {
+  const dir = tempRoot();
+  try {
+    writeFileSync(join(dir, "digests.json"), outputs(NEW));
+    const out: string[] = [], err: string[] = [];
+    const io = { out: (s: string) => { out.push(s); }, err: (s: string) => { err.push(s); } };
+    const args = ["digests", "--digests", join(dir, "digests.json"), "--run-url", RUN_URL, "--sha", SHA, "--body", join(dir, "body.md")];
+    assert.equal(await main(args, io, dir), 0, err.join(""));
+    assert.deepEqual(out, ["changed\n"]);
+    for (const k of ["flavors", "catalog", "draft", "checklist"] as const) assert.notEqual(readFileSync(join(dir, PIN_FILES[k]), "utf8"), TEXTS[k], k);
+    assert.equal(readFileSync(join(dir, PIN_FILES.rack), "utf8"), TEXTS.rack);
+    assert.match(readFileSync(join(dir, "body.md"), "utf8"), /cosign verify/);
+    out.length = 0;
+    assert.equal(await main(args, io, dir), 0);
+    assert.deepEqual(out, ["no change\n"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("CLI: a refusal writes nothing (exit 1); bad usage is exit 2 (negative cases)", async () => {
+  const dir = tempRoot();
+  try {
+    const io = { out: () => {}, err: () => {} };
+    const good = join(dir, "good.json"), partial = join(dir, "partial.json");
+    writeFileSync(good, outputs(NEW));
+    const { verdaccio: _v, ...rest } = JSON.parse(outputs(NEW)) as Record<string, string>;
+    writeFileSync(partial, JSON.stringify(rest));
+    const body = join(dir, "body.md");
+    const cases: Array<[string, string[]]> = [
+      ["partial set", ["--digests", partial, "--run-url", RUN_URL, "--sha", SHA]],
+      ["not a run URL", ["--digests", good, "--run-url", "https://evil.example/actions/runs/1", "--sha", SHA]],
+      ["markdown in the run URL", ["--digests", good, "--run-url", `${RUN_URL})[x](https://evil.example`, "--sha", SHA]],
+      ["not a SHA", ["--digests", good, "--run-url", RUN_URL, "--sha", "main"]],
+      ["missing digests file", ["--digests", join(dir, "nope.json"), "--run-url", RUN_URL, "--sha", SHA]],
+    ];
+    for (const [name, a] of cases) {
+      assert.equal(await main(["digests", ...a, "--body", body], io, dir), 1, name);
+      for (const [k, p] of Object.entries(PIN_FILES)) assert.equal(readFileSync(join(dir, p), "utf8"), TEXTS[k as keyof PinTexts], `${name}: ${p} untouched`);
+      assert.throws(() => readFileSync(body), `${name}: no body written`);
+    }
+    for (const a of [[], ["nope"], ["digests"], ["digests", "--digests", good], ["digests", "--digests", good, "--run-url", RUN_URL, "--sha", SHA, "--force", "x"], ["files", "x"]]) {
+      assert.equal(await main(a, io, dir), 2, JSON.stringify(a));
+    }
+    const out: string[] = [];
+    assert.equal(await main(["files"], { out: (s) => { out.push(s); }, err: () => {} }, dir), 0);
+    assert.deepEqual(out.join("").trim().split("\n"), Object.values(PIN_FILES));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("images.yml: the publish matrix builds exactly PUBLISHED_IMAGES, each leg sets its own output key, and pin-digests reads them all", () => {
+  const wf = read(".github/workflows/images.yml");
+  const matrix = [...wf.matchAll(/- \{ name: (sdrr-[a-z-]+), key: ([a-z_]+),/g)].map((m) => [m[1]!, m[2]!]);
+  assert.deepEqual(matrix.map(([n]) => n), [...PUBLISHED_IMAGES], "matrix order and names");
+  for (const [n, k] of matrix) assert.equal(k, outputKey(n!), `${n}'s output key`);
+  const publish = /\n {2}publish:\n([\s\S]*?)\n {2}[a-z-]+:\n/.exec(wf)?.[1] ?? "";
+  for (const i of PUBLISHED_IMAGES) {
+    const k = outputKey(i);
+    assert.ok(publish.includes(`      ${k}: \${{ steps.sign.outputs.${k} }}`), `publish outputs ${k}`);
+  }
+  assert.match(publish, /cosign sign --yes "\$\{IMAGE\}@\$\{DIGEST\}"\n\s+echo "\$\{KEY\}=\$\{DIGEST\}" >> "\$GITHUB_OUTPUT"/, "the output is set only after cosign sign succeeded");
+  assert.match(wf, /DIGESTS: \$\{\{ toJSON\(needs\.publish\.outputs\) \}\}/);
+});
+
+test("images/open-pin-pr.sh allows exactly PIN_FILES (the token job's own copy of the list)", () => {
+  const r = spawnSync("bash", [join(REPO, "images", "open-pin-pr.sh"), "--pin-files"], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.stdout.trim().split("\n"), Object.values(PIN_FILES));
+});
