@@ -18,7 +18,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, copyFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -173,21 +173,27 @@ test("publish: refuses while wrangler.toml has placeholders, or a draft that dri
 });
 
 test("publish CLI: writes nothing on a refusal (exit 1), usage is exit 2; on the committed tree it refuses (no broker yet)", () => {
-  const run = (...a: string[]) => spawnSync(process.execPath, [join(here, "publish-rack.ts"), ...a], { encoding: "utf8", cwd: REPO });
+  // --out to a scratch file: even if a refusal regressed, the real config/rack.json is never written.
+  const dir = mkdtempSync(join(tmpdir(), "sdrr-publish-cli-"));
+  const out = join(dir, "rack.json");
+  const run = (...a: string[]) => spawnSync(process.execPath, [join(here, "publish-rack.ts"), ...a, "--out", out], { encoding: "utf8", cwd: REPO });
   const before = read(FILES.rack);
-  for (const url of ["http://x.saturday-drive.dev", "https://127.0.0.1", "https://s5.local", "https://REPLACE_WITH_BROKER"]) {
-    const r = run("--broker-url", url);
-    assert.equal(r.status, 1, `${url}: ${r.stderr}`);
-    assert.match(r.stderr, /refused: .*Nothing was written/s);
-  }
-  // A good URL, but the committed wrangler.toml still has placeholders: refused too.
-  const r = run("--broker-url", URL_OK);
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /wrangler\.toml still has placeholders/);
-  assert.equal(run().status, 2);
-  assert.equal(run("--broker-url").status, 2);
-  assert.equal(run("--broker-url", URL_OK, "--frob").status, 2);
-  assert.equal(read(FILES.rack), before, "config/rack.json untouched");
+  try {
+    for (const url of ["http://x.saturday-drive.dev", "https://127.0.0.1", "https://s5.local", "https://REPLACE_WITH_BROKER"]) {
+      const r = run("--broker-url", url);
+      assert.equal(r.status, 1, `${url}: ${r.stderr}`);
+      assert.match(r.stderr, /refused: .*Nothing was written/s);
+    }
+    // A good URL, but the committed wrangler.toml still has placeholders: refused too.
+    const r = run("--broker-url", URL_OK);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /wrangler\.toml still has placeholders/);
+    assert.equal(run().status, 2);
+    assert.equal(run("--broker-url").status, 2);
+    assert.equal(run("--broker-url", URL_OK, "--frob").status, 2);
+    assert.ok(!existsSync(out), "nothing written");
+    assert.equal(read(FILES.rack), before, "config/rack.json untouched");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("publish CLI: on a deployable tree it writes version 1 and prints the hash both sides compute", async () => {
