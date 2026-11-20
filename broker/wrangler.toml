@@ -8,6 +8,12 @@ main = "src/index.ts"
 compatibility_date = "2026-08-01"   # must be ≤ what the pinned workerd in devDependencies supports (test/workerd.test.ts reads it)
 workers_dev = false
 
+# Refuse to deploy while any REPLACE_WITH_ placeholder below is left
+# (src/config-check.ts). wrangler runs this before it bundles; a non-zero exit
+# stops the deploy. The Worker also answers 503 not_configured at run time.
+[build]
+command = "node check-deploy.ts"
+
 # The watchdog, JIT reconcile, retention and end-of-life checks.
 [triggers]
 crons = ["*/5 * * * *"]
@@ -26,7 +32,7 @@ bucket_name = "sdrr-broker-logs"
 GITHUB_APP_ID = "REPLACE_WITH_APP_ID"
 GITHUB_INSTALLATION_ID = "REPLACE_WITH_INSTALLATION_ID"
 GITHUB_CLIENT_ID = "REPLACE_WITH_APP_CLIENT_ID"
-GITHUB_ORG_ID = "REPLACE_WITH_ORG_ID"          # `gh api /orgs/Saturday-Drive --jq .id`
+GITHUB_ORG_ID = "67600703"                     # `gh api /orgs/Saturday-Drive --jq .id` (public)
 CAPACITY_AUDIENCE = "sdrr-broker"               # pick-runner requests its OIDC token with this audience
 MAX_RACK_RUNNERS = "50"
 # Workflow restriction (optional) lives in config/runner-group.json (restricted_workflows), changed by reviewed PR.
