@@ -81,12 +81,13 @@ jobs:
       - name: E2E snapshots match their lock files
         run: bash wp/e2e/sync.sh verify
 
-      # The rack-unit.yml template for nf-workflows and its example caller
+      # The rack-unit.yml and rack-integration.yml templates for nf-workflows
+      # and their example caller
       # pass the WP-TESTING 2.2 rule checker (npm test runs its unit tests,
       # including one refused mutation per rule; this is the plain CLI run).
       - name: Rack workflow templates pass their checker (wp/workflows)
         run: |
-          node wp/workflows/check-rack-workflow.ts wp/workflows/rack-unit.yml
+          node wp/workflows/check-rack-workflow.ts wp/workflows/rack-unit.yml wp/workflows/rack-integration.yml
           node wp/workflows/check-rack-workflow.ts --caller wp/workflows/example-caller.yml
 
       - name: Shell syntax

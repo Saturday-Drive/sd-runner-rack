@@ -1,5 +1,6 @@
 /**
- * Checks a rack workflow (rack-unit.yml, docs/WP-TESTING.md 2.2) before it is
+ * Checks a rack workflow (rack-unit.yml or rack-integration.yml,
+ * docs/WP-TESTING.md 2.2) before it is
  * copied into nf-workflows, and the copy after. Refuses a file that breaks a
  * 2.2 rule it knows; prints one line per problem and exits 1. A guardrail for
  * review, not the boundary: CODEOWNERS review on nf-workflows and pick-runner's
@@ -17,19 +18,24 @@
  *     `id-token: write` (or nothing), every other (rack) job exactly
  *     `contents: read`, id-token named on its own;
  *   - exactly one pick job, on a hosted runner, using sd-runner-rack's
- *     pick-runner with `secrets-json: ${{ toJSON(secrets) }}`;
+ *     pick-runner with `secrets-json: ${{ toJSON(secrets) }}` and labels
+ *     exactly RACK_LABELS plus one flavor label from PROFILES. The flavor
+ *     picks the profile: img-php = rack-unit.yml (rack or hosted fallback),
+ *     img-wp = rack-integration.yml (rack only: no hosted lane);
  *   - every rack job: a plain `needs:` on pick, runs-on from pick's output,
- *     the exact event guard as its job-level `if:` (so no always(),
- *     !cancelled(), forks, pull_request_target), no job-level `uses:`, no
- *     `secrets:`, no `container:` / `services:`;
+ *     the profile's exact event guard as its job-level `if:` (so no
+ *     always(), !cancelled(), forks, pull_request_target), no job-level
+ *     `uses:`, no `secrets:`, no `container:` / `services:`; no step-level
+ *     `continue-on-error` or `shell:` (either could let a failed step pass);
  *   - expressions name only allowlisted contexts, case-insensitively: no
  *     `secrets` anywhere but that one input, no `vars`, no whole `github`
  *     (`toJSON(github)`, `github[…]`), `github.token` only in COMPOSER_AUTH;
  *     no `secrets: inherit`;
  *   - pick-runner pinned to exactly PICK_SHA, the pick job one step only;
  *     the rack job a literal timeout of at most 60 minutes, no job defaults;
- *   - a rack job uses only RACK_JOB_ACTIONS (checkout, setup-php, cache
- *     restore and save), written exactly; cache actions are recognised on
+ *   - a rack job uses only its profile's actions (RACK_JOB_ACTIONS:
+ *     checkout, setup-php, cache restore and save; img-wp the same without
+ *     setup-php), written exactly; cache actions are recognised on
  *     the normalised name, so another case or path form gets the cache rules;
  *   - every `uses:` pinned to a full 40-char SHA (docker:// by digest), no
  *     local `./` action (it resolves against the caller's checkout);
@@ -45,9 +51,15 @@
  *     another parent of HOME and COMPOSER_HOME, vendor/ or node_modules), no restore-keys, keys
  *     with runner.os, matrix.php and hashFiles(); a save step's if: starts
  *     with SAVE_GUARD (a push to the default branch) and adds only `&&`
- *     conditions, so a pull_request job never saves.
+ *     conditions, so a pull_request job never saves;
+ *   - img-wp only (WP-TESTING 2.5): exactly one step runs wp-test-setup, with
+ *     no step if:, its body starting `set -euo pipefail`, never `set +e`,
+ *     `|| true`, `|| :` or a trap; wp-test-setup only as
+ *     `eval "$(wp-test-setup …)"` (or a `command -v` check), then the
+ *     exported WP_TESTS_DIR checked, then the test command, in that step.
  *
  * For a calling workflow (`callerProblems`): a job that calls rack-unit.yml
+ * or rack-integration.yml
  * passes no `secrets:` (above all not `inherit`), no token, variable or
  * secret in `with:` (only inputs/matrix expressions), calls it from nf-workflows
  * at `@main` (the ref the runner group is restricted to), and grants only
@@ -358,6 +370,67 @@ const CACHE_ACTION = /^actions\/cache(\/|$)/;
  * a third-party cache action would escape the cache rules below.
  */
 export const RACK_JOB_ACTIONS = new Set(["actions/checkout", "shivammathur/setup-php", "actions/cache/restore", "actions/cache/save"]);
+
+/** The labels every pick job asks for, before its one flavor label. */
+export const RACK_LABELS = ["self-hosted", "sd-rack", "linux", "x64"];
+/** What a rack workflow's flavor changes about its rack jobs. */
+type Profile = {
+  /** Which template this is, for messages. */
+  workflow: string;
+  /** The job-level if: of every rack job, given the pick job's name. */
+  jobIf: (pick: string) => string;
+  /** The actions a rack job may use, written exactly. */
+  actions: Set<string>;
+  /** The job runs WordPress's tests through wp-test-setup (the wp flavor). */
+  wpSetup: boolean;
+};
+/**
+ * The flavors a rack workflow may ask pick-runner for. img-php: rack-unit.yml,
+ * on the rack or its hosted fallback (setup-php). img-wp: rack-integration.yml,
+ * on the rack only: its rack job also requires pick's source to be 'rack', so
+ * a hosted pick skips it, and setup-php (hosted-only) isn't allowed.
+ */
+export const PROFILES: Record<string, Profile> = {
+  "img-php": { workflow: "rack-unit.yml", jobIf: () => EVENT_GUARD, actions: RACK_JOB_ACTIONS, wpSetup: false },
+  "img-wp": {
+    workflow: "rack-integration.yml",
+    jobIf: (pick) => `(${EVENT_GUARD}) && needs.${pick}.outputs.source == 'rack'`,
+    actions: new Set([...RACK_JOB_ACTIONS].filter((a) => a !== "shivammathur/setup-php")),
+    wpSetup: true,
+  },
+};
+/**
+ * The one way a rack job may run wp-test-setup: on failure its output ends
+ * with `false`, so the eval fails too. No (, ), |, ;, &, ` or redirection
+ * on the line, so nothing can swallow that failure or run beside it.
+ */
+const WP_SETUP_EVAL = /^eval "\$\(wp-test-setup [^()|;&`<>]*\)"$/;
+/** The one other line that may name it: a presence check that fails the step. */
+const WP_SETUP_PROBE = /^command -v wp-test-setup >\/dev\/null \|\| \{ echo "[^"]*"; exit 1; \}$/;
+
+/** Problems with the wp-test-setup step of a wp-flavor rack job ([] = fine). */
+function wpSetupProblems(jobName: string, steps: Yaml[]): string[] {
+  const p: string[] = [];
+  const code = (run: string) => run.split("\n").map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"));
+  const setupSteps = steps.map((s, i) => [s, i] as const).filter(([s]) => isMap(s) && /wp-test-setup/.test(str(s["run"]) ?? ""));
+  if (setupSteps.length !== 1) return [`job ${jobName}: exactly one step must run wp-test-setup and the tests (found ${setupSteps.length})`];
+  const [s, i] = setupSteps[0]! as [YMap, number];
+  const where = `job ${jobName} step ${i + 1}`;
+  const lines = code(str(s["run"])!);
+  if (s["if"] !== undefined) p.push(`${where}: the wp-test-setup step has an if: (it must always run)`);
+  if (lines[0] !== "set -euo pipefail") p.push(`${where}: the wp-test-setup step must start with set -euo pipefail`);
+  if (/\bset\s+\+[a-z]*[eo]|\|\|\s*(true|:)(\s|;|$)|\btrap\b/m.test(lines.join("\n"))) p.push(`${where}: the wp-test-setup step turns off or swallows failures (set +e/+o, || true, || :, trap)`);
+  const evalAt = lines.findIndex((l) => WP_SETUP_EVAL.test(l));
+  for (const l of lines) {
+    if (/wp-test-setup/.test(l) && !WP_SETUP_EVAL.test(l) && !WP_SETUP_PROBE.test(l)) p.push(`${where}: wp-test-setup only as eval "$(wp-test-setup …)" (its output ends with false on failure), got: ${l.slice(0, 80)}`);
+  }
+  if (evalAt < 0) p.push(`${where}: no eval "$(wp-test-setup …)" line`);
+  const checkAt = evalAt < 0 ? -1 : lines.findIndex((l, j) => j > evalAt && /WP_TESTS_DIR/.test(l) && /exit 1/.test(l));
+  const testAt = lines.findIndex((l) => l === 'bash -c "$TEST_COMMAND"');
+  if (evalAt >= 0 && checkAt < 0) p.push(`${where}: after the eval, check the exported WP_TESTS_DIR (and exit 1 without it)`);
+  if (testAt < 0 || testAt < evalAt || testAt < checkAt) p.push(`${where}: the test command (bash -c "$TEST_COMMAND") must run in this step, after wp-test-setup and its checks`);
+  return p;
+}
 /**
  * The one Composer cache dir a rack workflow may use. A fixed name under
  * /tmp: never /tmp itself or another parent of HOME (/tmp/home) and
@@ -473,6 +546,19 @@ function cacheStepProblems(s: YMap, uses: string, where: string, cacheDir: strin
 
 // ---------------------------------------------------------------- the rack workflow
 
+/** The profile a pick job's labels ask for, or null unless they are exactly RACK_LABELS + one PROFILES flavor. */
+function pickProfile(job: Yaml): Profile | null {
+  if (!isMap(job)) return null;
+  const step = list(job["steps"]).find((s) => isMap(s) && (str(s["uses"]) ?? "").startsWith(`${PICK_ACTION}@`));
+  const raw = isMap(step) && isMap(step["with"]) ? str(step["with"]["labels"]) : null;
+  let labels: unknown;
+  try { labels = JSON.parse(raw ?? ""); } catch { return null; }
+  if (!Array.isArray(labels) || labels.length !== RACK_LABELS.length + 1) return null;
+  if (!RACK_LABELS.every((l, i) => labels[i] === l)) return null;
+  const flavor = labels[RACK_LABELS.length];
+  return typeof flavor === "string" && Object.hasOwn(PROFILES, flavor) ? PROFILES[flavor]! : null;
+}
+
 /** Every 2.2 rule the reusable rack workflow breaks ([] = compliant). */
 export function rackWorkflowProblems(text: string): string[] {
   let doc: Yaml;
@@ -505,6 +591,7 @@ export function rackWorkflowProblems(text: string): string[] {
   const pickJobs = jobs.filter(([, j]) => isMap(j) && list(j["steps"]).some((s) => isMap(s) && (str(s["uses"]) ?? "").startsWith(`${PICK_ACTION}@`)));
   if (pickJobs.length !== 1) p.push(`expected exactly one pick job using ${PICK_ACTION}, found ${pickJobs.length}`);
   const pickName = pickJobs.length === 1 ? pickJobs[0]![0] : null;
+  const profile = pickName === null ? null : pickProfile(pickJobs[0]![1]);
 
   // Every context an expression names (an allowlist, case-insensitive): the
   // secrets context only in the pick step's secrets-json, the token only in
@@ -542,6 +629,7 @@ export function rackWorkflowProblems(text: string): string[] {
         if (isMap(s) && (str(s["uses"]) ?? "").startsWith(`${PICK_ACTION}@`)) {
           if (str(s["uses"]) !== `${PICK_ACTION}@${PICK_SHA}`) p.push(`job ${name} (pick): pick-runner must be pinned to ${PICK_SHA} (the reviewed commit with the secrets guard)`);
           const w = isMap(s["with"]) ? s["with"] : {};
+          if (profile === null) p.push(`job ${name} (pick): labels must be exactly ${JSON.stringify(RACK_LABELS)} plus one of ${Object.keys(PROFILES).join(", ")}`);
           if (str(w["secrets-json"])?.trim() !== "${{ toJSON(secrets) }}") p.push(`job ${name} (pick): secrets-json must be exactly \${{ toJSON(secrets) }}`);
         }
       }
@@ -558,13 +646,20 @@ export function rackWorkflowProblems(text: string): string[] {
       else {
         const e = normExpr(cond);
         if (/\b(always|cancelled|failure|success)\s*\(/.test(e)) p.push(`job ${name}: if: uses a status function (always()/!cancelled()/…): a failed pick must stop the rack job`);
-        if (e !== EVENT_GUARD) p.push(`job ${name}: if: must be exactly the event guard: ${EVENT_GUARD}`);
+        const want = profile && pickName !== null ? profile.jobIf(pickName) : EVENT_GUARD;
+        if (e !== want) p.push(`job ${name}: if: must be exactly the event guard${profile?.wpSetup ? " (rack only)" : ""}: ${want}`);
       }
       if (job["container"] !== undefined || job["services"] !== undefined) p.push(`job ${name}: container:/services: need Docker, not supported on the rack`);
       if (job["continue-on-error"] !== undefined) p.push(`job ${name}: continue-on-error hides a failed rack job`);
       if (job["defaults"] !== undefined) p.push(`job ${name}: job-level defaults: not allowed (they change every step unseen)`);
       const minutes = str(job["timeout-minutes"]);
       if (minutes === null || !/^[1-9]\d*$/.test(minutes) || Number(minutes) > MAX_RACK_MINUTES) p.push(`job ${name}: timeout-minutes must be a literal 1-${MAX_RACK_MINUTES} (a rack job holds a team machine)`);
+      list(job["steps"]).forEach((s, i) => {
+        if (!isMap(s)) return;
+        if (s["continue-on-error"] !== undefined) p.push(`job ${name} step ${i + 1}: continue-on-error lets a failed step pass`);
+        if (s["shell"] !== undefined) p.push(`job ${name} step ${i + 1}: shell: changes how failures stop a step (only the default bash -e)`);
+      });
+      if (profile?.wpSetup) p.push(...wpSetupProblems(name, list(job["steps"])));
     }
 
     // The composer install step's COMPOSER_CACHE_DIR: the one path a cache
@@ -584,7 +679,8 @@ export function rackWorkflowProblems(text: string): string[] {
       if (uses !== null && !isPick && !uses.startsWith("./")) {
         const at = uses.lastIndexOf("@");
         const written = at < 0 ? uses : uses.slice(0, at);
-        if (!RACK_JOB_ACTIONS.has(written)) p.push(`${where}: uses ${written}: a rack job may use only ${[...RACK_JOB_ACTIONS].join(", ")}, written exactly`);
+        const allowed = profile?.actions ?? RACK_JOB_ACTIONS;
+        if (!allowed.has(written)) p.push(`${where}: uses ${written}: a rack job may use only ${[...allowed].join(", ")}, written exactly${profile ? ` (${profile.workflow})` : ""}`);
       }
       if (uses !== null) {
         p.push(...usesProblems(uses, where));
@@ -614,9 +710,11 @@ export function rackWorkflowProblems(text: string): string[] {
 
 /** The workflow ref callers use: the one the runner group is restricted to. */
 const CALLER_WITH_ROOTS = new Set(["inputs", "matrix", "true", "false", "null"]);
-export const RACK_WORKFLOW_REF ="Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@main";
+export const RACK_WORKFLOW_REF = "Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@main";
+/** Every rack workflow a caller may call, each at nf-workflows @main: the refs the runner group is restricted to. */
+export const RACK_WORKFLOW_REFS = [RACK_WORKFLOW_REF, "Saturday-Drive/nf-workflows/.github/workflows/rack-integration.yml@main"];
 
-/** Problems in a repo's workflow that calls rack-unit.yml ([] = compliant). */
+/** Problems in a repo's workflow that calls rack-unit.yml or rack-integration.yml ([] = compliant). */
 export function callerProblems(text: string): string[] {
   let doc: Yaml;
   try { doc = parseYaml(text); } catch (e) { return [`not parsed (refused): ${(e as Error).message}`]; }
@@ -628,9 +726,9 @@ export function callerProblems(text: string): string[] {
   for (const [name, job] of entries(doc["jobs"])) {
     if (!isMap(job)) continue;
     const uses = str(job["uses"]);
-    if (uses !== null && /\/rack-unit\.ya?ml@/.test(uses)) {
+    if (uses !== null && /\/rack-(unit|integration)\.ya?ml@/i.test(uses)) {
       rackCalls++;
-      if (uses !== RACK_WORKFLOW_REF) p.push(`job ${name}: calls ${uses}; use exactly ${RACK_WORKFLOW_REF} (the runner group's restricted ref)`);
+      if (!RACK_WORKFLOW_REFS.includes(uses)) p.push(`job ${name}: calls ${uses}; use exactly one of ${RACK_WORKFLOW_REFS.join(", ")} (the runner group's restricted refs)`);
       if (job["secrets"] !== undefined) p.push(`job ${name}: passes secrets to the rack workflow (secrets: ${String(str(job["secrets"]) ?? "…")}); pass none`);
       // with: values reach the rack job's env: only inputs/matrix expressions,
       // so no token, variable or secret rides along. Other keys (if:, name:)
@@ -651,7 +749,7 @@ export function callerProblems(text: string): string[] {
       if (runsOn.length > 0 && runsOn.every((l) => /^(ubuntu|windows|macos)-[a-z0-9.-]+$/.test(l))) hosted++;
     }
   }
-  if (rackCalls === 0) p.push("no job calls rack-unit.yml");
+  if (rackCalls === 0) p.push("no job calls rack-unit.yml or rack-integration.yml");
   if (hosted === 0) p.push("no hosted-only job (the required check must never be one that can run on the rack)");
   return p;
 }

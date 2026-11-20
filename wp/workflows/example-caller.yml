@@ -1,18 +1,28 @@
 # Example: a plugin repo's .github/workflows/unit.yml with both lanes
-# (docs/WP-TESTING.md 2.1). A TEMPLATE for review; checked by
+# (docs/WP-TESTING.md 2.1), plus the advisory rack lane for WordPress
+# integration tests (2.5). A TEMPLATE for review; checked by
 #   node wp/workflows/check-rack-workflow.ts --caller wp/workflows/example-caller.yml
 #
 #   rack:   advisory. Calls nf-workflows' rack-unit.yml on the rack (or its
 #           hosted fallback). NEVER a required status check, and never given
 #           `secrets:` (no `secrets: inherit`): its pick job fails the run on
 #           purpose if any secret arrives.
+#   rack-integration: advisory. Calls nf-workflows' rack-integration.yml
+#           (WP_UnitTestCase on the img-wp flavor). Rack only: when no
+#           img-wp runner is idle (and always until the wp flavor's digest
+#           is pinned) its job is skipped, not moved to hosted. Same rules:
+#           never required, never given secrets.
 #   hosted: required. One PHP version with coverage, on a GitHub-hosted
 #           runner only, as today. This is the check branch protection
-#           requires; its name differs from every rack check.
+#           requires; its name differs from every rack check. A repo with
+#           integration tests keeps its own hosted integration job (as today,
+#           whatever it uses to install WordPress there) as the required check
+#           for those; it is not shown here.
 #
-# The rack call uses @main, not a SHA: the runner group is restricted to the
-# exact ref Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@refs/heads/main,
-# and nf-workflows' branch protection plus CODEOWNERS guard that branch.
+# The rack calls use @main, not a SHA: the runner group is restricted to the
+# exact refs Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@refs/heads/main
+# and .../rack-integration.yml@refs/heads/main, and nf-workflows' branch
+# protection plus CODEOWNERS guard that branch.
 
 name: unit
 
@@ -38,6 +48,20 @@ jobs:
       php-versions: '["8.0","8.1","8.2","8.3","8.4","8.5"]'
       test-command: vendor/bin/phpunit
       # secrets: never here
+
+  rack-integration:
+    name: rack integration (advisory)
+    uses: Saturday-Drive/nf-workflows/.github/workflows/rack-integration.yml@main
+    # The same two grants as above, for the same reasons.
+    permissions:
+      contents: read
+      id-token: write
+      # integration
+    with:
+      php-versions: '["8.1","8.4"]'
+      wp-versions: '["latest","previous","minimum"]'
+      multisite: "[false,true]"
+      # secrets: never here (rack-integration)
 
   hosted-php:
     name: hosted PHPUnit 8.3 (required)

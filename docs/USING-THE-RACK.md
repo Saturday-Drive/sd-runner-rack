@@ -22,7 +22,7 @@ A repo's workflows decide what runs on teammates' machines, so the repo must fol
   ```
 - [ ] **No `pull_request_target` or `workflow_run` workflow checks out PR code** on any runner.
 - [ ] The jobs meant for the rack follow section 3 below: no secrets, no `id-token: write`, no deploys.
-- [ ] A WordPress repo that calls nf-workflows' `rack-unit.yml` passes it no `secrets:` (never `secrets: inherit`), calls it at `@main`, and keeps a hosted-only job as its required check: `node wp/workflows/check-rack-workflow.ts --caller <its workflow>` checks these (a guardrail; the review is still needed) ([`wp/workflows/`](../wp/workflows/README.md)).
+- [ ] A WordPress repo that calls nf-workflows' `rack-unit.yml` or `rack-integration.yml` passes it no `secrets:` (never `secrets: inherit`), calls it at `@main`, and keeps a hosted-only job as its required check: `node wp/workflows/check-rack-workflow.ts --caller <its workflow>` checks these (a guardrail; the review is still needed) ([`wp/workflows/`](../wp/workflows/README.md)).
 - [ ] Recommended: CodeQL (which includes Actions workflow checks) and OpenSSF Scorecard are enabled.
 
 ## 2. Target the rack
@@ -61,6 +61,20 @@ Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, 
   - run: vendor/bin/phpunit             # your bootstrap reads getenv('WP_TESTS_DIR')
   ```
   In one shell instead: `eval "$(wp-test-setup latest)"`. Add `--multisite` for a multisite run. Never run `install-wp-tests.sh` on the rack. Details: [WP-TESTING.md](WP-TESTING.md#25-e2e-and-wordpress-integration-tests).
+
+  **A WordPress repo in the org calls the reusable workflow instead** of writing these steps: nf-workflows' `rack-integration.yml` (template [`wp/workflows/rack-integration.yml`](../wp/workflows/rack-integration.yml), *tested against fakes, not yet copied to nf-workflows*), at `@main`, with no `secrets:`, granting `contents: read` and `id-token: write`:
+  ```yaml
+  rack-integration:
+    uses: Saturday-Drive/nf-workflows/.github/workflows/rack-integration.yml@main
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      php-versions: '["8.1","8.4"]'
+      wp-versions: '["latest","minimum"]'   # or an exact baked version; an unbaked one fails
+      multisite: "[false,true]"
+  ```
+  It runs only on the rack: with no idle `img-wp` runner (and always until the wp flavor's digest is pinned) its jobs are skipped, so keep your hosted integration job as the required check. Details: [`wp/workflows/README.md`](../wp/workflows/README.md#rack-integrationyml-what-a-caller-must-know).
 - **Caching works with no extra setup:** npm, Maven/Gradle, PyPI and apt use local mirrors automatically. `actions/cache`, `setup-node` and `setup-gradle` caches are served from local disk when GitHub authorizes them. Use **lockfile-based cache keys**, and **save caches only from `main`** (pattern below), so uploads over home internet stay rare. Details: [CACHING.md](CACHING.md).
 
 ### Cache pattern: restore everywhere, save only on main
