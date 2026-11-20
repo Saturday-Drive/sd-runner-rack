@@ -133,6 +133,62 @@ expect_fail "wpcli: short sha" "64 hex" bash "$SCRIPT" wpcli "$WV" abc "$T/relea
 expect_fail "wpcli: plain http refused" "refusing non-HTTPS" \
 	env SDRR_WPCLI_DIST="http://wp.example" bash "$SCRIPT" wpcli "$WV" "$WSUM" "$T/release.asc" "$T/release.fpr" "$T/o"
 
+# --- a fake GitHub CLI release laid out like github.com/cli/cli/releases/download/v<v>/
+GV=9.9.9
+mk_gh() { # [extra member] -> prints the amd64 tarball's sha256
+	local dist="$T/ghdist" stage="$T/ghstage" top="gh_${GV}_linux_amd64"
+	rm -rf "$dist" "$stage"; mkdir -p "$dist/v$GV" "$stage/$top/bin" "$stage/$top/share"
+	printf '#!/bin/sh\necho "gh version %s (fake)"\n' "$GV" > "$stage/$top/bin/gh"; chmod 755 "$stage/$top/bin/gh"
+	printf 'not installed\n' > "$stage/$top/share/extra"
+	tar -czf "$dist/v$GV/$top.tar.gz" -C "$stage" "$top"
+	local sum; sum="$(sha256sum "$dist/v$GV/$top.tar.gz" | awk '{print $1}')"
+	printf '%s  gh_%s_linux_386.tar.gz\n%s  %s.tar.gz\n%s  gh_%s_linux_arm64.tar.gz\n' \
+		"$(printf 'a%.0s' {1..64})" "$GV" "$sum" "$top" "$(printf 'b%.0s' {1..64})" "$GV" > "$dist/v$GV/gh_${GV}_checksums.txt"
+	echo "$sum"
+}
+gh_run() { SDRR_GH_DIST="file://$T/ghdist" bash "$SCRIPT" gh "$GV" amd64 "$1" "$T/out-gh/gh"; }
+GSUM="$(mk_gh)"
+rm -rf "$T/out-gh"
+expect_ok   "gh: good release" gh_run "$GSUM"
+[ -x "$T/out-gh/gh" ] && [ "$("$T/out-gh/gh")" = "gh version $GV (fake)" ] && ok || bad "gh: binary not installed executable"
+[ "$(ls "$T/out-gh")" = gh ] && ok || bad "gh: installed more than bin/gh: $(ls "$T/out-gh")"
+# Tarball swapped after the checksums file was published.
+GSUM="$(mk_gh)"
+printf 'evil' > "$T/ghdist/v$GV/gh_${GV}_linux_amd64.tar.gz"
+expect_fail "gh: tarball swapped" "sha256 mismatch" gh_run "$GSUM"
+# The Dockerfile pin disagrees with the published list (and with the tarball).
+GSUM="$(mk_gh)"
+expect_fail "gh: pin != published list" "doesn't match the published" gh_run "$(printf 'c%.0s' {1..64})"
+# The published list names the file twice, or not at all.
+GSUM="$(mk_gh)"
+grep "linux_amd64" "$T/ghdist/v$GV/gh_${GV}_checksums.txt" > "$T/gh-dup"
+cat "$T/gh-dup" >> "$T/ghdist/v$GV/gh_${GV}_checksums.txt"
+expect_fail "gh: listed twice" "not listed exactly once" gh_run "$GSUM"
+GSUM="$(mk_gh)"
+sed -i '/linux_amd64/d' "$T/ghdist/v$GV/gh_${GV}_checksums.txt"
+expect_fail "gh: not listed" "not listed exactly once" gh_run "$GSUM"
+rm "$T/ghdist/v$GV/gh_${GV}_checksums.txt"
+expect_fail "gh: no checksums file" "" gh_run "$GSUM"
+# A tarball (honestly pinned) without bin/gh, or with bin/gh as a symlink.
+rm -rf "$T/ghdist" "$T/ghstage"; mkdir -p "$T/ghdist/v$GV" "$T/ghstage/gh_${GV}_linux_amd64/bin"
+ln -s /bin/sh "$T/ghstage/gh_${GV}_linux_amd64/bin/gh"
+tar -czf "$T/ghdist/v$GV/gh_${GV}_linux_amd64.tar.gz" -C "$T/ghstage" "gh_${GV}_linux_amd64"
+LSUM="$(sha256sum "$T/ghdist/v$GV/gh_${GV}_linux_amd64.tar.gz" | awk '{print $1}')"
+printf '%s  gh_%s_linux_amd64.tar.gz\n' "$LSUM" "$GV" > "$T/ghdist/v$GV/gh_${GV}_checksums.txt"
+expect_fail "gh: bin/gh is a symlink" "not a regular file" gh_run "$LSUM"
+rm -rf "$T/ghstage"; mkdir -p "$T/ghstage/gh_${GV}_linux_amd64/share"; : > "$T/ghstage/gh_${GV}_linux_amd64/share/x"
+tar -czf "$T/ghdist/v$GV/gh_${GV}_linux_amd64.tar.gz" -C "$T/ghstage" "gh_${GV}_linux_amd64"
+LSUM="$(sha256sum "$T/ghdist/v$GV/gh_${GV}_linux_amd64.tar.gz" | awk '{print $1}')"
+printf '%s  gh_%s_linux_amd64.tar.gz\n' "$LSUM" "$GV" > "$T/ghdist/v$GV/gh_${GV}_checksums.txt"
+expect_fail "gh: no bin/gh in the tarball" "has no gh_${GV}_linux_amd64/bin/gh" gh_run "$LSUM"
+# Input validation and transport.
+expect_fail "gh: bad version" "bad gh version" bash "$SCRIPT" gh "v$GV" amd64 "$GSUM" "$T/o"
+expect_fail "gh: bad arch" "bad gh arch" bash "$SCRIPT" gh "$GV" x64 "$GSUM" "$T/o"
+expect_fail "gh: short sha" "64 hex" bash "$SCRIPT" gh "$GV" amd64 abc "$T/o"
+expect_fail "gh: plain http refused" "refusing non-HTTPS" \
+	env SDRR_GH_DIST="http://gh.example" bash "$SCRIPT" gh "$GV" amd64 "$GSUM" "$T/o"
+expect_fail "gh: usage" "usage" bash "$SCRIPT" gh "$GV" amd64
+
 # --- apt keys: only the exact pinned key becomes a keyring.
 akey() { bash "$SCRIPT" aptkey "$1" "$2" "$T/apt/out.gpg"; }
 rm -rf "$T/apt"

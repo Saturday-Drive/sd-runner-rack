@@ -26,6 +26,10 @@
 #     Forks, pull_request_target and workflow_run never reach the rack.
 #   - Checkout keeps no credentials. The job's own GITHUB_TOKEN reaches
 #     Composer through COMPOSER_AUTH on the composer install step only.
+#   - Caches: only Composer's download cache, through actions/cache/restore
+#     and actions/cache/save (never the combined actions/cache, which saves on
+#     every event). No restore-keys. The save step runs only on a push to the
+#     default branch, so a PR never uploads (CACHING C1, "What stays cold").
 #   - No coverage, no Codecov, no private packages, every uses: pinned to a
 #     full commit SHA. No `${{ }}` inside a run: body: values go through env.
 #
@@ -156,18 +160,50 @@ jobs:
           php -v
           composer --version
 
+      # Composer's download cache (zipballs; never vendor/, never COMPOSER_HOME,
+      # which can hold an auth.json), through GitHub's own cache API, so GitHub
+      # decides what this job may read (CACHING C1; WP-TESTING 2.4.3). One
+      # fixed path on both lanes: actions/cache versions an entry by its path
+      # strings, so the same string lets rack and hosted runs share entries.
+      # Keyed by OS, PHP version and composer.lock; no restore-keys, so an
+      # entry from another PHP version or lockfile is never restored. Restored
+      # on every event; saved below only on pushes to the default branch.
+      # Composer zipballs from GitHub usually have no checksum in composer.lock,
+      # so an entry is trusted on GitHub's cache scoping (PRs can't write what
+      # the default branch reads), not on a hash.
+      - name: Restore the Composer download cache
+        id: composer-cache
+        if: hashFiles(format('{0}/composer.lock', inputs.working-directory)) != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/sdrr-composer-cache
+          key: composer-${{ runner.os }}-php${{ matrix.php }}-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory)) }}
+
       # The only step that sees a token: the job's own GITHUB_TOKEN (read-only,
       # this repo, ends with the job), so GitHub's anonymous API rate limit
       # from a home IP doesn't break dist downloads. Never job-wide, never
       # `composer config -g github-oauth` (that writes it under COMPOSER_HOME).
+      # COMPOSER_CACHE_DIR is the restored path above (on the rack /tmp is the
+      # job's own fresh scratch volume).
       - name: composer install
         working-directory: ${{ inputs.working-directory }}
         env:
           COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
+          COMPOSER_CACHE_DIR: /tmp/sdrr-composer-cache
           COMPOSER_FLAGS: ${{ inputs.composer-flags }}
         run: |
           read -ra flags <<< "$COMPOSER_FLAGS"
           composer install --prefer-dist --no-interaction --no-progress "${flags[@]}"
+
+      # Only a push to the default branch saves (CACHING "What stays cold":
+      # PR jobs restore but never upload), and only when the exact key wasn't
+      # already there. The checker refuses a save step without this guard.
+      - name: Save the Composer download cache (default-branch pushes only)
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.composer-cache.outputs.cache-hit != 'true' && steps.composer-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/sdrr-composer-cache
+          key: ${{ steps.composer-cache.outputs.cache-primary-key }}
 
       - name: Tests (no coverage)
         working-directory: ${{ inputs.working-directory }}

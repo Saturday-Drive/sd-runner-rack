@@ -14,7 +14,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { callerProblems, EVENT_GUARD, expressionProblems, parseYaml, rackWorkflowProblems } from "./check-rack-workflow.ts";
+import { callerProblems, EVENT_GUARD, expressionProblems, parseYaml, rackWorkflowProblems, SAVE_GUARD } from "./check-rack-workflow.ts";
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const TEMPLATE = readFileSync(join(DIR, "rack-unit.yml"), "utf8");
@@ -150,6 +150,64 @@ test("negative cases: review bypasses (escapes, case, whole contexts) are refuse
     ["secrets in an if: without ${{ }}, capitalised", mutate(TEMPLATE, "        if: needs.pick.outputs.source == 'rack'", "        if: needs.pick.outputs.source == 'rack' && SECRETS.X != ''"), /references the secrets context/],
   ];
   for (const [why, text, want] of cases) refused(text, want, why);
+});
+
+// The Composer cache (WP-TESTING 2.4.3, CACHING C1): restore on every event,
+// save only on a push to the default branch, only the Composer download cache.
+const SAVE_IF = "        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.composer-cache.outputs.cache-hit != 'true' && steps.composer-cache.outputs.cache-primary-key != ''\n";
+const RESTORE_KEY = "          key: composer-${{ runner.os }}-php${{ matrix.php }}-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory)) }}\n";
+
+test("the template's Composer cache: split restore/save, one fixed path, per PHP version, saved only on default-branch pushes", () => {
+  const doc = parseYaml(TEMPLATE) as Record<string, any>;
+  const steps: Array<Record<string, any>> = doc["jobs"].unit.steps;
+  const at = (re: RegExp) => steps.findIndex((s) => re.test(s["uses"] ?? ""));
+  const restore = at(/^actions\/cache\/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9$/);
+  const save = at(/^actions\/cache\/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9$/);
+  const install = steps.findIndex((s) => /composer install/.test(s["run"] ?? ""));
+  assert.ok(restore >= 0 && restore < install && install < save, "restore, then composer install, then save");
+  assert.equal(steps.filter((s) => /^actions\/cache/.test(s["uses"] ?? "")).length, 2);
+  const dir = steps[install]!["env"]["COMPOSER_CACHE_DIR"];
+  assert.equal(dir, "/tmp/sdrr-composer-cache");
+  assert.equal(steps[restore]!["with"]["path"], dir);
+  assert.equal(steps[save]!["with"]["path"], dir);
+  assert.equal(steps[restore]!["with"]["restore-keys"], undefined);
+  assert.equal(steps[save]!["with"]["key"], "${{ steps.composer-cache.outputs.cache-primary-key }}");
+  assert.equal(steps[restore]!["id"], "composer-cache");
+  assert.ok(String(steps[save]!["if"]).startsWith(SAVE_GUARD + " && "));
+  // Neither cache path is vendor/, COMPOSER_HOME (/tmp/home/.composer in the image) or a home.
+  for (const s of [steps[restore]!, steps[save]!]) assert.doesNotMatch(s["with"]["path"], /vendor|COMPOSER_HOME|\.composer|\/home/);
+});
+
+test("negative cases: cache steps that could poison or leak are refused", () => {
+  const cases: Array<[string, string, RegExp]> = [
+    // A pull_request job must never save.
+    ["save on pull_request", mutate(TEMPLATE, SAVE_IF, "        if: github.event_name == 'pull_request'\n"), /a cache save must run only on a push to the default branch, never on pull_request/],
+    ["save with no if:", mutate(TEMPLATE, SAVE_IF, ""), /a cache save must run only on a push to the default branch/],
+    ["save on any push (no default-branch check)", mutate(TEMPLATE, SAVE_IF, "        if: github.event_name == 'push'\n"), /a cache save must run only on a push/],
+    ["save guard widened with ||", mutate(TEMPLATE, SAVE_IF, SAVE_IF.replace(" && steps.composer-cache.outputs.cache-hit", " || github.event_name == 'pull_request' && steps.composer-cache.outputs.cache-hit")), /a cache save must run only on a push/],
+    ["save guard, then a later || (&& binds tighter)", mutate(TEMPLATE, SAVE_IF, SAVE_IF.replace(" != ''\n", " != '' || github.event_name == 'pull_request'\n")), /a cache save must run only on a push/],
+    ["save guard escaped by a parenthesis", mutate(TEMPLATE, SAVE_IF, SAVE_IF.replace(" && steps.composer-cache.outputs.cache-hit != 'true'", " && true) == (false")), /a cache save must run only on a push/],
+    ["save guard after always() ||", mutate(TEMPLATE, SAVE_IF, SAVE_IF.replace("        if: ", "        if: always() || ")), /a cache save must run only on a push/],
+    ["the combined actions/cache (saves on every event)", mutate(TEMPLATE, "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"), /actions\/cache saves in its post step on every event/],
+    // Never another PHP version's or lockfile's entry.
+    ["restore-keys", mutate(TEMPLATE, RESTORE_KEY, RESTORE_KEY + "          restore-keys: composer-${{ runner.os }}-\n"), /restore-keys would restore an entry from another PHP version/],
+    ["key without the PHP version", mutate(TEMPLATE, RESTORE_KEY, RESTORE_KEY.replace("-php${{ matrix.php }}", "")), /cache key must include runner\.os, matrix\.php and a hashFiles/],
+    ["key without the lockfile hash", mutate(TEMPLATE, RESTORE_KEY, "          key: composer-${{ runner.os }}-php${{ matrix.php }}\n"), /cache key must include/],
+    ["save key from nowhere", mutate(TEMPLATE, "          key: ${{ steps.composer-cache.outputs.cache-primary-key }}\n", "          key: composer-all\n"), /cache key must be a restore step's cache-primary-key/],
+    ["save key from an unknown step", mutate(TEMPLATE, "          key: ${{ steps.composer-cache.outputs.cache-primary-key }}\n", "          key: ${{ steps.other.outputs.cache-primary-key }}\n"), /cache key must be a restore step's cache-primary-key/],
+    ["cross-OS archive", mutate(TEMPLATE, RESTORE_KEY, RESTORE_KEY + "          enableCrossOsArchive: true\n"), /enableCrossOsArchive/],
+    // Only the Composer download cache: never vendor/, COMPOSER_HOME or a home.
+    ["vendor/ cached", mutate(TEMPLATE, RESTORE_KEY, RESTORE_KEY).replace(/path: \/tmp\/sdrr-composer-cache\n(\s+key: composer-)/, "path: vendor\n$1"), /may hold installed code or credentials/],
+    ["COMPOSER_HOME cached", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "/tmp/home/.composer"), /may hold installed code or credentials|outside vendor\/, homes and COMPOSER_HOME/],
+    ["a path other than COMPOSER_CACHE_DIR", TEMPLATE.replace(/path: \/tmp\/sdrr-composer-cache\n(\s+key: \$\{\{ steps)/, "path: /tmp/other\n$1"), /is not the composer install step's COMPOSER_CACHE_DIR/],
+    ["two paths", TEMPLATE.replace(/path: \/tmp\/sdrr-composer-cache\n(\s+key: composer-)/, "path: |\n            /tmp/sdrr-composer-cache\n            vendor\n$1"), /cache path must be one literal path/],
+    ["no COMPOSER_CACHE_DIR on composer install", mutate(TEMPLATE, "          COMPOSER_CACHE_DIR: /tmp/sdrr-composer-cache\n", ""), /needs the composer install step to set COMPOSER_CACHE_DIR/],
+    ["COMPOSER_CACHE_DIR from an expression", TEMPLATE.replaceAll("/tmp/sdrr-composer-cache", "${{ runner.temp }}/c"), /must be a fixed absolute path/],
+  ];
+  for (const [why, text, want] of cases) {
+    assert.notEqual(text, TEMPLATE, `${why}: mutation applied`);
+    refused(text, want, why);
+  }
 });
 
 test("expressionProblems: the allowlist", () => {

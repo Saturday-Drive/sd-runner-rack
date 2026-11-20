@@ -59,6 +59,7 @@ jobs:
         run: |
           bash images/test-check-lib.sh
           bash images/test-fetch-toolchains.sh
+          bash images/test-toolcache.sh
           bash images/test-update-runner.sh
           bash images/test-open-pin-pr.sh
           bash images/test-php-setup.sh

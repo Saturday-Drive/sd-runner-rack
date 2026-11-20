@@ -246,10 +246,61 @@ test("flavors: the baked mirror env equals the mirror table (one source of truth
 
 test("flavors: Node and Composer pins are full SHA-256 values and the runner version matches", () => {
   const t = read("images/flavors.Dockerfile");
-  for (const k of ["NODE24_SHA256_X64", "NODE24_SHA256_ARM64", "NODE22_SHA256_X64", "NODE22_SHA256_ARM64", "COMPOSER_SHA256", "WPCLI_SHA256"]) {
+  for (const k of ["NODE24_SHA256_X64", "NODE24_SHA256_ARM64", "NODE22_SHA256_X64", "NODE22_SHA256_ARM64", "COMPOSER_SHA256", "WPCLI_SHA256", "GH_SHA256_AMD64", "GH_SHA256_ARM64"]) {
     assert.match(t, new RegExp(`ARG ${k}=[0-9a-f]{64}\\n`), k);
   }
   assert.match(t, new RegExp(`actions-runner:${contract.runnerVersion.replace(/\./g, "\\.")}@sha256:`));
+  // gh comes only through the verifying fetch, for the build's own arch.
+  assert.match(t, /bash \/fetch\/fetch-toolchains\.sh gh "\$GH_VERSION" "\$\{TARGETARCH:-amd64\}" "\$sgh" \/out\/gh;/);
+  assert.match(t, /^COPY --from=fetch \/out\/gh \/usr\/local\/bin\/gh$/m);
+});
+
+/** Problems with the read-only tool cache wiring in flavors.Dockerfile ([] = as designed). */
+export function toolcacheProblems(text: string): string[] {
+  const p: string[] = [];
+  // One fixed cache root, set where every flavor inherits it (the base ENV).
+  const roots = [...text.matchAll(/RUNNER_TOOL_CACHE=(\S+)/g)].map((m) => m[1]);
+  if (roots.length !== 1 || roots[0] !== "/opt/hostedtoolcache") p.push(`RUNNER_TOOL_CACHE must be set once, to /opt/hostedtoolcache (got ${JSON.stringify(roots)})`);
+  // Each baked Node is registered from its verified install, and checked.
+  const stageOf = (re: RegExp): string | null => {
+    let stage = "";
+    for (const { op, args } of instructions(text)) {
+      if (op === "FROM") stage = args.split(/\s+/)[2] ?? "";
+      if (op === "RUN" && re.test(args)) return stage;
+    }
+    return null;
+  };
+  for (const [dir, stage] of [["/opt/node24", "base"], ["/opt/node22", "node"]] as const) {
+    const re = new RegExp(`toolcache\\.sh add /opt/hostedtoolcache node "\\$\\{v#v\\}" "\\$\\{TARGETARCH:-amd64\\}" ${dir};[^;]*toolcache\\.sh verify /opt/hostedtoolcache`);
+    const got = stageOf(re);
+    if (got !== stage) p.push(`${dir} must be added to the tool cache and verified in the ${stage} stage (found in ${got ?? "no stage"})`);
+  }
+  // The cache is never handed to the job user.
+  if (/\b(chown|install)\b[^;&|]*\b61000\b[^;&|]*\/opt\/hostedtoolcache/.test(text) || /chmod\b[^;&|]*\/opt\/hostedtoolcache/.test(text)) p.push("the tool cache's owner or modes are changed: it must stay root's and read-only");
+  // Nothing may point setup-* somewhere writable instead.
+  if (/\b(RUNNER_TOOLSDIRECTORY|AGENT_TOOLSDIRECTORY)=/.test(text)) p.push("RUNNER_TOOLSDIRECTORY / AGENT_TOOLSDIRECTORY set: one cache root only");
+  return p;
+}
+
+test("flavors: the read-only tool cache is wired as designed", () => {
+  assert.deepEqual(toolcacheProblems(read("images/flavors.Dockerfile")), []);
+});
+
+test("tool cache checker catches each deviation (negative cases)", () => {
+  const t = read("images/flavors.Dockerfile");
+  const cases: Array<[string, RegExp]> = [
+    [t.replace("RUNNER_TOOL_CACHE=/opt/hostedtoolcache", "RUNNER_TOOL_CACHE=/tmp/toolcache"), /must be set once, to \/opt\/hostedtoolcache/],
+    [t.replace("RUNNER_TOOL_CACHE=/opt/hostedtoolcache", "RUNNER_TOOL_CACHE=/opt/hostedtoolcache \\\n    RUNNER_TOOL_CACHE=/opt/hostedtoolcache"), /must be set once/],
+    [t.replace(/"\$\{TARGETARCH:-amd64\}" \/opt\/node22;/, '"${TARGETARCH:-amd64}" /opt/node22; true;'), /\/opt\/node22 must be added/],
+    [t.replace(/bash \/sdrr\/toolcache\.sh add \/opt\/hostedtoolcache node "\$\{v#v\}" "\$\{TARGETARCH:-amd64\}" \/opt\/node24;/, ""), /\/opt\/node24 must be added/],
+    [t.replace("ENV RUNNER_TOOL_CACHE", "ENV X") + "\nRUN chown -R 61000:61000 /opt/hostedtoolcache\n", /must stay root's/],
+    [t + "\nRUN chmod -R a+w /opt/hostedtoolcache\n", /must stay root's/],
+    [t + "\nENV AGENT_TOOLSDIRECTORY=/tmp/tools\n", /one cache root only/],
+  ];
+  for (const [text, want] of cases) {
+    assert.notEqual(text, t, `mutation for ${want} changed nothing`);
+    assert.ok(toolcacheProblems(text).some((x) => want.test(x)), `${want} in ${JSON.stringify(toolcacheProblems(text))}`);
+  }
 });
 
 /**
@@ -275,11 +326,16 @@ export function crossFilePinProblems(dockerfiles: Record<string, string>, runtim
     ["NODE22_VERSION", /'\/opt\/node22\/bin\/node --version' '(v[\d.]+)'/],
     ["COMPOSER_VERSION", /'Composer version ([\d.]+)'/],
     ["WPCLI_VERSION", /'WP-CLI ([\d.]+)'/],
+    ["GH_VERSION", /'gh --version \| head -1 \| cut -d" " -f3' '([\d.]+)'/],
   ];
   for (const [k, re] of want) {
     const pinned = arg(k), expected = re.exec(runtimeTest)?.[1];
     if (!pinned || !expected || pinned !== expected) p.push(`${k}: Dockerfile ${pinned ?? "missing"}, test-flavors-runtime.sh expects ${expected ?? "nothing"}`);
   }
+  // The tool cache entries the runtime test expects are the pinned Node versions.
+  const tcExpected = [...new Set([...runtimeTest.matchAll(/\.\/node\/([\d.]+)\/ARCH/g)].map((m) => `v${m[1]}`))].sort();
+  const tcPinned = [arg("NODE22_VERSION"), arg("NODE24_VERSION")].filter((v): v is string => !!v).sort();
+  if (tcExpected.join(" ") !== tcPinned.join(" ")) p.push(`tool cache: Dockerfile pins ${tcPinned.join(" ")}, test-flavors-runtime.sh expects entries for ${tcExpected.join(" ") || "nothing"}`);
   // The php flavor's version list (a quoted word list, so not matched by `arg`).
   const versions = /^ARG PHP_VERSIONS="([^"]*)"$/m.exec(flavors)?.[1];
   const expectedVersions = /^\tphp_versions='([^']*)'$/m.exec(runtimeTest)?.[1];
@@ -304,6 +360,10 @@ test("cross-file pin checker catches each disagreement (negative cases)", () => 
     [{ ...files, "images/mirrors/unbound.Dockerfile": unbound.replace(/ubuntu:\S+/, otherUbuntu) }, rt, /Ubuntu base differs/],
     [{ ...files, "images/mirrors/unbound.Dockerfile": unbound.replace(/(ubuntu:[^\s@]+)@sha256:[0-9a-f]{64}/, "$1") }, rt, /without a digest/],
     [files, rt.replace(/'node --version' 'v[\d.]+'/, "'node --version' 'v24.0.0'"), /NODE24_VERSION/],
+    [files, rt.replace(/(cut -d" " -f3' )'[\d.]+'/, "$1'2.0.0'"), /GH_VERSION/],
+    [{ ...files, "images/flavors.Dockerfile": files["images/flavors.Dockerfile"]!.replace(/^ARG GH_VERSION=.*$/m, "ARG GH_VERSION=2.0.0") }, rt, /GH_VERSION/],
+    [files, rt.replaceAll("./node/22.23.5/ARCH", "./node/22.0.0/ARCH"), /tool cache: Dockerfile pins/],
+    [{ ...files, "images/flavors.Dockerfile": files["images/flavors.Dockerfile"]!.replace(/^ARG NODE24_VERSION=.*$/m, "ARG NODE24_VERSION=v24.0.1") }, rt, /tool cache: Dockerfile pins/],
     [files, rt.replace(/(\/opt\/node22\/bin\/node --version' )'v[\d.]+'/, "$1'v22.0.0'"), /NODE22_VERSION/],
     [files, rt.replace(/Composer version [\d.]+/, "Composer version 2.0.0"), /COMPOSER_VERSION/],
     [files, rt.replace(/WP-CLI [\d.]+/, "WP-CLI 2.0.0"), /WPCLI_VERSION/],

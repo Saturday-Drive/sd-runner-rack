@@ -43,7 +43,16 @@ Available labels: `sd-rack`, `linux`, `x64` / `arm64`, `cpus-<n>`, `ram-<n>gb`, 
 
 - **v1 runs Linux jobs only**, in a container on Ubuntu hosts. There's no `macos` or `windows` label.
 - **Always state the architecture** (`x64` or `arm64`). Arm64 hosts may join later.
-- **Pick an image flavor** so your toolchain is already installed. The default `base` image has git, Node LTS, Python and build-essential. Ask for anything widely needed to be added to a flavor.
+- **Pick an image flavor** so your toolchain is already installed. The default `base` image has git, Node 24 LTS, Python, build-essential and the GitHub CLI (`gh`, which works with the job's own `GH_TOKEN: ${{ github.token }}`; telemetry and update checks are off). `img-node` adds Node 22 and Corepack's pnpm 10.34.9 / 9.15.0 and yarn 1.22.22. Ask for anything widely needed to be added to a flavor.
+- **Node and pnpm without downloads** (*built and tested against the built image on a dev box; not yet on a rack runner*). `actions/setup-node` with `node-version: 22` or `24` (or an `.nvmrc` with `22`) finds the baked Node in the image's read-only tool cache and downloads nothing. Use a plain major or an exact `x.y.z`; `lts/*`, `latest` and `check-latest: true` go to the network first. A version that isn't baked (Node 20 included) **fails** the step rather than downloading: use a baked version, or keep that job hosted. `pnpm/action-setup` always downloads pnpm, so a rack job leaves it out (on hosted keep it) and uses the baked pnpm from your `packageManager` field:
+  ```yaml
+  - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+    with:
+      node-version-file: .nvmrc      # 22: found in the image's tool cache
+      cache: pnpm                    # runs `pnpm store path`: Corepack's baked pnpm answers
+  - run: pnpm install --frozen-lockfile   # pnpm@9.15.0 from package.json's packageManager
+  ```
+  Details: [CACHING.md](CACHING.md#2-toolchains-baked-into-images-).
 - **WordPress integration tests (`WP_UnitTestCase`) use `img-wp`**, with no Docker and no download in the job. *Built, tested in CI against the built image; its digest isn't pinned yet, so the rack refuses `img-wp` jobs until the first pin PR.* One step sets up a baked WordPress (`latest`, `previous`, `minimum` or an exact version) with its test library and a running, pre-installed database, and writes `WP_TESTS_DIR`, `WP_CORE_DIR` and the rest to `$GITHUB_ENV`; your plugin's own `composer install` brings PHPUnit and the PHPUnit Polyfills, as on hosted:
   ```yaml
   - run: wp-test-setup latest            # fails the step if anything is wrong

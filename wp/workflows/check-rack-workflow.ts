@@ -34,7 +34,14 @@
  *   - COMPOSER_AUTH never at workflow or job level, only on a step whose
  *     run: is `composer install … --prefer-dist`; never `composer config -g`
  *     or a github-oauth line in a run: body;
- *   - no `${{ }}` inside a run: body (values go through env:, no injection).
+ *   - no `${{ }}` inside a run: body (values go through env:, no injection);
+ *   - caches (CACHING C1, WP-TESTING 2.4.3): only actions/cache/restore and
+ *     actions/cache/save (the combined actions/cache saves on every event),
+ *     only the composer install step's fixed COMPOSER_CACHE_DIR (never
+ *     vendor/, node_modules, COMPOSER_HOME or a home), no restore-keys, keys
+ *     with runner.os, matrix.php and hashFiles(); a save step's if: starts
+ *     with SAVE_GUARD (a push to the default branch) and adds only `&&`
+ *     conditions, so a pull_request job never saves.
  *
  * For a calling workflow (`callerProblems`): a job that calls rack-unit.yml
  * passes no `secrets:` (above all not `inherit`), no token, variable or
@@ -324,8 +331,21 @@ export const MAX_RACK_MINUTES = 60;
  * pick step's toJSON(secrets)), never vars, never the whole github context.
  */
 const ALLOWED_ROOTS = new Set(["inputs", "matrix", "needs", "steps", "strategy", "runner", "job", "env", "github", "true", "false", "null"]);
-/** The only github.* properties allowed (github.token only in COMPOSER_AUTH). */
-const GITHUB_PROPS = /^\.(event_name|repository|event\.pull_request\.head\.repo\.full_name|token)(?![\w.[-])/i;
+/**
+ * The only github.* properties allowed (github.token only in COMPOSER_AUTH).
+ * ref and event.repository.default_branch are for the cache save guard.
+ */
+const GITHUB_PROPS = /^\.(event_name|repository|event\.pull_request\.head\.repo\.full_name|ref|event\.repository\.default_branch|token)(?![\w.[-])/i;
+
+/**
+ * What a cache save step's if: must start with: a push to the default branch
+ * (CACHING C1 and "What stays cold": PR jobs restore but never upload).
+ * Anything after it must be more `&&` conditions, never an `||`.
+ */
+export const SAVE_GUARD = "github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)";
+const CACHE_ACTION = /^actions\/cache(\/(restore|save))?@/;
+/** Paths a rack cache may never hold: installed code, homes, credentials. */
+const FORBIDDEN_CACHE_PATH = /vendor|node_modules|\.composer|COMPOSER_HOME|auth\.json|^~|\$HOME|^\/home\/|^\/root(\/|$)|^\/tmp\/home(\/|$)|\.\.|\*|\$\{\{/i;
 
 /** Problems with the context references in one expression ([] = fine). */
 export function expressionProblems(expr: string, opts: { secretsOk?: boolean; tokenOk?: boolean; roots?: Set<string> } = {}): string[] {
@@ -372,6 +392,56 @@ const permsEqual = (v: Yaml | undefined, want: Record<string, string>): boolean 
   const got = Object.entries(v);
   return got.length === Object.keys(want).length && got.every(([k, x]) => want[k] === x);
 };
+
+/** True when `rest` (what follows SAVE_GUARD) only adds `&& …` conditions. */
+function onlyMoreConditions(rest: string): boolean {
+  if (rest === "") return true;
+  if (!rest.startsWith(" && ")) return false;
+  const e = rest.replace(/'(?:[^']|'')*'/g, "''");
+  if (e.includes("||")) return false;
+  // Parentheses may never close past the guard (`guard && x) || (y` style).
+  let depth = 0;
+  for (const c of e) {
+    if (c === "(") depth++;
+    if (c === ")" && --depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+/**
+ * Problems with one actions/cache step in a rack job ([] = fine): only the
+ * split restore/save actions, only the composer install step's
+ * COMPOSER_CACHE_DIR, no restore-keys, keys per PHP version and lockfile, and
+ * a save only on a push to the default branch (never on pull_request).
+ */
+function cacheStepProblems(s: YMap, uses: string, where: string, cacheDir: string | null, restoreIds: Set<string>): string[] {
+  const p: string[] = [];
+  const kind = /^actions\/cache\/(restore|save)@/.exec(uses)?.[1];
+  if (!kind) return [`${where}: actions/cache saves in its post step on every event, pull requests included; use actions/cache/restore and actions/cache/save`];
+  const w = isMap(s["with"]) ? s["with"] : {};
+  const path = str(w["path"]);
+  if (cacheDir === null) p.push(`${where}: a cache step needs the composer install step to set COMPOSER_CACHE_DIR (the one path it may cache)`);
+  else if (!/^\/[A-Za-z0-9._/-]+$/.test(cacheDir) || FORBIDDEN_CACHE_PATH.test(cacheDir)) p.push(`${where}: COMPOSER_CACHE_DIR ${cacheDir} must be a fixed absolute path outside vendor/, homes and COMPOSER_HOME`);
+  if (path === null || path.trim() !== path || path.includes("\n")) p.push(`${where}: cache path must be one literal path`);
+  else {
+    if (FORBIDDEN_CACHE_PATH.test(path)) p.push(`${where}: cache path ${path} may hold installed code or credentials (vendor/, node_modules, COMPOSER_HOME, a home, a glob)`);
+    if (cacheDir !== null && path !== cacheDir) p.push(`${where}: cache path ${path} is not the composer install step's COMPOSER_CACHE_DIR (${cacheDir})`);
+  }
+  if (w["restore-keys"] !== undefined) p.push(`${where}: restore-keys would restore an entry from another PHP version or lockfile`);
+  if (str(w["enableCrossOsArchive"]) === "true") p.push(`${where}: enableCrossOsArchive mixes entries across operating systems`);
+  const key = str(w["key"]) ?? "";
+  const perVersion = /\bmatrix\.php\b/.test(key) && /hashFiles\(/.test(key) && /\brunner\.os\b/.test(key);
+  if (kind === "restore" && !perVersion) p.push(`${where}: cache key must include runner.os, matrix.php and a hashFiles() of composer.lock`);
+  if (kind === "save") {
+    const fromRestore = /^\$\{\{\s*steps\.([\w-]+)\.outputs\.cache-primary-key\s*\}\}$/.exec(key.trim());
+    if (!(perVersion || (fromRestore && restoreIds.has(fromRestore[1]!)))) p.push(`${where}: cache key must be a restore step's cache-primary-key or include runner.os, matrix.php and hashFiles()`);
+    const cond = normExpr(str(s["if"]) ?? "");
+    if (!cond.startsWith(SAVE_GUARD) || !onlyMoreConditions(cond.slice(SAVE_GUARD.length))) {
+      p.push(`${where}: a cache save must run only on a push to the default branch, never on pull_request (if: must start with ${SAVE_GUARD}, then only && conditions)`);
+    }
+  }
+  return p;
+}
 
 // ---------------------------------------------------------------- the rack workflow
 
@@ -469,11 +539,19 @@ export function rackWorkflowProblems(text: string): string[] {
       if (minutes === null || !/^[1-9]\d*$/.test(minutes) || Number(minutes) > MAX_RACK_MINUTES) p.push(`job ${name}: timeout-minutes must be a literal 1-${MAX_RACK_MINUTES} (a rack job holds a team machine)`);
     }
 
+    // The composer install step's COMPOSER_CACHE_DIR: the one path a cache
+    // step in this job may restore or save. Ids of the job's restore steps.
+    const jobSteps = list(job["steps"]);
+    const composerStep = jobSteps.find((s) => isMap(s) && /\bcomposer\s+install\b/.test(str(s["run"]) ?? ""));
+    const cacheDir = isMap(composerStep) && isMap(composerStep["env"]) ? str(composerStep["env"]["COMPOSER_CACHE_DIR"]) : null;
+    const restoreIds = new Set(jobSteps.filter((s) => isMap(s) && /^actions\/cache\/restore@/.test(str(s["uses"]) ?? "")).map((s) => str((s as YMap)["id"])).filter((x): x is string => x !== null));
+
     // Steps of every job.
-    list(job["steps"]).forEach((s, i) => {
+    jobSteps.forEach((s, i) => {
       const where = `job ${name} step ${i + 1}`;
       if (!isMap(s)) { p.push(`${where}: not a mapping`); return; }
       const uses = str(s["uses"]);
+      if (uses !== null && CACHE_ACTION.test(uses)) p.push(...cacheStepProblems(s, uses, where, cacheDir, restoreIds));
       if (uses !== null) {
         p.push(...usesProblems(uses, where));
         if (/^actions\/checkout@/.test(uses)) {
