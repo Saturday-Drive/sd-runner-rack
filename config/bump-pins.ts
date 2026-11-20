@@ -9,7 +9,7 @@
  *   node config/bump-pins.ts files
  *
  * `digests` reads the publish job's outputs (toJSON(needs.publish.outputs):
- * one key per image, `base`, `node`, `php`, `wp`, `unbound`, `verdaccio`,
+ * one key per image, `base`, `node`, `php`, `wp`, `wp_e2e`, `unbound`, `verdaccio`,
  * `apt_cacher_ng`, `cache_mirror`, each the signed index digest) and refuses, writing
  * nothing (exit 1), unless:
  *   - every image the publish job builds is there exactly once (a partial
@@ -21,7 +21,7 @@
  *   - the pin locations agree with each other today (each holds a pin, or
  *     for an image not yet pinned none anywhere; the
  *     same images as the publish job).
- * An image whose digest is still null (new, never pinned: the wp flavor in
+ * An image whose digest is still null (new, never pinned: the wp and wp-e2e flavors in
  * flavors.json, the sdrr-cache-mirror line in catalog.ts) is never pinned
  * here: its published digest is only listed in the PR body, and its first
  * pin is a person's reviewed PR (MANUAL-CHECKLIST 6.3). The bot only moves
@@ -62,7 +62,7 @@ import { draftProblems, publishRack } from "./publish-rack.ts";
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 /** Every image images.yml's publish job builds, pushes and signs, in its matrix order. */
-export const PUBLISHED_IMAGES = ["sdrr-base", "sdrr-node", "sdrr-php", "sdrr-wp", "sdrr-unbound", "sdrr-apt-cacher-ng", "sdrr-verdaccio", "sdrr-cache-mirror"] as const;
+export const PUBLISHED_IMAGES = ["sdrr-base", "sdrr-node", "sdrr-php", "sdrr-wp", "sdrr-wp-e2e", "sdrr-unbound", "sdrr-apt-cacher-ng", "sdrr-verdaccio", "sdrr-cache-mirror"] as const;
 export type PublishedImage = (typeof PUBLISHED_IMAGES)[number];
 
 /** The publish job's output key for an image (job outputs are plain identifiers): sdrr-apt-cacher-ng -> apt_cacher_ng. */
@@ -131,7 +131,7 @@ export function parseDigests(text: string, unpinned: readonly PublishedImage[] =
  * `"<name>": null,` for a mirror image published but not pinned yet.
  */
 const CATALOG_BLOCK = /export const OUR_IMAGE_DIGESTS = Object\.freeze\(\{\n([\s\S]*?)\n\} as const\);/;
-const CATALOG_LINE = /^ {2}"(sdrr-[a-z-]+)": (?:"(sha256:[0-9a-f]{64})"|null),$/;
+const CATALOG_LINE = /^ {2}"(sdrr-[a-z0-9-]+)": (?:"(sha256:[0-9a-f]{64})"|null),$/;
 
 /** The mirror image pins in catalog.ts's text (null: not pinned yet), or why they can't be read. */
 export function catalogPins(text: string): Result<Record<string, string | null>> {
@@ -151,7 +151,7 @@ export function catalogPins(text: string): Result<Record<string, string | null>>
 const COSIGN_LOOP = /for ref in \\\n([\s\S]*?); do\n {2}cosign verify/;
 export function checklistPins(text: string): string[] | null {
   const loop = COSIGN_LOOP.exec(text);
-  return loop ? [...loop[1]!.matchAll(/(sdrr-[a-z-]+)@(sha256:[0-9a-f]{64})/g)].map((m) => `${m[1]}@${m[2]}`).sort() : null;
+  return loop ? [...loop[1]!.matchAll(/(sdrr-[a-z0-9-]+)@(sha256:[0-9a-f]{64})/g)].map((m) => `${m[1]}@${m[2]}`).sort() : null;
 }
 
 /** Replace `from` with `to` in `text`, which must hold `from` exactly once. */

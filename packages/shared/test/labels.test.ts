@@ -25,6 +25,11 @@ test("img-wp is advertised only when the wp image is present, after img-php", ()
   assert.ok(!deriveLabels(s5).includes("img-wp"));
 });
 
+test("img-wp-e2e is advertised only when the wp-e2e image is present, last", () => {
+  assert.deepEqual(deriveLabels({ ...s5, flavors: ["base", "node", "php", "wp", "wp-e2e"] }).slice(-4), ["img-node", "img-php", "img-wp", "img-wp-e2e"]);
+  assert.ok(!deriveLabels({ ...s5, flavors: ["base", "node", "php", "wp"] }).includes("img-wp-e2e"));
+});
+
 test("base flavor has no label, missing flavors aren't advertised, no ssd on HDD", () => {
   assert.deepEqual(deriveLabels({ ...s5, flavors: ["base"], ssd: false }),
     ["self-hosted", "sd-rack", "linux", "x64", "cpus-4", "ram-8gb", "x64-v3"]);

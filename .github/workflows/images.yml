@@ -14,7 +14,8 @@ name: images
 
 on:
   pull_request:
-    paths: ["images/**", "packages/mirrors/**", ".github/workflows/images.yml"]
+    # wp/e2e/toolkit and wp/e2e/data are build inputs of the wp-e2e flavor.
+    paths: ["images/**", "packages/mirrors/**", ".github/workflows/images.yml", "wp/e2e/toolkit/**", "wp/e2e/data/**"]
   push:
     branches: [main]
     # The pin files are excluded (a later "!" pattern wins over an earlier
@@ -28,6 +29,8 @@ on:
       - "packages/mirrors/**"
       - "!packages/mirrors/src/catalog.ts"
       - ".github/workflows/images.yml"
+      - "wp/e2e/toolkit/**"
+      - "wp/e2e/data/**"
   schedule:
     - cron: "17 4 * * 1"   # weekly rebuild for OS security updates (Mondays)
     - cron: "41 5 * * *"   # daily check for a new actions/runner release
@@ -66,6 +69,8 @@ jobs:
           bash images/test-wp-pins.sh
           bash images/test-wp-db.sh
           bash images/test-wp-test-setup.sh
+          bash images/test-fetch-e2e.sh
+          bash images/test-wp-e2e-setup.sh
 
       - name: Build the flavors (verifies every download during the build)
         run: |
@@ -126,21 +131,55 @@ jobs:
       - name: WordPress integration smoke test (wp flavor)
         run: bash images/test-wp-smoke.sh sdrr-flavor/wp:dev
 
+  # The wp-e2e flavor (browser E2E: Cypress, Chrome for Testing, the E2E
+  # toolkit snapshot, a local web server) in its own job too, for the same
+  # reason: a failure here holds back only the wp_e2e publish leg.
+  test-wp-e2e:
+    name: build and test the wp-e2e flavor
+    if: github.event.schedule != '41 5 * * *'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The reviewed snapshots go in as named build contexts (images/flavors.Dockerfile, wp-e2e-toolkit).
+      - name: Build the wp-e2e flavor (verifies every download, Cypress and Chrome included)
+        run: |
+          for t in base node php wp wp-e2e; do
+            docker build -f images/flavors.Dockerfile --target "$t" \
+              --build-context wp-e2e-toolkit=wp/e2e/toolkit --build-context wp-e2e-data=wp/e2e/data \
+              -t "sdrr-flavor/$t:dev" images
+          done
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' 'sdrr-flavor/wp*' | tee -a "$GITHUB_STEP_SUMMARY"
+          docker history --format '{{.Size}}\t{{.CreatedBy}}' sdrr-flavor/wp-e2e:dev | head -14 | cut -c1-120
+
+      - name: Run it as jobs would (read-only, no caps, no network)
+        run: bash images/test-flavors-runtime.sh sdrr-flavor/
+
+      # Real browser runs against a baked WordPress served by wp-e2e-setup,
+      # inside the image as a job: read-only root, no caps, no network. The
+      # smoke project uses the image's own locked toolkit node_modules.
+      - name: Browser E2E smoke test (wp-e2e flavor)
+        run: bash images/test-wp-e2e-smoke.sh sdrr-flavor/wp-e2e:dev
+
   publish:
     name: publish and sign
-    # Every leg needs `test`. Only the wp leg needs `test-wp`: it refuses to
-    # build unless test-wp passed. The legs of the images not pinned yet (wp,
+    # Every leg needs `test`. Only the wp leg needs `test-wp` and only the
+    # wp_e2e leg `test-wp-e2e`: each refuses to build unless its test job
+    # passed. The legs of the images not pinned yet (wp, wp_e2e,
     # cache_mirror) may fail without failing the job (continue-on-error), so
     # they can't hold back the pins of the images the rack runs. Their digest
     # output is then empty, which config/bump-pins.ts accepts ONLY for an
     # image that has no pin yet; once one is pinned, its missing digest refuses
     # the whole pin PR, like any other image (fail closed).
-    needs: [test, test-wp]
+    needs: [test, test-wp, test-wp-e2e]
     if: >-
       github.ref == 'refs/heads/main' &&
       !cancelled() && needs.test.result == 'success' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.schedule == '17 4 * * 1')
-    continue-on-error: ${{ matrix.key == 'wp' || matrix.key == 'cache_mirror' }}
+    continue-on-error: ${{ matrix.key == 'wp' || matrix.key == 'wp_e2e' || matrix.key == 'cache_mirror' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -154,6 +193,7 @@ jobs:
       node: ${{ steps.sign.outputs.node }}
       php: ${{ steps.sign.outputs.php }}
       wp: ${{ steps.sign.outputs.wp }}
+      wp_e2e: ${{ steps.sign.outputs.wp_e2e }}
       unbound: ${{ steps.sign.outputs.unbound }}
       apt_cacher_ng: ${{ steps.sign.outputs.apt_cacher_ng }}
       verdaccio: ${{ steps.sign.outputs.verdaccio }}
@@ -166,6 +206,8 @@ jobs:
           - { name: sdrr-node, key: node, file: images/flavors.Dockerfile, target: node, context: images }
           - { name: sdrr-php, key: php, file: images/flavors.Dockerfile, target: php, context: images }
           - { name: sdrr-wp, key: wp, file: images/flavors.Dockerfile, target: wp, context: images }
+          # Published and signed, never pinned by the bot (like wp): its first pin is a person's PR (MANUAL-CHECKLIST 6.3).
+          - { name: sdrr-wp-e2e, key: wp_e2e, file: images/flavors.Dockerfile, target: wp-e2e, context: images }
           - { name: sdrr-unbound, key: unbound, file: images/mirrors/unbound.Dockerfile, target: "", context: images/mirrors }
           - { name: sdrr-apt-cacher-ng, key: apt_cacher_ng, file: images/mirrors/apt-cacher-ng.Dockerfile, target: "", context: images/mirrors }
           - { name: sdrr-verdaccio, key: verdaccio, file: images/mirrors/verdaccio.Dockerfile, target: "", context: images/mirrors }
@@ -177,6 +219,12 @@ jobs:
         env:
           RESULT: ${{ needs.test-wp.result }}
         run: '[ "$RESULT" = success ] || { echo "::error::test-wp is $RESULT: not publishing sdrr-wp"; exit 1; }'
+
+      - name: The wp_e2e leg runs only after test-wp-e2e passed
+        if: matrix.key == 'wp_e2e'
+        env:
+          RESULT: ${{ needs.test-wp-e2e.result }}
+        run: '[ "$RESULT" = success ] || { echo "::error::test-wp-e2e is $RESULT: not publishing sdrr-wp-e2e"; exit 1; }'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -205,6 +253,11 @@ jobs:
           provenance: true
           sbom: true
           tags: ghcr.io/saturday-drive/${{ matrix.name }}:${{ github.sha }}
+          # The reviewed E2E snapshots, used only by the wp-e2e target (a
+          # target that doesn't reference a named context never loads it).
+          build-contexts: |
+            wp-e2e-toolkit=wp/e2e/toolkit
+            wp-e2e-data=wp/e2e/data
 
       - name: Sign the pushed digest (keyless)
         id: sign

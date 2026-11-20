@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# wp-e2e-setup: a running WordPress for browser E2E tests inside a rack job,
+# with no Docker and no network (docs/WP-TESTING.md 2.5,
+# docs/USING-THE-RACK.md). Installed in the wp-e2e flavor as
+# /usr/local/bin/wp-e2e-setup; tested by images/test-wp-e2e-setup.sh (fakes)
+# and, in the built image, by images/test-flavors-runtime.sh and
+# images/test-wp-e2e-smoke.sh (a real Cypress run).
+#
+#   wp-e2e-setup <wp: version | latest | previous | minimum> <php: 8.0 ... 8.5>
+#                [--port N] [--host 127.0.0.1] [--theme <slug>] [--no-native-aio]
+#   wp-e2e-setup stop      stop the web server and the database
+#
+# In order, failing at the first problem:
+#   1. refuses root, any listen address but 127.0.0.1 (the server is for this
+#      job's own browser only; nothing else should ever reach it, even inside
+#      the job's network namespace), a port outside 1024-65535, a PHP version
+#      the image doesn't have, a theme WordPress doesn't bundle, and a work dir
+#      on tmpfs/ramfs (default /tmp/sdrr-wp, the job's SSD scratch);
+#   2. runs wp-test-setup: that WordPress copied to <dir>/core, its database
+#      started (socket only) from the pre-installed datadir: admin / password;
+#   3. writes <dir>/core/wp-config.php (the socket, the test install's
+#      wptests_ tables, WP_HOME/WP_SITEURL = the URL, debug log on, fresh
+#      random salts, automatic updates off and WP_HTTP_BLOCK_EXTERNAL: a test
+#      site makes no outbound HTTP) and <dir>/wp-cli.yml (path + url);
+#   4. activates the theme (default twentytwentyfive) and /%postname%/
+#      permalinks with wp-cli on the chosen PHP;
+#   5. starts PHP's built-in web server as the job user, on 127.0.0.1:<port>
+#      (default 8888, the toolkit's default URL) with /opt/wp-e2e/router.php,
+#      PHP_CLI_SERVER_WORKERS (default 4) workers, log in <dir>/server.log,
+#      and waits until /wp-login.php answers;
+#   6. prints `export` lines to eval (and appends them to $GITHUB_ENV, the
+#      PHP bin dir to $GITHUB_PATH, when those are set):
+#        WP_CORE_DIR, SDRR_WP_DB_SOCKET, WP_VERSION
+#        SDRR_WP_E2E_URL        http://127.0.0.1:<port>
+#        SDRR_WP_E2E_PHP        the PHP version serving it
+#        SDRR_WP_PLUGINS_DIR    <dir>/core/wp-content/plugins/
+#        WP_CLI_CONFIG_PATH     <dir>/wp-cli.yml (so a plain `wp` finds the site)
+#        SDRR_WP_CLI_PREFIX     'env ', the toolkit's --wp-cli-prefix: `wp`
+#                               runs directly (an empty prefix makes some of
+#                               the toolkit's helpers fall back to wp-env)
+#        PATH                   /opt/php/<php>/bin first, so `wp` runs on it
+#      and on stderr the toolkit's `setup` command line for this site.
+# On any failure stdout ends with `false`, so `eval "$(wp-e2e-setup ...)"`
+# fails too. The server and the database outlive this command (later steps
+# use them) and go with the job's container.
+#
+# Test hooks (images/test-wp-e2e-setup.sh): SDRR_WP_TEST_SETUP, SDRR_WP_DB,
+# SDRR_PHP_ROOT, SDRR_WP_CLI, SDRR_WP_E2E_ROUTER, SDRR_CURL. Test seams, not
+# a boundary: a job controls its own environment anyway. The root, address
+# and tmpfs refusals don't read them.
+set -euo pipefail
+shopt -s inherit_errexit
+
+WP_TEST_SETUP="${SDRR_WP_TEST_SETUP:-wp-test-setup}"
+WP_DB="${SDRR_WP_DB:-wp-db}"
+PHP_ROOT="${SDRR_PHP_ROOT:-/opt/php}"
+WP_CLI="${SDRR_WP_CLI:-/usr/local/bin/wp}"
+ROUTER="${SDRR_WP_E2E_ROUTER:-/opt/wp-e2e/router.php}"
+CURL="${SDRR_CURL:-curl}"
+DIR="${SDRR_WP_DIR:-/tmp/sdrr-wp}"
+TIMEOUT="${SDRR_WP_E2E_TIMEOUT:-30}"
+WORKERS="${PHP_CLI_SERVER_WORKERS:-4}"
+
+die() { printf 'wp-e2e-setup: %s\n' "$*" >&2; exit 1; }
+
+# The only address the server may listen on. Not "localhost" (it can mean
+# ::1, or whatever /etc/hosts says), not another 127/8 address, never a
+# wildcard or a routable address.
+LOOPBACK=127.0.0.1
+
+check_host() {
+	[ "$1" = "$LOOPBACK" ] || die "refusing to listen on '$1': the web server binds $LOOPBACK only (it is for this job's own browser)"
+}
+
+check_port() {
+	[[ "$1" =~ ^[0-9]{1,5}$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ] || die "port '$1' must be a number from 1024 to 65535"
+}
+
+php_bin() { # <version> -> path of that PHP
+	local v="$1"
+	[[ "$v" =~ ^[0-9]+\.[0-9]+$ ]] || die "PHP version '$v' must look like 8.3"
+	[ -f "$PHP_ROOT/versions" ] || die "no $PHP_ROOT/versions: this isn't a php-based image flavor"
+	grep -qxF "$v" "$PHP_ROOT/versions" || die "PHP $v isn't in this image (it has: $(tr '\n' ' ' < "$PHP_ROOT/versions"))"
+	[ -x "$PHP_ROOT/$v/bin/php" ] || die "the image's PHP $v is incomplete: no $PHP_ROOT/$v/bin/php"
+	printf '%s\n' "$PHP_ROOT/$v/bin/php"
+}
+
+salt() { # 64 random characters from [A-Za-z0-9+/], safe inside single quotes
+	head -c 48 /dev/urandom | base64 | tr -d '\n='
+}
+
+write_config() { # <core> <socket> <url>
+	local core="$1" sock="$2" url="$3" k
+	[ ! -e "$core/wp-config.php" ] || die "$core/wp-config.php already exists"
+	{
+		printf '%s\n' "<?php" "// Written by wp-e2e-setup for one rack E2E job; deleted with the job's scratch."
+		printf "define( 'DB_NAME', 'wordpress_test' );\n"
+		# skip-grant-tables (images/wp/mariadb.cnf): no accounts, socket only.
+		printf "define( 'DB_USER', 'root' );\ndefine( 'DB_PASSWORD', '' );\n"
+		printf "define( 'DB_HOST', 'localhost:%s' );\n" "$sock"
+		printf "define( 'DB_CHARSET', 'utf8' );\ndefine( 'DB_COLLATE', '' );\n"
+		for k in AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT; do
+			printf "define( '%s', '%s' );\n" "$k" "$(salt)"
+		done
+		printf "define( 'WP_HOME', '%s' );\ndefine( 'WP_SITEURL', '%s' );\n" "$url" "$url"
+		# The toolkit's wp-env settings (wp/e2e/toolkit/config/.wp-env.json).
+		printf "define( 'WP_DEBUG', true );\ndefine( 'WP_DEBUG_LOG', true );\ndefine( 'WP_DEBUG_DISPLAY', false );\ndefine( 'SCRIPT_DEBUG', true );\n"
+		# A test site: no update checks, no outbound HTTP (localhost is still allowed).
+		printf "define( 'AUTOMATIC_UPDATER_DISABLED', true );\ndefine( 'WP_AUTO_UPDATE_CORE', false );\ndefine( 'WP_HTTP_BLOCK_EXTERNAL', true );\n"
+		printf "\$table_prefix = 'wptests_';\n"
+		printf "if ( ! defined( 'ABSPATH' ) ) {\n\tdefine( 'ABSPATH', __DIR__ . '/' );\n}\nrequire_once ABSPATH . 'wp-settings.php';\n"
+	} > "$core/wp-config.php"
+}
+
+alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+setup() {
+	local wp="$1" php="$2" port="$3" host="$4" theme="$5" aio="$6" phpbin out url t0 i
+	[ "$(id -u)" != 0 ] || die "refusing to run as root: the job user runs the site"
+	check_host "$host"
+	check_port "$port"
+	case "$PATH" in *"'"*) die "PATH contains a single quote: it can't be printed as an export line" ;; esac
+	[[ "$WORKERS" =~ ^[1-9][0-9]?$ ]] || die "PHP_CLI_SERVER_WORKERS '$WORKERS' must be 1 to 99"
+	[[ "$theme" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "theme '$theme' must be a theme directory name"
+	[[ "$DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "SDRR_WP_DIR '$DIR' must be absolute and use only A-Z a-z 0-9 . _ - /"
+	"$WP_DB" check-dir "$DIR"
+	phpbin="$(php_bin "$php")"
+	t0="$(date +%s%N)"
+	url="http://$host:$port"
+
+	# The site and its database: wp-test-setup's checks and refusals apply
+	# (baked versions only, tmpfs again on the real path, one version per dir).
+	local setup_args=("$wp"); [ "$aio" = 1 ] || setup_args+=(--no-native-aio)
+	out="$(GITHUB_ENV='' SDRR_WP_DIR="$DIR" "$WP_TEST_SETUP" "${setup_args[@]}")" || die "wp-test-setup failed"
+	local WP_CORE_DIR="" SDRR_WP_DB_SOCKET="" WP_VERSION=""
+	# Only the three values this needs, read from wp-test-setup's own
+	# `export NAME='value'` lines (never eval'd here).
+	WP_CORE_DIR="$(sed -n "s/^export WP_CORE_DIR='\(.*\)'$/\1/p" <<< "$out")"
+	SDRR_WP_DB_SOCKET="$(sed -n "s/^export SDRR_WP_DB_SOCKET='\(.*\)'$/\1/p" <<< "$out")"
+	WP_VERSION="$(sed -n "s/^export WP_VERSION='\(.*\)'$/\1/p" <<< "$out")"
+	[ -n "$WP_CORE_DIR" ] && [ -n "$SDRR_WP_DB_SOCKET" ] && [ -n "$WP_VERSION" ] || die "wp-test-setup gave no core dir, socket or version"
+	[ -f "$WP_CORE_DIR/wp-content/themes/$theme/style.css" ] || die "theme '$theme' isn't bundled with WordPress $WP_VERSION (it has: $(cd "$WP_CORE_DIR/wp-content/themes" && ls -d */ 2>/dev/null | tr -d / | tr '\n' ' '))"
+
+	write_config "$WP_CORE_DIR" "$SDRR_WP_DB_SOCKET" "$url"
+	printf 'path: %s\nurl: %s\n' "$WP_CORE_DIR" "$url" > "$DIR/wp-cli.yml"
+	WP_CLI_CONFIG_PATH="$DIR/wp-cli.yml" "$phpbin" "$WP_CLI" theme activate "$theme" >&2 || die "wp-cli couldn't activate theme $theme"
+	# Pretty permalinks, as on a wp-env site; the router sends them to index.php.
+	WP_CLI_CONFIG_PATH="$DIR/wp-cli.yml" "$phpbin" "$WP_CLI" rewrite structure '/%postname%/' >&2 || die "wp-cli couldn't set the permalink structure"
+
+	# The server, detached from this shell (setsid) so it outlives the step.
+	: > "$DIR/server.log"
+	PHP_CLI_SERVER_WORKERS="$WORKERS" setsid "$phpbin" -S "$host:$port" -t "$WP_CORE_DIR" "$ROUTER" \
+		>> "$DIR/server.log" 2>&1 < /dev/null &
+	echo $! > "$DIR/server.pid"
+	# Ready = OUR server says it listens on that address (php -S logs
+	# "Development Server (http://<host>:<port>) started"), it's still
+	# running, and WordPress answers. The log line comes first, so another
+	# process already on the port can't pass for this one.
+	for ((i = 0; i < TIMEOUT * 4; i++)); do
+		alive "$DIR/server.pid" || die "the web server exited: $(tail -n 5 "$DIR/server.log" | tr '\n' ' ')"
+		if grep -qF "Development Server ($url) started" "$DIR/server.log" \
+			&& "$CURL" -fsS -o /dev/null --max-time 5 "$url/wp-login.php" 2>/dev/null \
+			&& alive "$DIR/server.pid"; then break; fi
+		sleep 0.25
+	done
+	[ "$i" -lt $((TIMEOUT * 4)) ] || { stop_server; die "no answer from $url/wp-login.php within ${TIMEOUT}s: $(tail -n 5 "$DIR/server.log" | tr '\n' ' ')"; }
+
+	local env=(
+		"WP_CORE_DIR=$WP_CORE_DIR"
+		"SDRR_WP_DB_SOCKET=$SDRR_WP_DB_SOCKET"
+		"WP_VERSION=$WP_VERSION"
+		"SDRR_WP_E2E_URL=$url"
+		"SDRR_WP_E2E_PHP=$php"
+		"SDRR_WP_PLUGINS_DIR=$WP_CORE_DIR/wp-content/plugins/"
+		"WP_CLI_CONFIG_PATH=$DIR/wp-cli.yml"
+		"SDRR_WP_CLI_PREFIX=env "
+	)
+	local kv
+	for kv in "${env[@]}"; do printf "export %s='%s'\n" "${kv%%=*}" "${kv#*=}"; done
+	# PATH: checked for quotes at the start; the PHP dir is the image's.
+	printf "export PATH='%s'\n" "$PHP_ROOT/$php/bin:$PATH"
+	if [ -n "${GITHUB_ENV:-}" ]; then printf '%s\n' "${env[@]}" >> "$GITHUB_ENV"; fi
+	if [ -n "${GITHUB_PATH:-}" ]; then printf '%s\n' "$PHP_ROOT/$php/bin" >> "$GITHUB_PATH"; fi
+	{
+		echo "wp-e2e-setup: WordPress $WP_VERSION on PHP $php at $url (admin / password) in $(( ($(date +%s%N) - t0) / 1000000 )) ms"
+		echo "wp-e2e-setup: toolkit: node \"\$SDRR_WP_E2E_TOOLKIT/bin/cli.js\" setup --non-interactive --skip-wp-env --external-url $url --wp-user admin --wp-password password --wp-cli-prefix 'env ' --plugins-path $WP_CORE_DIR/wp-content/plugins/"
+	} >&2
+}
+
+stop_server() {
+	if alive "$DIR/server.pid"; then
+		local pid; pid="$(cat "$DIR/server.pid")"
+		# The server and its workers share the session setsid gave them.
+		kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+	fi
+	rm -f "$DIR/server.pid"
+}
+
+main() {
+	local cmd="${1:-}"
+	case "$cmd" in
+		"" | -h | --help) die "usage: wp-e2e-setup <wp-version> <php-version> [--port N] [--host 127.0.0.1] [--theme <slug>] [--no-native-aio] | stop" ;;
+		stop)
+			[ "$#" = 1 ] || die "usage: stop"
+			stop_server
+			SDRR_WP_DIR="$DIR" "$WP_TEST_SETUP" stop ;;
+		*)
+			# See the header: a failed setup leaves `false` for eval.
+			trap 'rc=$?; [ "$rc" = 0 ] || printf "false\n"' EXIT
+			[ "$#" -ge 2 ] || die "usage: wp-e2e-setup <wp-version> <php-version> [options]"
+			local wp="$1" php="$2" port=8888 host="$LOOPBACK" theme=twentytwentyfive aio=1
+			shift 2
+			while [ "$#" -gt 0 ]; do
+				case "$1" in
+					--port) [ "$#" -ge 2 ] || die "--port needs a value"; port="$2"; shift ;;
+					--host) [ "$#" -ge 2 ] || die "--host needs a value"; host="$2"; shift ;;
+					--theme) [ "$#" -ge 2 ] || die "--theme needs a value"; theme="$2"; shift ;;
+					--no-native-aio) aio=0 ;;
+					*) die "unknown option $1" ;;
+				esac
+				shift
+			done
+			setup "$wp" "$php" "$port" "$host" "$theme" "$aio" ;;
+	esac
+}
+
+main "$@"

@@ -73,7 +73,7 @@ export function flavorContractProblems(c: unknown): string[] {
     const want = f.name === "base" ? null : `img-${String(f.name)}`;
     if (f.label !== want) p.push(`${String(f.name)}: label must be ${want === null ? "null (base carries no label)" : want}`);
     if (f.digest !== null && !(typeof f.digest === "string" && DIGEST.test(f.digest))) p.push(`${String(f.name)}: digest must be null or sha256:<64 hex>`);
-    if (typeof f.image !== "string" || !/^sdrr-[a-z]+$/.test(f.image)) p.push(`${String(f.name)}: image must be sdrr-<name>`);
+    if (typeof f.image !== "string" || f.image !== `sdrr-${String(f.name)}`) p.push(`${String(f.name)}: image must be sdrr-<name>`);
   }
   return p;
 }

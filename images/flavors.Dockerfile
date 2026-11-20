@@ -376,3 +376,164 @@ RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
 LABEL org.saturdaydrive.sdrr.flavor="wp" \
       org.saturdaydrive.sdrr.label="img-wp"
 USER 61000:61000
+
+# ---------------------------------------------------------------------------
+# fetch-e2e: the Cypress binary and the browser for the wp-e2e flavor, each
+# checked against OUR SHA-256 here and against the digest its own server
+# publishes (images/wp-e2e/fetch-e2e.sh; neither upstream signs them).
+# amd64 only: Chrome for Testing has no linux arm64 build.
+# ---------------------------------------------------------------------------
+FROM fetch AS fetch-e2e
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends unzip jq; \
+    rm -rf /var/lib/apt/lists/*
+COPY wp-e2e/fetch-e2e.sh /fetch/fetch-e2e.sh
+ARG TARGETARCH
+# Cypress 14.5.4 (2025-08-07, the last 14.x), the version the E2E toolkit's
+# lockfile resolves `cypress ^14.0.2` to (images/wp-e2e/toolkit.package-lock.json;
+# images/wp-e2e/toolkit-lock.test.ts keeps the two equal). SHA-256 from our own
+# download on 2026-11-20; the SHA-512 is the one cdn.cypress.io publishes
+# (x-amz-meta-checksum, what Cypress's own installer checks), and our
+# download matched it.
+ARG CYPRESS_VERSION=14.5.4
+ARG CYPRESS_SHA256_X64=9461fc54dadc6b2d018c428522d520882d057ed826cda40ebc9272aaceece4bb
+ARG CYPRESS_SHA512_X64=a3ee6dda87fec955cf4c4aff8e26043ed19cbf94aeec5bce9ad6458833ad235ce8cb0f54c3022290d837c4b33f12f40e421f0029b67b8b877939d1e1211459e1
+# Chrome for Testing 158.0.8127.36, the Stable channel on 2026-11-20 (the same
+# version as google-chrome-stable in Google's signed apt repository that day).
+# Why not that .deb: Google's repository serves only the current build
+# (older pool files return 404, checked 2026-11-20), so an exact pin would
+# break the build at every Chrome release; Chrome for Testing keeps each
+# version at a fixed URL and is what Cypress recommends. Its trade-off: no
+# signature, so this SHA-256 (our download, 2026-11-20; it matched the MD5
+# Google Cloud Storage publishes) is the control. docs/WP-TESTING.md 2.5.
+ARG CHROME_VERSION=158.0.8127.36
+ARG CHROME_SHA256_X64=dba9cc838e1ce269c33ea68170881127bd15d078fc3ca5891c90802819a4d7c7
+RUN set -eux; \
+    [ "${TARGETARCH:-amd64}" = amd64 ] || { echo "wp-e2e is amd64 only (no Chrome for Testing for ${TARGETARCH})"; exit 1; }; \
+    bash /fetch/fetch-e2e.sh cypress "$CYPRESS_VERSION" "$CYPRESS_SHA256_X64" "$CYPRESS_SHA512_X64" /out/cypress-cache; \
+    bash /fetch/fetch-e2e.sh chrome "$CHROME_VERSION" "$CHROME_SHA256_X64" /out/chrome; \
+    chown -R 0:0 /out; chmod -R a+rX,go-w /out
+
+# The reviewed E2E snapshots (wp/e2e/toolkit and wp/e2e/data, pinned by
+# wp/e2e/*.lock.json) come in as named build contexts:
+#   docker build ... --build-context wp-e2e-toolkit=wp/e2e/toolkit \
+#                    --build-context wp-e2e-data=wp/e2e/data
+# A context replaces the empty stage of the same name. Without it the build
+# fails at the COPY below ("not found"); it never pulls an image by that name.
+FROM scratch AS wp-e2e-toolkit
+FROM scratch AS wp-e2e-data
+
+# ---------------------------------------------------------------------------
+# e2e-toolkit: the toolkit's npm dependencies, exactly as locked in
+# images/wp-e2e/toolkit.package-lock.json (kept outside the snapshot, which
+# stays byte-for-byte the source repo; made by images/wp-e2e/lock-toolkit.sh).
+#   - `npm ci` refuses a lockfile that doesn't match package.json and checks
+#     every tarball against its sha512 integrity (C9);
+#   - --ignore-scripts: no install script runs, the toolkit's own postinstall
+#     (it copies config into a project) included;
+#   - --omit=dev (jest, eslint), --omit=optional, and --omit=peer: npm would
+#     otherwise install the `node` package for the toolkit's peerDependency
+#     on "node", whose bin would shadow the real node in node_modules/.bin;
+#   - from the public registry: the rack's npm mirror doesn't exist at build
+#     time (Corepack in the node stage is the only other npm download).
+# templates/github-workflow.yml (tag-pinned actions) is deleted: it must never
+# become a workflow (SECURITY.md). Nothing else in the snapshot changes.
+# ---------------------------------------------------------------------------
+FROM node AS e2e-toolkit
+USER root
+COPY --from=wp-e2e-toolkit / /build/toolkit/
+COPY --from=wp-e2e-data / /build/data/
+COPY wp-e2e/toolkit.package-lock.json /build/toolkit/package-lock.json
+RUN set -eux; \
+    test -f /build/toolkit/package.json; test -f /build/data/README.md; \
+    rm -f /build/toolkit/templates/github-workflow.yml; \
+    cd /build/toolkit; \
+    HOME=/build/home NPM_CONFIG_REGISTRY=https://registry.npmjs.org/ CYPRESS_INSTALL_BINARY=0 \
+      npm ci --ignore-scripts --omit=dev --omit=optional --omit=peer --no-audit --no-fund; \
+    rm -rf /build/home; \
+    # wp-env's WordPress Playground runtime (@php-wasm, @wp-playground; about
+    # 500 MB of the 667 MB): the toolkit only ever runs wp-env as a command
+    # (npx), for hosted runs with Docker; a rack job uses wp-e2e-setup. The
+    # only change to the locked tree, and only a deletion.
+    find node_modules -type d \( -name @php-wasm -o -name @wp-playground \) -prune -exec rm -rf {} +; \
+    # Neither the peer `node` package nor a dev tool landed.
+    for p in node jest eslint; do test ! -e "node_modules/$p"; done; \
+    test ! -e node_modules/.bin/node; \
+    test "$(node -p 'require("./node_modules/cypress/package.json").version')" = 14.5.4; \
+    chown -R 0:0 /build/toolkit /build/data; chmod -R a+rX,go-w /build/toolkit /build/data
+
+# ---------------------------------------------------------------------------
+# wp-e2e: wp + what a browser E2E run needs, with no Docker in the job
+# (docs/WP-TESTING.md 2.5):
+#   - the Cypress binary at a fixed, read-only CYPRESS_CACHE_FOLDER (job
+#     installs get CYPRESS_INSTALL_BINARY=0, so `cypress` never downloads);
+#   - Chrome for Testing at /opt/chrome (`chrome` on PATH: Cypress lists it as
+#     `chrome-for-testing`, so runs use `--browser chrome-for-testing`);
+#   - Xvfb (Cypress starts it itself when DISPLAY is unset);
+#   - the E2E toolkit snapshot with its locked dependencies at
+#     /opt/wp-e2e/toolkit, the test data snapshot at /opt/wp-e2e/data;
+#   - `wp-e2e-setup <wp-version> <php-version>`: a baked WordPress on the
+#     job's scratch, its database (wp-test-setup) and PHP's built-in web
+#     server on 127.0.0.1 only, as the job user.
+# Every library comes from Ubuntu 24.04's own signed archive: Chrome's
+# runtime dependencies (chrome-linux64/deb.deps, in noble's t64 names) and
+# Cypress's Linux prerequisites (docs.cypress.io "Install Cypress", with the
+# runtime libraries instead of -dev packages). Exact versions of the main
+# ones, Chrome and Cypress are kept in /opt/wp-e2e/packages.txt.
+# ---------------------------------------------------------------------------
+FROM wp AS wp-e2e-libs
+USER root
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
+      libdbus-1-3 libexpat1 libgbm1 libglib2.0-0t64 libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 \
+      libudev1 libvulkan1 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 \
+      libxkbcommon0 libxrandr2 libxss1 libxtst6 libnotify4 fonts-liberation xvfb xauth; \
+    rm -rf /var/lib/apt/lists/*; \
+    # Nothing new from the PHP PPA (only Ubuntu's archive serves these).
+    others="$(dpkg-query -W -f='${Package} ${Version}\n' | grep -F deb.sury.org | grep -vE '^php' || true)"; \
+    [ -z "$others" ] || { echo "non-PHP packages from the PHP PPA: $others"; exit 1; }; \
+    install -d -m 0755 /opt/wp-e2e; \
+    dpkg-query -W -f='${Package}\t${Version}\n' xvfb libgtk-3-0t64 libnss3 libgbm1 libasound2t64 fonts-liberation > /opt/wp-e2e/packages.txt
+COPY --from=fetch-e2e /out/chrome/chrome-linux64 /opt/chrome
+COPY --from=e2e-toolkit /build/toolkit /opt/wp-e2e/toolkit
+RUN set -eux; \
+    ln -s /opt/chrome/chrome /usr/local/bin/chrome; \
+    /opt/chrome/chrome --version | grep -qE '^Google Chrome for Testing 158\.0\.8127\.36 *$'; \
+    printf 'chrome-for-testing\t%s\ncypress\t%s\n' "$(/opt/chrome/chrome --version | sed 's/ *$//')" 14.5.4 >> /opt/wp-e2e/packages.txt
+
+# `cypress verify` once, at build, as the job user, on a copy of the cache it
+# owns (a stage of its own, so the copy never lands in the image). It records
+# the result in binary_state.json, which goes into the read-only cache: a job
+# then never needs to write there.
+FROM wp-e2e-libs AS e2e-verify
+COPY --from=fetch-e2e --chown=61000:61000 /out/cypress-cache /opt/cypress-verify
+USER 61000:61000
+RUN set -eux; \
+    export HOME=/tmp/home CYPRESS_CACHE_FOLDER=/opt/cypress-verify; \
+    /opt/wp-e2e/toolkit/node_modules/.bin/cypress verify; \
+    test -f /opt/cypress-verify/14.5.4/binary_state.json
+
+FROM wp-e2e-libs AS wp-e2e
+COPY --from=fetch-e2e /out/cypress-cache /opt/cypress-cache
+COPY --from=e2e-verify --chown=0:0 --chmod=0644 /opt/cypress-verify/14.5.4/binary_state.json /opt/cypress-cache/14.5.4/binary_state.json
+COPY --from=e2e-toolkit /build/data /opt/wp-e2e/data
+COPY wp-e2e/router.php /opt/wp-e2e/router.php
+COPY --chmod=0755 wp-e2e/wp-e2e-setup /usr/local/bin/wp-e2e-setup
+ENV CYPRESS_CACHE_FOLDER=/opt/cypress-cache \
+    CYPRESS_INSTALL_BINARY=0 \
+    # No crash reports to api.cypress.io, no promotional messages in CI logs.
+    CYPRESS_CRASH_REPORTS=0 \
+    CYPRESS_COMMERCIAL_RECOMMENDATIONS=0 \
+    SDRR_WP_E2E_TOOLKIT=/opt/wp-e2e/toolkit \
+    SDRR_WP_E2E_DATA=/opt/wp-e2e/data
+# Nothing under these the job could change (links show as 0777; their targets are checked).
+RUN bad="$(find /opt/cypress-cache /opt/chrome /opt/wp-e2e ! -type l \( ! -user 0 -o ! -group 0 -o -perm /022 \) -print | head -n 5)"; \
+    [ -z "$bad" ] || { echo "the job could change: $bad"; exit 1; }
+RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
+LABEL org.saturdaydrive.sdrr.flavor="wp-e2e" \
+      org.saturdaydrive.sdrr.label="img-wp-e2e"
+USER 61000:61000

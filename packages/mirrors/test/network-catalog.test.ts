@@ -199,7 +199,7 @@ test("catalog: every image images.yml publishes is pinned to a well-formed diges
 
 test("catalog: the digests are the ones images.yml publishes (one name per matrix entry)", () => {
   const wf = readFileSync(new URL("../../../.github/workflows/images.yml", import.meta.url), "utf8");
-  const published = [...wf.matchAll(/- \{ name: (sdrr-[a-z-]+),/g)].map((x) => x[1]);
+  const published = [...wf.matchAll(/- \{ name: (sdrr-[a-z0-9-]+),/g)].map((x) => x[1]);
   for (const name of Object.keys(OUR_IMAGE_DIGESTS)) assert.ok(published.includes(name), `${name} is published by images.yml`);
 });
 

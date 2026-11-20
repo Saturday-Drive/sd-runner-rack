@@ -65,7 +65,7 @@ test("parseDigests: exactly one sha256 digest per published image", () => {
   const r = parseDigests(outputs(NEW));
   assert.ok(r.ok, r.ok ? "" : r.error);
   assert.deepEqual(r.ok && r.value, NEW);
-  assert.deepEqual(PUBLISHED_IMAGES.map(outputKey), ["base", "node", "php", "wp", "unbound", "apt_cacher_ng", "verdaccio", "cache_mirror"]);
+  assert.deepEqual(PUBLISHED_IMAGES.map(outputKey), ["base", "node", "php", "wp", "wp_e2e", "unbound", "apt_cacher_ng", "verdaccio", "cache_mirror"]);
 });
 
 test("parseDigests: malformed, partial, unknown and duplicate sets are refused (negative cases)", () => {
@@ -110,11 +110,11 @@ test("parseDigests: only an unpinned image may be missing (its leg may fail alon
   assert.ok(!bad.ok && /wp is not sha256/.test(bad.error));
 });
 
-test("CLI: a publish run whose wp leg failed still pins the others (wp unpinned), and lists no wp digest", async () => {
+test("CLI: a publish run whose wp and wp-e2e legs failed still pins the others (both unpinned), and lists no wp digest", async () => {
   const dir = tempRoot();
   try {
     const { wp: _w, ...noWp } = JSON.parse(outputs(NEW)) as Record<string, string>;
-    writeFileSync(join(dir, "digests.json"), JSON.stringify({ ...noWp, wp: "" }));
+    writeFileSync(join(dir, "digests.json"), JSON.stringify({ ...noWp, wp: "", wp_e2e: "" }));
     const out: string[] = [], err: string[] = [];
     const io = { out: (s: string) => { out.push(s); }, err: (s: string) => { err.push(s); } };
     const args = ["digests", "--digests", join(dir, "digests.json"), "--run-url", RUN_URL, "--sha", SHA, "--body", join(dir, "body.md")];
@@ -139,16 +139,17 @@ test("planBump: every pin location moves together, and the result passes CI's ow
   const { texts, rows } = r.value;
   assert.equal(r.value.changed, true);
   assert.deepEqual(rows.map((x) => x.image), PINNED, "every pinned image moves; the unpinned wp and cache mirror don't");
-  assert.deepEqual(r.value.unpinned, [{ image: "sdrr-wp", digest: NEW["sdrr-wp"] }, { image: "sdrr-cache-mirror", digest: NEW["sdrr-cache-mirror"] }]);
+  assert.deepEqual(r.value.unpinned, [{ image: "sdrr-wp", digest: NEW["sdrr-wp"] }, { image: "sdrr-wp-e2e", digest: NEW["sdrr-wp-e2e"] }, { image: "sdrr-cache-mirror", digest: NEW["sdrr-cache-mirror"] }]);
   const old = currentPins();
   for (const row of rows) assert.deepEqual([row.from, row.to], [old[row.image], NEW[row.image]]);
-  assert.deepEqual(currentPins(texts), { ...NEW, "sdrr-wp": null, "sdrr-cache-mirror": null }, "flavors.json and catalog.ts; wp and the cache mirror stay null");
+  assert.deepEqual(currentPins(texts), { ...NEW, "sdrr-wp": null, "sdrr-wp-e2e": null, "sdrr-cache-mirror": null }, "flavors.json and catalog.ts; wp, wp-e2e and the cache mirror stay null");
   const flavors = parseFlavorContract(texts.flavors);
   assert.deepEqual(draftProblems(JSON.parse(texts.draft), { flavors, dockerfile: INPUTS.dockerfile }), [], "the draft agrees (config/rack-draft.test.ts)");
   assert.deepEqual(checklistPins(texts.checklist), PINNED.map((i) => `${i}@${NEW[i]}`).sort(), "the 6.3 cosign loop");
   assert.ok(!("wp" in JSON.parse(texts.draft).images), "the draft still doesn't run wp");
   for (const k of Object.keys(texts) as Array<keyof PinTexts>) {
     assert.ok(!texts[k].includes(NEW["sdrr-wp"]), `wp's published digest written into ${k}`);
+    assert.ok(!texts[k].includes(NEW["sdrr-wp-e2e"]), `wp-e2e's published digest written into ${k}`);
     assert.ok(!texts[k].includes(NEW["sdrr-cache-mirror"]), `the cache mirror's published digest written into ${k}`);
   }
   assert.ok(texts.catalog.includes(`  "sdrr-cache-mirror": null,
@@ -271,26 +272,33 @@ function tempRoot(): string {
 }
 
 test("planBump: a new flavor stays unpinned until a person pins it; base never may be unpinned (negative cases)", async () => {
-  // Only the unpinned wp has a "new" digest: nothing to move, no PR.
-  const only = await planBump(TEXTS, INPUTS, { ...currentDigests(), "sdrr-wp": fake(11) });
+  // Only the unpinned wp and wp-e2e have "new" digests: nothing to move, no PR.
+  const only = await planBump(TEXTS, INPUTS, { ...currentDigests(), "sdrr-wp": fake(11), "sdrr-wp-e2e": fake(13) });
   assert.ok(only.ok && !only.value.changed, only.ok ? "changed" : only.error);
-  // After a person pins wp (flavors.json, the draft, 6.3), the bot moves it like any other.
+  // After a person pins wp and wp-e2e (flavors.json, the draft, 6.3), the bot
+  // moves them like any other (wp-e2e: an image name with a digit in it).
   const cur = currentPins();
-  const wpDigest = fake(12);
+  const wpDigest = fake(12), e2eDigest = fake(14);
   const pinned: PinTexts = {
     ...TEXTS,
-    flavors: TEXTS.flavors.replace('"image": "sdrr-wp", "label": "img-wp", "digest": null', `"image": "sdrr-wp", "label": "img-wp", "digest": "${wpDigest}"`),
-    draft: TEXTS.draft.replace(`"php": "ghcr.io/saturday-drive/sdrr-php@${cur["sdrr-php"]}"`, `"php": "ghcr.io/saturday-drive/sdrr-php@${cur["sdrr-php"]}",\n    "wp": "ghcr.io/saturday-drive/sdrr-wp@${wpDigest}"`),
+    flavors: TEXTS.flavors
+      .replace('"image": "sdrr-wp", "label": "img-wp", "digest": null', `"image": "sdrr-wp", "label": "img-wp", "digest": "${wpDigest}"`)
+      .replace('"image": "sdrr-wp-e2e", "label": "img-wp-e2e", "digest": null', `"image": "sdrr-wp-e2e", "label": "img-wp-e2e", "digest": "${e2eDigest}"`),
+    draft: TEXTS.draft.replace(`"php": "ghcr.io/saturday-drive/sdrr-php@${cur["sdrr-php"]}"`, `"php": "ghcr.io/saturday-drive/sdrr-php@${cur["sdrr-php"]}",\n    "wp": "ghcr.io/saturday-drive/sdrr-wp@${wpDigest}",\n    "wp-e2e": "ghcr.io/saturday-drive/sdrr-wp-e2e@${e2eDigest}"`),
     checklist: TEXTS.checklist
-      .replace(`| \`sdrr-php\` | \`${cur["sdrr-php"]}\` |`, `| \`sdrr-php\` | \`${cur["sdrr-php"]}\` |\n| \`sdrr-wp\` | \`${wpDigest}\` |`)
-      .replace(`  sdrr-php@${cur["sdrr-php"]} \\\n`, `  sdrr-php@${cur["sdrr-php"]} \\\n  sdrr-wp@${wpDigest} \\\n`),
+      .replace(`| \`sdrr-php\` | \`${cur["sdrr-php"]}\` |`, `| \`sdrr-php\` | \`${cur["sdrr-php"]}\` |\n| \`sdrr-wp\` | \`${wpDigest}\` |\n| \`sdrr-wp-e2e\` | \`${e2eDigest}\` |`)
+      .replace(`  sdrr-php@${cur["sdrr-php"]} \\\n`, `  sdrr-php@${cur["sdrr-php"]} \\\n  sdrr-wp@${wpDigest} \\\n  sdrr-wp-e2e@${e2eDigest} \\\n`),
   };
+  assert.ok(checklistPins(pinned.checklist)?.includes(`sdrr-wp-e2e@${e2eDigest}`), "the cosign loop reader sees a name with a digit");
   const r = await planBump(pinned, INPUTS, NEW);
   assert.ok(r.ok && r.value.changed, r.ok ? "" : r.error);
   if (!r.ok) return;
   assert.deepEqual(r.value.rows.map((x) => x.image), PUBLISHED_IMAGES.filter((i) => i !== "sdrr-cache-mirror"));
   assert.deepEqual(r.value.unpinned, [{ image: "sdrr-cache-mirror", digest: NEW["sdrr-cache-mirror"] }]);
-  assert.equal((JSON.parse(r.value.texts.draft) as { images: Record<string, string> }).images.wp, `ghcr.io/saturday-drive/sdrr-wp@${NEW["sdrr-wp"]}`);
+  const images = (JSON.parse(r.value.texts.draft) as { images: Record<string, string> }).images;
+  assert.equal(images.wp, `ghcr.io/saturday-drive/sdrr-wp@${NEW["sdrr-wp"]}`);
+  assert.equal(images["wp-e2e"], `ghcr.io/saturday-drive/sdrr-wp-e2e@${NEW["sdrr-wp-e2e"]}`);
+  assert.ok(r.value.texts.checklist.includes(`  sdrr-wp-e2e@${NEW["sdrr-wp-e2e"]} \\\n`), "6.3 cosign loop moved for wp-e2e");
   // A half-done hand pin (flavors.json pinned, the draft not) is refused before anything moves.
   const half = await planBump({ ...pinned, draft: TEXTS.draft }, INPUTS, NEW);
   assert.ok(!half.ok && /disagrees/.test(half.error), half.ok ? "accepted" : half.error);
@@ -397,7 +405,7 @@ test("CLI: a refusal writes nothing (exit 1); bad usage is exit 2 (negative case
 
 test("images.yml: the publish matrix builds exactly PUBLISHED_IMAGES, each leg sets its own output key, and pin-digests reads them all", () => {
   const wf = read(".github/workflows/images.yml");
-  const matrix = [...wf.matchAll(/- \{ name: (sdrr-[a-z-]+), key: ([a-z_]+),/g)].map((m) => [m[1]!, m[2]!]);
+  const matrix = [...wf.matchAll(/- \{ name: (sdrr-[a-z0-9-]+), key: ([a-z0-9_]+),/g)].map((m) => [m[1]!, m[2]!]);
   assert.deepEqual(matrix.map(([n]) => n), [...PUBLISHED_IMAGES], "matrix order and names");
   for (const [n, k] of matrix) assert.equal(k, outputKey(n!), `${n}'s output key`);
   const publish = /\n {2}publish:\n([\s\S]*?)\n {2}[a-z-]+:\n/.exec(wf)?.[1] ?? "";
@@ -409,10 +417,10 @@ test("images.yml: the publish matrix builds exactly PUBLISHED_IMAGES, each leg s
   assert.match(wf, /DIGESTS: \$\{\{ toJSON\(needs\.publish\.outputs\) \}\}/);
   // Every image not pinned yet has a leg that may fail alone (it can't hold back the pinned images).
   const coe = /^ {4}continue-on-error: \$\{\{ (.+) \}\}$/m.exec(publish)?.[1] ?? "";
-  const mayFail = [...coe.matchAll(/matrix\.key == '([a-z_]+)'/g)].map((m) => m[1]!);
+  const mayFail = [...coe.matchAll(/matrix\.key == '([a-z0-9_]+)'/g)].map((m) => m[1]!);
   assert.equal(coe, mayFail.map((k) => `matrix.key == '${k}'`).join(" || "), "only plain key comparisons");
   const unpinned = PUBLISHED_IMAGES.filter((i) => currentPins()[i] === null).map(outputKey);
-  assert.deepEqual(unpinned, ["wp", "cache_mirror"]);
+  assert.deepEqual(unpinned, ["wp", "wp_e2e", "cache_mirror"]);
   for (const k of unpinned) assert.ok(mayFail.includes(k), `${k}: an unpinned image's leg must be continue-on-error`);
   assert.ok(!mayFail.includes("base"), "base, every job's default, never fails alone");
 });
