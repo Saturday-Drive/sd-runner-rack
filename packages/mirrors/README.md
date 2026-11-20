@@ -8,6 +8,6 @@ The warm-start layers of docs/CACHING.md, as code the agent (M4) runs:
 - **Configs** (`configs.ts`): each mirror's generated config file.
 - **Container args** (`container.ts`): the hardened `docker run` arguments (C7). Plain runc is refused.
 - **Cache purge** (`purge.ts`): the plan behind `sdrr cache purge`.
-- **GitHub cache mirror** (`cache-mirror.ts`): the layer-4 logic, flagged off.
+- **GitHub cache mirror** (`cache-mirror.ts`): the layer-4 logic, flagged off. `cache-mirror-server.ts` is its process (config check, listen on its sdrr-svc address only, job-subnet clients only, upstream URL guard, streaming disk store), shipped in `images/mirrors/cache-mirror.Dockerfile`; its digest stays null until a person pins it.
 
 Every rule here is tested in `test/`. Run: `npm test -w @sdrr/mirrors`.

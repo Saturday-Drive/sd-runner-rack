@@ -270,7 +270,7 @@ test("MANUAL-CHECKLIST 6.3's cosign verify loop names exactly the pinned digests
   const flavors = parseFlavorContract(flavorsText);
   const pinned = [
     ...flavors.flavors.filter((f) => f.digest !== null).map((f) => `${f.image}@${f.digest}`),
-    ...Object.entries(OUR_IMAGE_DIGESTS).map(([n, d]) => `${n}@${d}`),
+    ...Object.entries(OUR_IMAGE_DIGESTS).filter(([, d]) => d !== null).map(([n, d]) => `${n}@${d}`),
   ].sort();
   assert.deepEqual(inDoc, pinned);
   assert.match(doc, /--certificate-identity 'https:\/\/github\.com\/Saturday-Drive\/sd-runner-rack\/\.github\/workflows\/images\.yml@refs\/heads\/main'/);

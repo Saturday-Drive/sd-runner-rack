@@ -13,6 +13,10 @@ const SETTINGS: CacheMirrorSettings = {
   blobSuffix: ".blob.core.windows.net",
   dataPath: "/data",
   quotaBytes: 1024 * 1024,
+  listenHost: "10.213.21.13",
+  port: 8088,
+  jobSubnet: "10.213.20.0/24",
+  publicBase: "http://cache.mirror.sdrr.internal:8088",
 };
 const TOKEN = "job-token-" + "x".repeat(20);
 const SAS = "sv=2025-01-05&sig=SECRETSIG";

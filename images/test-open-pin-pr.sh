@@ -41,7 +41,7 @@ git clone -q "$T/remote.git" "$T/seed" 2>/dev/null
 mapfile -t PINS < <(bash "$S" --pin-files)
 for f in "${PINS[@]}"; do mkdir -p "$T/seed/$(dirname "$f")"; done
 printf '{\n  "runnerVersion": "2.338.2",\n  "flavors": [ { "image": "sdrr-base", "digest": "%s" } ]\n}\n' "$(d a)" > "$T/seed/images/flavors.json"
-printf 'export const OUR_IMAGE_DIGESTS = Object.freeze({\n  "sdrr-unbound": "%s",\n} as const);\nexport const LIMIT = 4;\n' "$(d b)" > "$T/seed/packages/mirrors/src/catalog.ts"
+printf 'export const OUR_IMAGE_DIGESTS = Object.freeze({\n  "sdrr-unbound": "%s",\n  "sdrr-cache-mirror": null,\n} as const);\nexport const LIMIT = 4;\n' "$(d b)" > "$T/seed/packages/mirrors/src/catalog.ts"
 printf '{\n  "images": { "base": "ghcr.io/saturday-drive/sdrr-base@%s" },\n  "runner_version": "2.338.2"\n}\n' "$(d a)" > "$T/seed/config/rack.draft.json"
 printf '{\n  "rack_config_version": 1,\n  "images": { "base": "ghcr.io/saturday-drive/sdrr-base@%s" }\n}\n' "$(d a)" > "$T/seed/config/rack.json"
 printf 'for ref in \\\n  sdrr-base@%s; do\n  cosign verify "$ref" \\\n    --certificate-identity %s\n' "$(d a)" "'https://github.com/Saturday-Drive/sd-runner-rack/.github/workflows/images.yml@refs/heads/main'" > "$T/seed/docs/MANUAL-CHECKLIST.md"
@@ -134,8 +134,10 @@ patch code "sub 'LIMIT = 4' 'LIMIT = 5' packages/mirrors/src/catalog.ts"
 patch identity "sub 'certificate-identity ' 'certificate-identity-regexp .* #' docs/MANUAL-CHECKLIST.md"
 patch addline "sub '$(d a)' '$(d 3)' images/flavors.json; printf 'injected\n' >> images/flavors.json"
 patch dropline "sed -i '/runnerVersion/d' images/flavors.json"
+# A published-but-unpinned image (a null line) can only get its first pin from a person, never the bot.
+patch pinnull "sub '\"sdrr-cache-mirror\": null,' '\"sdrr-cache-mirror\": \"$(d 4)\",' packages/mirrors/src/catalog.ts"
 patch digestcode "sub '\"sdrr-unbound\": \"$(d b)\",' '\"sdrr-unbound\": evil(\"$(d b)\"),' packages/mirrors/src/catalog.ts"
-for c in readme create delete workflow code identity addline dropline digestcode; do
+for c in readme create delete workflow code identity addline dropline digestcode pinnull; do
 	W="$(clone)"; run "$W" "$T/$c.patch"; rc=$?
 	if [ "$rc" = 1 ]; then ok; else bad "$c: exit $rc, want 1: $(cat "$T/out")"; fi
 	eq "$c: branch untouched" "$(branch_sha)" "$B2"

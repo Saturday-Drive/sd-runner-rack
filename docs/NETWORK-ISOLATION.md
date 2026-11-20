@@ -77,6 +77,8 @@ The cache mirrors ([CACHING.md](CACHING.md)) sit on their own bridge, `sdrr-svc`
 - **Mirrors → other mirrors:** dropped, the DNS cache included. Mirrors resolve names through the pinned public resolvers directly.
 - **Mirrors' own DNS:** every mirror except the DNS cache resolves through the pinned public resolvers (`--dns 9.9.9.9 --dns 1.1.1.2`), never Docker's default, which forwards to the host's resolvers (usually the LAN router). Plain DNS to them crosses the home router, but every mirror upstream is HTTPS with certificate checks, so a forged answer can only make a fetch fail, and a private answer is dropped by the blocked ranges. The DNS cache forwards to the same resolvers over TLS.
 
+- **The GitHub cache mirror** (off, not pinned yet) adds its own layer in code: it listens only on its `sdrr-svc` address, answers only clients in the job subnet, and fetches only from GitHub's results host and storage domain over https, never following a redirect ([CACHING.md](CACHING.md#4-github-cache-mirror-authorization-stays-with-github-)).
+
 So a mirror can't be used as a proxy into the LAN, even if a job finds a bug in it.
 
 ## Layer 2: the host boundary (v1.1: macOS and Windows hosts)

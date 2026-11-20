@@ -77,9 +77,19 @@ So a job only ever receives bytes that GitHub authorized for that job's token in
 
 The traffic involved: cache lookups and uploads go to `results-receiver.actions.githubusercontent.com`, and the cached bytes come from `*.blob.core.windows.net` (per GitHub's self-hosted runner reference). The mirror sits in front of the second; the first always reaches GitHub.
 
+**The image is built, not pinned, and off.** `images/mirrors/cache-mirror.Dockerfile` (`ghcr.io/saturday-drive/sdrr-cache-mirror`, uid 61023) runs `packages/mirrors/src/cache-mirror-server.ts` around the decision logic in `cache-mirror.ts`, on Node verified exactly like the job images' Node. On top of the rules above, the process:
+- refuses to start unless its config is exactly what `configs.ts` writes: GitHub's two hosts fixed in code (C3), its own `sdrr-svc` address, the job subnet;
+- listens only on its `sdrr-svc` address (never `0.0.0.0`) and answers only clients in the job subnet (`sdrr0`); the isolation rules already enforce both (C6), this is a second layer;
+- checks every upstream URL again before sending it (https, port 443, GitHub's results host or a storage host) and never follows a redirect (C3);
+- streams a download to the job and to its data volume at the job's pace (memory stays flat), and keeps it only when the whole object arrived: a temp file renamed when complete. A cut-off or abandoned download, or one over the per-object cap, is never stored;
+- caps request bodies at 1 MiB and logs no token, signed URL, grant id or request header (C8).
+
+Its digest stays `null` (`OUR_IMAGE_DIGESTS`) until a person's first pin PR ([MANUAL-CHECKLIST 6.3](MANUAL-CHECKLIST.md#63-verify-a-signature-then-pin)), so it can't run even if switched on; the bot never pins it. 🔶 Tested against a fake GitHub (`packages/mirrors/test/cache-mirror-server.test.ts`) and as a container in CI on an internal network with no route to GitHub (`packages/mirrors/test/runtime.test.ts`, without gVisor). No real cache entry has gone through it.
+
 Spike questions:
 - How to route the runner's cache calls to the mirror: an endpoint override in our runner image (preferred), or intercepting only GitHub's cache hostnames with a rack CA trusted only inside job images.
-- Confirming that the storage object path is stable for each cache entry.
+- Confirming that the storage object path is stable for each cache entry, and never reused for different bytes (C1 depends on it: the local copy is keyed by that path).
+- Confirming the cache client downloads the mirror's URL with one plain `GET`: the mirror answers whole objects only, never `Range` requests.
 
 ### DNS cache 🔶
 A small caching resolver (Unbound) on `sdrr-svc`. It's the **only** DNS server jobs can reach, and it forwards only to Quad9 and Cloudflare's malware-blocking resolver. Each fresh container would otherwise start with an empty DNS cache and repeat the same lookups (registry, GitHub, CDN) every job. Safety: jobs can only query it, never add records (C1). It validates DNSSEC where available, refuses private and LAN answers (including IPv6 forms that embed an IPv4 address: 6to4 and NAT64), and is hardened like the mirrors (C7). `sdrr cache purge` flushes it.

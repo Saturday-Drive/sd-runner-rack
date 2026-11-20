@@ -10,7 +10,8 @@
 
 import { BLOCKED_IPV4, ORG } from "@sdrr/shared";
 import { type MirrorSpec } from "./catalog.ts";
-import { MIRROR_DOMAIN, mirrorHost, type NetworkPlan } from "./network.ts";
+import { GITHUB_BLOB_SUFFIX, GITHUB_RESULTS_HOST } from "./cache-mirror.ts";
+import { DEFAULT_NETWORK, MIRROR_DOMAIN, mirrorHost, type NetworkPlan } from "./network.ts";
 
 /** The npm scope of org-internal packages. Never proxied, so never cached (C5). */
 export const ORG_NPM_SCOPE = `@${ORG.toLowerCase()}`;
@@ -195,6 +196,13 @@ ExThreshold: 4
 `;
 }
 
+/**
+ * The GitHub cache mirror's config file (cache-mirror.json). The mirror
+ * server (cache-mirror-server.ts, in images/mirrors/cache-mirror.Dockerfile)
+ * refuses to start unless every field is exactly what this writes for the
+ * catalog entry: the two GitHub hosts (C3), its own sdrr-svc address and
+ * port (it listens there only), the job subnet (the only clients it answers).
+ */
 export interface CacheMirrorSettings {
   enabled: boolean;
   /** The only host lookups go to. */
@@ -202,18 +210,34 @@ export interface CacheMirrorSettings {
   /** Hostname suffix of the signed storage URLs GitHub hands out. */
   blobSuffix: string;
   dataPath: string;
+  /** Largest object stored (bigger ones are served but not kept). */
   quotaBytes: number;
+  /** Its fixed sdrr-svc address: the only address it listens on. */
+  listenHost: string;
+  port: number;
+  /** sdrr0: requests from anywhere else are refused. */
+  jobSubnet: string;
+  /** The mirror's own base URL as jobs reach it (by name, through the rack DNS cache). */
+  publicBase: string;
 }
 
-export function cacheMirrorConfig(m: MirrorSpec, enabled = false): string {
-  const s: CacheMirrorSettings = {
+export function cacheMirrorSettings(m: MirrorSpec, net: NetworkPlan, enabled = false): CacheMirrorSettings {
+  const port = m.ports[0]!.port;
+  return {
     enabled,
-    resultsHost: "results-receiver.actions.githubusercontent.com",
-    blobSuffix: ".blob.core.windows.net",
+    resultsHost: GITHUB_RESULTS_HOST,
+    blobSuffix: GITHUB_BLOB_SUFFIX,
     dataPath: m.dataPath,
     quotaBytes: m.quotaBytes,
+    listenHost: m.ip,
+    port,
+    jobSubnet: net.jobSubnet,
+    publicBase: `http://${mirrorHost("cache")}:${port}`,
   };
-  return JSON.stringify(s, null, 2) + "\n";
+}
+
+export function cacheMirrorConfig(m: MirrorSpec, enabled = false, net: NetworkPlan = DEFAULT_NETWORK): string {
+  return JSON.stringify(cacheMirrorSettings(m, net, enabled), null, 2) + "\n";
 }
 
 /** The config file for any mirror, by name. */
@@ -223,6 +247,6 @@ export function renderConfig(m: MirrorSpec, net: NetworkPlan, all: MirrorSpec[])
     case "pypi": return proxpiEnv(m);
     case "dns": return unboundConfig(m, net, all);
     case "apt": return aptCacherNgConfig(m);
-    case "cache": return cacheMirrorConfig(m);
+    case "cache": return cacheMirrorConfig(m, false, net);
   }
 }

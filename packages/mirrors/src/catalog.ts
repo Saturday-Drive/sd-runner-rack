@@ -27,12 +27,16 @@
  *           61000 with no sudo and no-new-privileges, so they can't run
  *           apt-get install and an apt mirror has nothing to serve. Kept so
  *           the design in CACHING.md has a home if that changes.
- *   cache   The GitHub cache mirror (cache-mirror.ts). OFF until the CACHING.md
- *           spike settles how the runner's cache calls reach it. Its store
- *           is injected and has no eviction yet, so its quota is "agent" too.
+ *   cache   The GitHub cache mirror: our own image
+ *           (images/mirrors/cache-mirror.Dockerfile) running
+ *           cache-mirror-server.ts around the logic in cache-mirror.ts. OFF
+ *           until the CACHING.md spike settles how the runner's cache calls
+ *           reach it. Its disk store has no eviction yet, so its quota is
+ *           "agent" too (and not in AGENT_ENFORCED_QUOTAS: never on by default).
  *
  * Our own images (dns, npm, apt) are pinned to the digests images.yml
- * published and signed (OUR_IMAGE_DIGESTS); cache has none until it is built.
+ * published and signed (OUR_IMAGE_DIGESTS); cache stays null until a person's
+ * first pin PR (MANUAL-CHECKLIST 6.3).
  * A digest changes only by the reviewed PR that follows a publish.
  * `runnable()` refuses any mirror without a pinned digest (fail closed).
  */
@@ -117,13 +121,17 @@ export const PROXPI_IMAGE = {
  * rewrites the lines below, one `"<name>": "sha256:<hex>",` each: keep that
  * shape). Pins move only by that reviewed PR, after the reviewer runs the
  * `cosign verify` loop in docs/MANUAL-CHECKLIST.md step 6.3 (and on s5 before
- * enroll). The GitHub cache mirror (sdrr-cache-mirror) isn't built yet, so it
- * stays null: not runnable.
+ * enroll). An image published but never pinned (sdrr-cache-mirror) is a
+ * `null` line: not runnable, and the bot never pins it (bump-pins only moves
+ * pins that exist; the first pin is a person's reviewed PR, MANUAL-CHECKLIST
+ * 6.3). The cache mirror is off by default anyway, so pinning it alone
+ * doesn't start it.
  */
 export const OUR_IMAGE_DIGESTS = Object.freeze({
   "sdrr-unbound": "sha256:c6f781817ad71b9fe892258aa5c5828daab9fbad227ff5c2743abbde0c489828",
   "sdrr-verdaccio": "sha256:bf28aab7d1ef9fcfc5bdd8a4176cf83268964c0d605dd5c1394b1435ef6ee0c5",
   "sdrr-apt-cacher-ng": "sha256:52d1bb611dfc0595d802bec8582777f9fae6a3dac52d29cc9c2fd4d505705953",
+  "sdrr-cache-mirror": null,
 } as const);
 
 export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] {
@@ -213,7 +221,7 @@ export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] 
     {
       name: "cache",
       purpose: "GitHub cache mirror: serves locally only bytes GitHub authorized for that request (CACHING.md layer 4)",
-      image: { ref: "ghcr.io/saturday-drive/sdrr-cache-mirror", digest: null },
+      image: { ref: "ghcr.io/saturday-drive/sdrr-cache-mirror", digest: OUR_IMAGE_DIGESTS["sdrr-cache-mirror"], dockerfile: "images/mirrors/cache-mirror.Dockerfile" },
       ports: [{ port: 8088, proto: "tcp" }],
       // Lookups always go to GitHub; bytes come from Azure blob storage via the signed URL GitHub returns.
       upstreams: [{ host: "results-receiver.actions.githubusercontent.com", port: 443 }, { host: "*.blob.core.windows.net", port: 443 }],

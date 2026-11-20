@@ -30,21 +30,67 @@
  * arbitrary or LAN URL.
  */
 
-import { type CacheMirrorSettings } from "./configs.ts";
+// Type-only (erased): the mirror image (images/mirrors/cache-mirror.Dockerfile)
+// ships this file without configs.ts and its @sdrr/shared import.
+import type { CacheMirrorSettings } from "./configs.ts";
 
-/** Where cached objects go. Keys are storage object identities, never URLs with credentials. */
+/** The only host lookups go to, and the suffix of the signed storage URLs it hands out (C3). */
+export const GITHUB_RESULTS_HOST = "results-receiver.actions.githubusercontent.com";
+export const GITHUB_BLOB_SUFFIX = ".blob.core.windows.net";
+
 /** Bytes backed by a plain ArrayBuffer (what a Response body accepts). */
 export type Bytes = Uint8Array<ArrayBuffer>;
 
-export interface BlobStore {
-  get(objectKey: string): Promise<Bytes | null>;
-  put(objectKey: string, bytes: Bytes): Promise<void>;
+/** A stored object: its size and its bytes (in memory, or streamed from disk). */
+export interface StoredBlob { size: number; body: Bytes | ReadableStream<Uint8Array> }
+
+/**
+ * One object being written. `write` never throws: an over-size object or a
+ * failing disk just stops storing (the job is still served). Nothing is
+ * visible to `get` until `commit`; `abort` leaves nothing behind.
+ */
+export interface BlobWriter {
+  write(chunk: Uint8Array): Promise<void>;
+  commit(): Promise<void>;
+  abort(): Promise<void>;
 }
 
+/** Where cached objects go. Keys are storage object identities, never URLs with credentials. */
+export interface BlobStore {
+  get(objectKey: string): Promise<StoredBlob | null>;
+  /** Start writing objectKey, at most maxBytes (more: nothing is stored). */
+  begin(objectKey: string, maxBytes: number): Promise<BlobWriter>;
+}
+
+/** The in-memory store the unit tests use. */
 export class MemoryBlobStore implements BlobStore {
   readonly items = new Map<string, Bytes>();
-  async get(k: string) { return this.items.get(k) ?? null; }
+  async get(k: string): Promise<StoredBlob | null> {
+    const b = this.items.get(k);
+    return b ? { size: b.byteLength, body: b } : null;
+  }
   async put(k: string, b: Bytes) { this.items.set(k, b); }
+  async begin(k: string, maxBytes: number): Promise<BlobWriter> {
+    let parts: Uint8Array[] | null = [];
+    let size = 0;
+    return {
+      write: async (c) => {
+        if (!parts) return;
+        size += c.byteLength;
+        if (size > maxBytes) { parts = null; return; }
+        parts.push(c.slice());
+      },
+      commit: async () => {
+        if (!parts) return;
+        const all = new Uint8Array(size);
+        let at = 0;
+        for (const p of parts) { all.set(p, at); at += p.byteLength; }
+        this.items.set(k, all);
+        parts = null;
+      },
+      abort: async () => { parts = null; },
+    };
+  }
 }
 
 export interface CacheMirrorDeps {
@@ -82,6 +128,20 @@ function defaultRandomId(): string {
   const b = new Uint8Array(16);
   crypto.getRandomValues(b);
   return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** The storage host's content-length, if it sent a plain one. */
+function declaredLength(r: Response): number | null {
+  const v = r.headers.get("content-length");
+  return v !== null && /^\d{1,15}$/.test(v) ? Number(v) : null;
+}
+
+/** The download's headers for the job: only its type and declared length. */
+function downloadHeaders(upstream: Response): Headers {
+  const h = new Headers({ "content-type": "application/octet-stream" });
+  const len = declaredLength(upstream);
+  if (len !== null) h.set("content-length", String(len));
+  return h;
 }
 
 /** Headers forwarded to GitHub: the job's token and content negotiation, nothing hop-by-hop. */
@@ -140,14 +200,60 @@ export function createCacheMirror(settings: CacheMirrorSettings, deps: CacheMirr
     const local = await deps.store.get(g.objectKey);
     if (local) {
       log(`blob: local hit ${g.objectKey}`);
-      return new Response(local, { status: 200, headers: { "content-type": "application/octet-stream" } });
+      return new Response(local.body, { status: 200, headers: { "content-type": "application/octet-stream", "content-length": String(local.size) } });
     }
     const upstream = await deps.fetch(g.signedUrl, { method: "GET" });
-    if (!upstream.ok) return new Response("upstream download failed", { status: 502 });
-    const bytes = new Uint8Array(await upstream.arrayBuffer());
-    if (bytes.byteLength <= settings.quotaBytes) await deps.store.put(g.objectKey, bytes);
-    log(`blob: fetched ${g.objectKey} (${bytes.byteLength} bytes)`);
-    return new Response(bytes, { status: 200, headers: { "content-type": "application/octet-stream" } });
+    // Only a plain, whole 200 is stored (a 206 partial or a redirect isn't the object).
+    if (upstream.status !== 200 || !upstream.body) {
+      await upstream.body?.cancel().catch(() => {});
+      return new Response("upstream download failed", { status: 502 });
+    }
+    return new Response(storeWhileServing(g.objectKey, upstream), { status: 200, headers: downloadHeaders(upstream) });
+  }
+
+  /**
+   * Streams the download to the job and to the store at once, one chunk at a
+   * time at the job's pace (pull-based, nothing buffered beyond a chunk), so
+   * memory stays flat whatever the object's size. The object is committed
+   * only if the whole body arrived and, when the storage host sent a
+   * content-length, matched it: a cut-off download never becomes a local hit.
+   */
+  function storeWhileServing(objectKey: string, upstream: Response): ReadableStream<Uint8Array> {
+    const expected = declaredLength(upstream);
+    const reader = upstream.body!.getReader();
+    let writer: BlobWriter | null = null;
+    let size = 0;
+    return new ReadableStream<Uint8Array>({
+      async pull(c) {
+        try {
+          writer ??= await deps.store.begin(objectKey, settings.quotaBytes);
+          const { done, value } = await reader.read();
+          if (done) {
+            if (expected === null || expected === size) {
+              await writer.commit();
+              log(`blob: fetched ${objectKey} (${size} bytes)`);
+            } else {
+              await writer.abort();
+              log(`blob: ${objectKey} ended at ${size} of ${expected} bytes, not stored`);
+            }
+            c.close();
+            return;
+          }
+          size += value.byteLength;
+          await writer.write(value);
+          c.enqueue(value);
+        } catch {
+          await writer?.abort();
+          log(`blob: download of ${objectKey} failed, not stored`);
+          c.error(new Error("upstream download failed"));
+        }
+      },
+      // The job went away mid-download: nothing is stored.
+      async cancel() {
+        await writer?.abort();
+        await reader.cancel().catch(() => {});
+      },
+    }, { highWaterMark: 0 });
   }
 
   /** Everything else (uploads, finalize, other methods): straight to GitHub, never stored. */

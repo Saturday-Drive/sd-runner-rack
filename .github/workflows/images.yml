@@ -81,6 +81,10 @@ jobs:
           docker build -f images/mirrors/unbound.Dockerfile -t sdrr-unbound:dev images/mirrors
           docker build -f images/mirrors/apt-cacher-ng.Dockerfile -t sdrr-apt-cacher-ng:dev images/mirrors
           docker build -f images/mirrors/verdaccio.Dockerfile -t sdrr-verdaccio:dev images/mirrors
+          # The GitHub cache mirror builds from the repo root (it ships packages/mirrors/src code);
+          # images/mirrors/cache-mirror.Dockerfile.dockerignore keeps the context to the files it copies.
+          docker build -f images/mirrors/cache-mirror.Dockerfile -t sdrr-cache-mirror:dev .
+          docker image ls --format "{{.Repository}}:{{.Tag}} {{.Size}}" sdrr-cache-mirror | tee -a "$GITHUB_STEP_SUMMARY"
           docker pull epicwink/proxpi@sha256:c1c21a5dba50385918116bea30a96fd7227193deef85fdde2d015897dcf4eb5c
 
       - name: Mirror tests, including real containers on an internal network
@@ -151,6 +155,7 @@ jobs:
       unbound: ${{ steps.sign.outputs.unbound }}
       apt_cacher_ng: ${{ steps.sign.outputs.apt_cacher_ng }}
       verdaccio: ${{ steps.sign.outputs.verdaccio }}
+      cache_mirror: ${{ steps.sign.outputs.cache_mirror }}
     strategy:
       fail-fast: false
       matrix:
@@ -162,6 +167,8 @@ jobs:
           - { name: sdrr-unbound, key: unbound, file: images/mirrors/unbound.Dockerfile, target: "", context: images/mirrors }
           - { name: sdrr-apt-cacher-ng, key: apt_cacher_ng, file: images/mirrors/apt-cacher-ng.Dockerfile, target: "", context: images/mirrors }
           - { name: sdrr-verdaccio, key: verdaccio, file: images/mirrors/verdaccio.Dockerfile, target: "", context: images/mirrors }
+          # Published and signed, never pinned by the bot: its first pin is a person's PR (MANUAL-CHECKLIST 6.3).
+          - { name: sdrr-cache-mirror, key: cache_mirror, file: images/mirrors/cache-mirror.Dockerfile, target: "", context: . }
     steps:
       - name: The wp leg runs only after test-wp passed
         if: matrix.key == 'wp'
