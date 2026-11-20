@@ -648,7 +648,15 @@ EXIT_NOT_PUBLISHED=4
 
 # committed_file <path>: that file as committed at the clone's HEAD (what a
 # snapshot would hold), read as the clone's owner; empty if it isn't there.
-committed_file() { git_owner show "HEAD:$1" 2>/dev/null || true; }
+committed_file() {
+	# git_owner dies when it can't act as the owner (someone else's clone, not root):
+	# then the file just reads as absent (not published), never an exit.
+	can_read_clone || return 0
+	git_owner show "HEAD:$1" 2>/dev/null || true
+}
+
+# This process may run git on the clone as its owner (it is the owner, or root).
+can_read_clone() { local me; me="$(my_uid)"; [ "$me" = 0 ] || [ "$me" = "$(owner_uid)" ]; }
 
 # rack_version_of <json text>: the one rack_config_version number in it, or
 # "" when there isn't exactly one (then it counts as not published).
@@ -681,6 +689,10 @@ rack_todo() {
 # One line saying whether this machine could enroll now, then what's left.
 rack_readiness() {
 	local todo v
+	if ! can_read_clone; then
+		say "Rack readiness: unknown: this clone belongs to uid $(owner_uid), not you, so its config/rack.json wasn't read."
+		return 0
+	fi
 	todo="$(rack_todo)"
 	if rack_published; then
 		v="$(rack_version_of "$(committed_file config/rack.json)")"

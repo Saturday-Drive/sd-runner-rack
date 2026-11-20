@@ -500,6 +500,13 @@ fi
 reset_logs
 expect "status: readiness, unpublished" 0 "Rack readiness: NOT READY: this machine can't enroll yet.*$UNPUB_TODO.*sdrr status" "$RN" "REPO=$FIXU; main status"
 expect "status: readiness, published" 0 "Rack readiness: ready \(config/rack.json version 3 at this clone's HEAD\)" "$RN" "REPO=$FIX; main status"
+# Someone else's clone (not root): the readiness line says it can't tell, status still runs (CI caught this:
+# the runner's uid isn't the 1000 these tests fake elsewhere). The install stop treats it as not published.
+OTHER=$((ME + 1))
+reset_logs
+expect "status on someone else's clone: readiness unknown, status still runs" 0 "Rack readiness: unknown: this clone belongs to uid $ME, not you.*sdrr status" "$RN" "export FAKE_UID=$OTHER; REPO=$FIX; main status"
+expect "install on someone else's clone: stops as unpublished (fail closed), no sudo" 4 "isn't published yet.*Rack readiness: unknown" "$RN" "export FAKE_UID=$OTHER; REPO=$FIX; cmd_install"
+[ ! -e "$T_LOG/sudo" ] && ok || bad "sudo ran for someone else's clone"
 expect "usage documents exit 4" 0 "4 the rack isn't published yet \(nothing changed\)" "$RN" "main help"
 
 # ---------------------------------------------------------------- the other subcommands run the installed copy
