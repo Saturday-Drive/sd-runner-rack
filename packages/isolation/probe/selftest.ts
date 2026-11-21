@@ -94,12 +94,15 @@ export function classifyTcpError(code: string | undefined): TcpState {
   return `error:${code ?? "unknown"}`;
 }
 
-function tcpProbe(ip: string, port: number, timeoutMs = 2000): Promise<TcpState> {
+export function tcpProbe(ip: string, port: number, timeoutMs = 2000): Promise<TcpState> {
   return new Promise((resolve) => {
     const s = new Socket();
     let done = false;
     const finish = (r: TcpState) => { if (!done) { done = true; s.destroy(); resolve(r); } };
-    s.setTimeout(timeoutMs, () => finish("blocked"));
+    // The verdict waits one turn of the loop (setImmediate runs after the I/O
+    // poll): if the loop was busy past the timeout, an answer already waiting
+    // in the kernel is read first and wins. Never a late answer as "blocked".
+    s.setTimeout(timeoutMs, () => setImmediate(() => finish("blocked")));
     s.once("connect", () => finish("connected"));
     s.once("error", (e: NodeJS.ErrnoException) => finish(classifyTcpError(e.code)));
     s.connect({ host: ip, port });
@@ -107,7 +110,7 @@ function tcpProbe(ip: string, port: number, timeoutMs = 2000): Promise<TcpState>
 }
 
 /** Send one UDP datagram and collect any replies for `waitMs`. */
-function udpProbe(ip: string, port: number, payload: Buffer, waitMs = 3000, broadcast = false): Promise<UdpResult> {
+export function udpProbe(ip: string, port: number, payload: Buffer, waitMs = 3000, broadcast = false): Promise<UdpResult> {
   return new Promise((resolve) => {
     const s = createSocket(ip.includes(":") ? "udp6" : "udp4");
     const replies = new Set<string>();
@@ -127,7 +130,8 @@ function udpProbe(ip: string, port: number, payload: Buffer, waitMs = 3000, broa
       } catch { /* not fatal: the send below reports real problems */ }
       s.send(payload, port, ip, (err) => {
         if (err) return end({ sent: false, error: (err as NodeJS.ErrnoException).code ?? String(err), replies: [] });
-        setTimeout(() => end({ sent: true, replies: [...replies].sort() }), waitMs);
+        // Replies already waiting are read (I/O poll) before the window closes (setImmediate), as for TCP.
+        setTimeout(() => setImmediate(() => end({ sent: true, replies: [...replies].sort() })), waitMs);
       });
     });
   });

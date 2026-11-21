@@ -94,6 +94,8 @@ test("S7 (#40): daemon.json must be exactly rackDaemonConfig(): unknown keys and
     ["userns-remap to a host user", { "userns-remap": "nico" }, /unexpected keys: userns-remap/],
     ["a runtime from the home dir", { runtimes: { runsc: { path: "/home/nico/runsc" } } }, /runtimes aren't the rack's|different values: runtimes/],
     ["a runtime from /tmp", { runtimes: { runsc: { path: "/tmp/runsc" } } }, /runtimes aren't the rack's|different values: runtimes/],
+    ["runc under the runsc name", { runtimes: { runsc: { path: "/usr/sbin/runc" } } }, /runtimes aren't the rack's|different values: runtimes/],
+    ["crun under the runsc name", { runtimes: { runsc: { path: "/usr/bin/crun" } } }, /runtimes aren't the rack's|different values: runtimes/],
     ["a relative runtime path", { runtimes: { runsc: { path: "runsc" } } }, /runtimes aren't the rack's|different values: runtimes/],
     ["a runtime with extra args", { runtimes: { ...(good["runtimes"] as object), runsc: { path: PATHS.runsc, runtimeArgs: ["--network=host"] } } }, /different values: runtimes/],
     ["an extra runtime", { runtimes: { ...(good["runtimes"] as object), crun: { path: "/opt/sdrr/runtimes/crun" } } }, /different values: runtimes/],

@@ -171,7 +171,9 @@ const MIRROR_OPTIONAL = new Set(["--dns", "--oom-score-adj", "--sysctl", "-e", "
  * exact value, the two mounts exactly this mirror's volume and read-only
  * config, its pinned image, its own command. `--label sdrr.spec=<hash>`
  * (the agent's spec label, packages/agent/src/mirrors.ts) is the one
- * optional extra, so the check also fits the args the agent finally runs.
+ * optional extra, so the check also fits the args the agent finally runs
+ * (`run -d --label ... ...args.slice(2)`). The agent doesn't re-run it on
+ * that final list yet: mirrorRunArgs checks its own output before every start.
  */
 export function mirrorArgsProblems(args: readonly string[], m: MirrorSpec, o: MirrorRunOptions): string[] {
   const p: string[] = [];
@@ -209,7 +211,8 @@ export function mirrorArgsProblems(args: readonly string[], m: MirrorSpec, o: Mi
   one("--security-opt", (v) => v === "no-new-privileges");
   one("--ipc", (v) => v === "private");
   one("--cgroupns", (v) => v === "private");
-  one("--user", (v) => /^(\d+):(\d+)$/.test(v) && v === m.user && !v.split(":").some((x) => Number(x) === 0));
+  // Never a possible host account: uid and gid above Ubuntu's UID_MAX (60000), as for jobs.
+  one("--user", (v) => /^(\d+):(\d+)$/.test(v) && v === m.user && v.split(":").every((x) => Number(x) > 60000));
   one("--pids-limit", (v) => v === "256");
   one("--memory", (v) => v === m.memory && /^\d+[mg]$/.test(v));
   one("--memory-swap", (v) => v === seen.get("--memory")?.[0], "--memory-swap (must equal --memory: no swap)");
@@ -231,7 +234,8 @@ export function mirrorArgsProblems(args: readonly string[], m: MirrorSpec, o: Mi
   // Sysctls: exactly the catalog's, each one in MIRROR_SYSCTLS.
   const sysctls = seen.get("--sysctl") ?? [];
   for (const s of sysctls) {
-    const [k = "", v] = s.split("=", 2);
+    const eq = s.indexOf("=");
+    const k = eq < 0 ? s : s.slice(0, eq), v = eq < 0 ? undefined : s.slice(eq + 1);
     if (MIRROR_SYSCTLS[k] === undefined || MIRROR_SYSCTLS[k] !== v || m.sysctls[k] !== v) p.push(`--sysctl ${s} is not allowed`);
   }
   if (sysctls.length !== Object.keys(m.sysctls).length) p.push(`--sysctl: expected exactly ${JSON.stringify(m.sysctls)}`);

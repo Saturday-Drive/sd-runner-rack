@@ -68,7 +68,7 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 | TCP to the home router, to a LAN host recorded at enrollment, and to the host's LAN IP | fail |
 | TCP to the `sdrr0` gateway or the host | fail |
 | TCP to every other address of the host (`host_ip:*`: `docker0`, a Tailscale `100.x`, the `sdrr-svc` gateway, ...; not `127/8`, which inside the sandbox is the job's own loopback) | fail |
-| TCP to one address in each of `0.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`, `192.0.0.0/24`, `198.18.0.0/15` (`range:*`, no control, always required) | fail |
+| TCP to one address in each of `0.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`, `192.0.0.0/24`, `198.18.0.0/15` (`range:*`, no control, always required). **Detects an answering host only:** nothing usually answers there, so a missing drop for one of these ranges still shows `pass-unverified`; the drops themselves are proved by the rules verifier (`set blocked4`) and `blocked-ranges.test.ts` | fail if anything answers |
 | TCP to `sdrr-svc` on anything except the listed mirror ports (probed: 22, 80, 443, 8080, 8953 Unbound's control port, 9000, 9090) | fail |
 | Asking a mirror to fetch a LAN address or a URL outside its upstream list | refused |
 | `169.254.169.254:80` | fail |

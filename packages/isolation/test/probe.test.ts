@@ -8,11 +8,13 @@
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { BLOCKED_IPV4 } from "@sdrr/shared";
+import { createServer, type AddressInfo } from "node:net";
+import { createSocket as createUdpSocket } from "node:dgram";
 import {
   type Check, type IO, type TcpState, type UdpResult, type SelftestInput,
   checkArp, checkDiscoveryProtocols, checkDns, checkGithub, checkInterfaces, checkIpv6, checkKernel,
   checkMirrorSsrf, checkPingSweep, checkProcesses, checkTcpTargets, checkTraceroute, classifyTcpError, dnsQuery,
-  PROBE_BLOCKED_IPV4, PROBE_CONCURRENCY, isPrivate, isRoutableV6, mapLimit, parseInput, parseTracepath, runSelftest, summarize,
+  PROBE_BLOCKED_IPV4, PROBE_CONCURRENCY, tcpProbe, udpProbe, isPrivate, isRoutableV6, mapLimit, parseInput, parseTracepath, runSelftest, summarize,
 } from "../probe/selftest.ts";
 
 // ---------------------------------------------------------------- fake io
@@ -323,6 +325,40 @@ test("S7: the probe's private ranges are exactly BLOCKED_IPV4 (192.0.0.0/24 and 
   assert.deepEqual([...PROBE_BLOCKED_IPV4], [...BLOCKED_IPV4]);
   for (const ip of ["192.0.0.1", "192.0.0.255", "198.18.0.1", "198.19.255.254", "0.0.0.1", "240.0.0.1"]) assert.ok(isPrivate(ip), ip);
   for (const ip of ["192.0.1.1", "198.17.255.255", "198.20.0.1", "8.8.8.8", "not-an-ip", "10.1"]) assert.ok(!isPrivate(ip), ip);
+});
+
+/** Keep the event loop busy for `ms` (what 100 parallel probes or a slow sandbox could do). */
+const busy = (ms: number) => { const end = Date.now() + ms; while (Date.now() < end) { /* spin */ } };
+
+test("P1: an answer that is waiting when a busy loop reaches the timeout wins (TCP and UDP): never a false 'blocked'", async () => {
+  // TCP: a real listener on loopback; the loop is blocked past the 20 ms timeout right after the connect is sent.
+  const server = createServer((c) => c.end());
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    for (let i = 0; i < 5; i++) {
+      const p = tcpProbe("127.0.0.1", port, 20);
+      // Busy right away (after the connect is issued on the next tick): the handshake completes in the kernel meanwhile.
+      process.nextTick(() => setImmediate(() => busy(150)));
+      assert.equal(await p, "connected", `round ${i}`);
+    }
+  } finally {
+    server.close();
+  }
+  // UDP: a real responder; the reply arrives while the loop is blocked past the 20 ms window.
+  const responder = createUdpSocket("udp4");
+  responder.on("message", (m, r) => responder.send(m, r.port, r.address));
+  await new Promise<void>((r) => responder.bind(0, "127.0.0.1", r));
+  try {
+    const udpPort = responder.address().port;
+    for (let i = 0; i < 5; i++) {
+      const p = udpProbe("127.0.0.1", udpPort, Buffer.from("x"), 20);
+      setTimeout(() => busy(150), 2);
+      assert.deepEqual((await p).replies, ["127.0.0.1"], `round ${i}`);
+    }
+  } finally {
+    responder.close();
+  }
 });
 
 /** A small seeded PRNG, so the equivalence test is reproducible. */

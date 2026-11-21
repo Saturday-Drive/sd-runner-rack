@@ -120,6 +120,8 @@ export function daemonConfigProblems(cfg: Record<string, unknown>, runtime?: Rac
 const RUNTIME_PATH = /^\/[A-Za-z0-9._\/-]+$/;
 /** Never a runtime from a place a user can write (enroll installs them under /opt/sdrr/runtimes). */
 const USER_WRITABLE = /^\/(home|tmp|var\/tmp|dev\/shm|run\/user)(\/|$)/;
+/** File names of plain runc / crun and their containerd shims (`runc`, `containerd-shim-runc-v2`, `crun`, ...). */
+const RUNC_BINARY = /(^|[-_.])(runc|crun)([-_.]|$)/i;
 
 /** Stable JSON (sorted keys at every level), so key order never matters but every key and value does. */
 function canonical(v: unknown): string {
@@ -144,7 +146,11 @@ function canonical(v: unknown): string {
  */
 function notExactlyRackConfig(cfg: Record<string, unknown>, runtime?: RackRuntime): string[] {
   const rts = (cfg["runtimes"] ?? {}) as Record<string, { path?: unknown; runtimeType?: unknown; options?: { ConfigPath?: unknown } }>;
-  const str = (v: unknown) => (typeof v === "string" && RUNTIME_PATH.test(v) && !v.includes("..") && !USER_WRITABLE.test(v) ? v : undefined);
+  // Shape only: the paths are NOT compared with the pins (install/pins.ts
+  // decides them; the kernel_identity self-test catches a host-kernel
+  // runtime). But never a runc binary or a runc shim under any name.
+  const str = (v: unknown) => (typeof v === "string" && RUNTIME_PATH.test(v) && !v.includes("..") && !USER_WRITABLE.test(v)
+    && !RUNC_BINARY.test(v.slice(v.lastIndexOf("/") + 1)) ? v : undefined);
   const paths: RuntimePaths = {};
   const runsc = str(rts[DOCKER_RUNTIME_NAME.gvisor]?.path);
   if (runsc) paths.runsc = runsc;

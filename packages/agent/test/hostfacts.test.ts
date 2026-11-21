@@ -52,6 +52,16 @@ test("P1: the control cache answers from memory on the same network, and measure
   const key = (over: Partial<Parameters<typeof networkKey>[0]> = {}) => networkKey({
     dev: "eth0", gw: "192.168.77.1", src: "192.168.77.20", hostIps: ["127.0.0.1", "192.168.77.20"], gatewayIp: "10.213.0.1", lanHosts: [], wan4: [], ...over,
   });
+  // An empty answer (the host reached nothing just now) is never cached: measured again next time.
+  {
+    const c = new ControlCache(CONTROL_TTL_MS, () => now);
+    c.setNetwork("n");
+    let calls = 0;
+    await c.get("10.213.0.1", [22], 4, async () => { calls++; return []; });
+    await c.get("10.213.0.1", [22], 4, async () => { calls++; return [22]; });
+    await c.get("10.213.0.1", [22], 4, async () => { calls++; return [99]; });
+    assert.equal(calls, 2, "the empty result was measured again; the non-empty one was cached");
+  }
   // No network known yet: never cached.
   await hostControlPorts("192.168.77.1", [22, 443], f.probe, 4, cache);
   assert.equal(cache.size, 0);

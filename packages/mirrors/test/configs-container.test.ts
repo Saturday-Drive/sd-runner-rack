@@ -202,6 +202,8 @@ test("S5: mirrorArgsProblems refuses every weaker or foreign argument (negative 
     ["host network", set("--network", "host"), /--network: bad value/],
     ["another address", set("--ip", "10.213.21.99"), /--ip: bad value/],
     ["root", set("--user", "0:0"), /--user: bad value/],
+    ["a possible host account", set("--user", "1000:1000"), /--user: bad value/],
+    ["a host-range gid", set("--user", `${npm.user.split(":")[0]}:1000`), /--user: bad value/],
     ["no pids limit", drop("--pids-limit"), /missing --pids-limit/],
     ["swap", set("--memory-swap", "4g"), /memory-swap/],
     ["tmpfs exec", set("--tmpfs", "/tmp:rw,size=64m"), /--tmpfs: bad value/],
@@ -233,9 +235,12 @@ test("S5: mirrorArgsProblems refuses every weaker or foreign argument (negative 
   assert.ok(mirrorArgsProblems([...d.slice(0, di), ...d.slice(di + 2)], dns, od).some((x) => /only the DNS cache, exactly -500/.test(x)));
   assert.ok(mirrorArgsProblems(d.map((x, i) => (i === di + 1 ? "-1000" : x)), dns, od).some((x) => /exactly -500/.test(x)));
   assert.ok(mirrorArgsProblems(d.map((x) => (x === "net.ipv4.ip_unprivileged_port_start=53" ? "net.ipv4.ip_unprivileged_port_start=0" : x)), dns, od).some((x) => /--sysctl .* is not allowed/.test(x)));
+  // A sysctl value with a tail is not the allowed value (the whole value is compared).
+  assert.ok(mirrorArgsProblems(d.map((x) => (x === "net.ipv4.ip_unprivileged_port_start=53" ? "net.ipv4.ip_unprivileged_port_start=53=x" : x)), dns, od).some((x) => /--sysctl .* is not allowed/.test(x)));
   // mirrorRunArgs itself refuses to hand out args the checker refuses (a catalog entry with a foreign sysctl).
   assert.throws(() => mirrorRunArgs({ ...npm, sysctls: { "kernel.shm_rmid_forced": "1" } }, o), /refusing weaker container args: .*--sysctl/);
   assert.throws(() => mirrorRunArgs({ ...npm, env: { ...npm.env, LD_PRELOAD: "/tmp/x.so" } }, o), /refusing weaker container args/);
+  assert.throws(() => mirrorRunArgs({ ...npm, user: "1000:1000" }, o), /refusing weaker container args: .*--user/);
 });
 
 test("S5: SANDBOX_RUNTIMES are exactly the runtimes the rack engine registers (no bench-only names)", () => {

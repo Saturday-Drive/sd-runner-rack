@@ -173,8 +173,11 @@ export class ControlCache {
     if (hit && this.now() - hit.at < this.ttlMs && this.now() >= hit.at) return [...hit.ports];
     const key = this.key;
     const ports2 = await measure();
-    // Stored only if the network didn't change while measuring.
-    if (this.key === key) this.entries.set(k, { at: this.now(), ports: [...ports2] });
+    // Stored only if the network didn't change while measuring, and only a
+    // non-empty answer: "the host reached nothing" (sshd restarting, say)
+    // is measured again next time, so a blip can't hold the gateway checks
+    // at pass-unverified (machine refused) for the whole TTL.
+    if (this.key === key && ports2.length) this.entries.set(k, { at: this.now(), ports: [...ports2] });
     return ports2;
   }
 }
