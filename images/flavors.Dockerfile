@@ -355,8 +355,13 @@ COPY wp/mariadb.cnf /opt/wp/mariadb.cnf
 COPY --chmod=0755 wp/wp-db wp/wp-test-setup wp/wp-tests-config /usr/local/bin/
 # One wp-tests-config.php per version, where the test bootstrap looks for it.
 # Everything under /opt/wp is root's and read-only for the job.
+# Files identical across versions are hard links (wp-pins.sh link_identical):
+# never write into an existing file under /opt/wp/<version> here (`>`, `>>`,
+# a per-file chmod), it would change every linked version. Only new files.
 RUN set -eux; \
+    test -z "$(find /opt/wp -mindepth 3 -name wp-tests-config.php -print -quit)"; \
     while read -r role v _; do wp-tests-config > "/opt/wp/$v/tests/wp-tests-config.php"; done < /opt/wp/versions; \
+    test -z "$(find /opt/wp -name wp-tests-config.php -links +1 -print -quit)"; \
     install -d -o 61000 -g 61000 -m 0700 /opt/wp-bake
 # The pre-installed databases, made by the job user with the job's own
 # settings (any failure fails the build), then handed to root read-only.

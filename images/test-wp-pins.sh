@@ -277,6 +277,8 @@ suggest_refuses() { # <name> <wanted error> <matrix file>
 }
 printf '{"matrix": {"include": [' > "$T/m.json";                                  suggest_refuses "malformed JSON" "not valid JSON" "$T/m.json"
 printf 'wpVersion: current\n' > "$T/m.json";                                       suggest_refuses "not JSON at all" "not valid JSON" "$T/m.json"
+: > "$T/m.json";                                                                    suggest_refuses "an empty file" "not valid JSON" "$T/m.json"
+{ matrix '"WordPress/WordPress#9.1.1"'; matrix '"current"'; } > "$T/m.json";        suggest_refuses "two JSON documents" "exactly one JSON document" "$T/m.json"
 printf '{"include":[{"wpVersion":"current"}]}\n' > "$T/m.json";                    suggest_refuses "no matrix key" "no non-empty .matrix.include" "$T/m.json"
 printf '{"matrix":{"include":[]}}\n' > "$T/m.json";                                 suggest_refuses "empty include" "no non-empty .matrix.include" "$T/m.json"
 printf '{"matrix":{"include":{"wpVersion":"current"}}}\n' > "$T/m.json";           suggest_refuses "include not a list" "no non-empty .matrix.include" "$T/m.json"

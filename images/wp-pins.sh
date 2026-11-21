@@ -311,7 +311,9 @@ unpin() {
 golden_versions() {
 	local m="$1" vals val v
 	[ -f "$m" ] || die "no matrix file $m"
-	jq -e . "$m" >/dev/null 2>&1 || die "$m: not valid JSON"
+	# Exactly one JSON document (jq reads several in a row, and every later
+	# check would only judge the last one).
+	[ "$(jq -s length "$m" 2>/dev/null)" = 1 ] || die "$m: not valid JSON (want exactly one JSON document)"
 	jq -e '(.matrix.include | type) == "array" and (.matrix.include | length) > 0' "$m" >/dev/null 2>&1 \
 		|| die "$m: no non-empty .matrix.include list (want nf-workflows templates/golden/e2e-matrix.json)"
 	# Each value as JSON (-c), so a control character or quote in it stays
@@ -367,7 +369,8 @@ suggest() {
 		echo "note: more than $MAX_GOLDEN golden versions: pin will refuse past MAX_GOLDEN (raise it by review, mind the image size)" >&2
 	fi
 	# wordpress.org's view of each version. An old patch release is
-	# "insecure" there: fine as a test target, never served (WP-TESTING 2.5).
+	# "insecure" there: fine as a test target, never served beyond the job's own loopback
+	# (WP-TESTING 2.5).
 	fetch "$STABLE_API" "$w/stable.json"
 	jq -e 'type == "object"' "$w/stable.json" >/dev/null 2>&1 || die "$STABLE_API: not a JSON object"
 	while read -r _ v; do
