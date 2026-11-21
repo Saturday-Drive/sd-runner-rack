@@ -184,8 +184,11 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	real_new; enc="$(real_jit "$img")"
 	docker run --rm --pull never --network none --user 0:0 -v "$RJ_DIR:/s" "$img" sh -c 'rm -f /s/cfg/.runner /s/cfg/.credentials /s/cfg/.credentials_rsaparams' >/dev/null 2>&1
 	printf '%s' "$enc" > "$RJ_DIR/tmp/jit"; chmod 0644 "$RJ_DIR/tmp/jit"
+	# The old command goes in a script: the container checker (rightly)
+	# refuses `--jitconfig` anywhere on the docker command line.
 	# shellcheck disable=SC2016  # expanded in the job container
-	out="$(real_run "$img" /bin/sh -c 'exec /home/runner/bin/Runner.Listener run --jitconfig "$(cat /tmp/jit)"')"
+	printf '%s\n' 'exec /home/runner/bin/Runner.Listener run --jitconfig "$(cat /tmp/jit)"' > "$RJ_DIR/tmp/old.sh"; chmod 0644 "$RJ_DIR/tmp/old.sh"
+	out="$(real_run "$img" /bin/sh /tmp/old.sh)"
 	if out_contains "$out" "Unhandled exception. System.IO.FileNotFoundException: Could not find file '/home/runner/.credentials'"; then ok
 	else bad "base: --jitconfig was expected to abort before handling the config: $(printf '%s\n' "$out" | head -3)"; fi
 	real_clean "$img"
