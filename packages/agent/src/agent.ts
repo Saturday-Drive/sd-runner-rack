@@ -101,10 +101,10 @@ export const REFUSED_RETRY_MS = 6 * 3_600_000;
 /**
  * The broker's answer when a slot is beyond the machine's slot count as the
  * broker counts it (RAM recorded at enrollment; the agent counts live RAM).
- * TODO(#40 broker PR): the code joins BROKER_ERROR_CODES in packages/shared
- * (HTTP 409) with the broker fix; until then it is matched as a string.
+ * A shared broker error code (packages/shared ERROR_HTTP_STATUS, HTTP 409,
+ * #42): typed as BrokerErrorCode, so a rename there fails the typecheck here.
  */
-export const SLOT_OUT_OF_RANGE = "slot_out_of_range";
+export const SLOT_OUT_OF_RANGE: BrokerErrorCode = "slot_out_of_range";
 /** The hold before the broker has answered any heartbeat. */
 export const FIRST_HEARTBEAT = "waiting for the first heartbeat";
 

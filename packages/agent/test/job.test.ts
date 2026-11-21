@@ -527,6 +527,10 @@ test("start-up: a machine whose first preflight fails says so in its first heart
 }));
 
 test("brokerErrorAction follows isRetryableBrokerError for every code in the shared contract", () => {
+  // The agent's sticky slot code is the broker's own (#42), with its status.
+  assert.ok((BROKER_ERROR_CODES as string[]).includes(SLOT_OUT_OF_RANGE));
+  assert.equal(ERROR_HTTP_STATUS[SLOT_OUT_OF_RANGE], 409);
+  assert.equal(brokerErrorAction(SLOT_OUT_OF_RANGE, 409), "slot");
   for (const code of BROKER_ERROR_CODES) {
     // slot_out_of_range (#40 B2) joins the contract with the broker fix: sticky for that slot, whatever its retryability.
     const want = (code as string) === SLOT_OUT_OF_RANGE ? "slot" : code === "unauthorized" || code === "forbidden" ? "refused" : code === "outdated" ? "outdated" : isRetryableBrokerError(code) ? "retry" : "fault";
