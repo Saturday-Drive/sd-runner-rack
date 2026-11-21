@@ -94,12 +94,12 @@ check_job() { # <name> <spec files that must run> <ctx args...>
 }
 
 # A golden E2E matrix row (nf-workflows e2e-matrix.json id 3), its values
-# unchanged (php as the JSON number), both spec files in Electron (the
-# default); then a current row in Chrome for Testing on one spec file (Chrome
-# for Testing 158 with Cypress 14.5.4 stops at a run's second spec file:
-# "* is not a valid URL", dev box 2026-11-21).
+# unchanged (php as the JSON number), and a current row, each running both
+# spec files: Electron (the default) and Chrome for Testing (held at 157:
+# Chrome 158 with Cypress 14.5.4 stops at a run's second spec file,
+# cypress-io/cypress#35195; images/flavors.Dockerfile).
 check_job "golden 6.9.7 php8.2 electron" 2 "WordPress/WordPress#6.9.7" 8.2 twentytwentythree electron
-check_job "current php8.4 chrome, one spec" 1 current 8.4 twentytwentyfive chrome-for-testing cypress/e2e/fixture.test.js
+check_job "current php8.4 chrome" 2 current 8.4 twentytwentyfive chrome-for-testing
 
 # Refusals before anything is set up, and a failing spec failing the job.
 refused() { # <name> <want> <ctx args...>

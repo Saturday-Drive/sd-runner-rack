@@ -25,7 +25,12 @@
 #   3. writes <dir>/core/wp-config.php (the socket, the test install's
 #      wptests_ tables, WP_HOME/WP_SITEURL = the URL, debug log on, fresh
 #      random salts, automatic updates off and WP_HTTP_BLOCK_EXTERNAL: a test
-#      site's HTTP API makes no outbound request) and <dir>/wp-cli.yml (path + url);
+#      site's HTTP API makes no outbound request) and <dir>/wp-cli.yml (path + url),
+#      and copies /opt/wp-e2e/sdrr-offline-wporg.php into
+#      <dir>/core/wp-content/mu-plugins/: WordPress.org's update and info API
+#      answers 503 inside the job, so core's update checks (wp-admin pages,
+#      cron) fail quietly instead of logging PHP warnings into debug.log
+#      (the plugin's header says what it changes and what it leaves alone);
 #   4. activates the theme (default twentytwentyfive) and /%postname%/
 #      permalinks with wp-cli on the chosen PHP;
 #   5. starts PHP's built-in web server as the job user, on 127.0.0.1:<port>
@@ -49,7 +54,7 @@
 # use them) and go with the job's container.
 #
 # Test hooks (images/test-wp-e2e-setup.sh): SDRR_WP_TEST_SETUP, SDRR_WP_DB,
-# SDRR_PHP_ROOT, SDRR_WP_CLI, SDRR_WP_E2E_ROUTER, SDRR_CURL. Test seams, not
+# SDRR_PHP_ROOT, SDRR_WP_CLI, SDRR_WP_E2E_ROUTER, SDRR_WP_E2E_MU_PLUGIN, SDRR_CURL. Test seams, not
 # a boundary: a job controls its own environment anyway. The root and address
 # refusals don't read them; the tmpfs refusal runs $SDRR_WP_DB (wp-db) check-dir.
 set -euo pipefail
@@ -60,6 +65,7 @@ WP_DB="${SDRR_WP_DB:-wp-db}"
 PHP_ROOT="${SDRR_PHP_ROOT:-/opt/php}"
 WP_CLI="${SDRR_WP_CLI:-/usr/local/bin/wp}"
 ROUTER="${SDRR_WP_E2E_ROUTER:-/opt/wp-e2e/router.php}"
+MU_PLUGIN="${SDRR_WP_E2E_MU_PLUGIN:-/opt/wp-e2e/sdrr-offline-wporg.php}"
 CURL="${SDRR_CURL:-curl}"
 DIR="${SDRR_WP_DIR:-/tmp/sdrr-wp}"
 TIMEOUT="${SDRR_WP_E2E_TIMEOUT:-30}"
@@ -109,13 +115,24 @@ write_config() { # <core> <socket> <url>
 		printf "define( 'WP_HOME', '%s' );\ndefine( 'WP_SITEURL', '%s' );\n" "$url" "$url"
 		# The toolkit's wp-env settings (wp/e2e/toolkit/config/.wp-env.json).
 		printf "define( 'WP_DEBUG', true );\ndefine( 'WP_DEBUG_LOG', true );\ndefine( 'WP_DEBUG_DISPLAY', false );\ndefine( 'SCRIPT_DEBUG', true );\n"
-		# A test site: no update checks, and WordPress's HTTP API makes no outbound
-		# request (localhost is still allowed). Raw curl in a plugin isn't covered:
-		# the job's network rules are the control.
+		# A test site: no automatic updates, and WordPress's HTTP API makes no
+		# outbound request (localhost is still allowed). Raw curl in a plugin isn't
+		# covered: the job's network rules are the control. Update CHECKS still
+		# run; the mu-plugin (install_mu_plugin) keeps them from warning.
+		# Not DISABLE_WP_CRON: plugins under test schedule their own events.
 		printf "define( 'AUTOMATIC_UPDATER_DISABLED', true );\ndefine( 'WP_AUTO_UPDATE_CORE', false );\ndefine( 'WP_HTTP_BLOCK_EXTERNAL', true );\n"
 		printf "\$table_prefix = 'wptests_';\n"
 		printf "if ( ! defined( 'ABSPATH' ) ) {\n\tdefine( 'ABSPATH', __DIR__ . '/' );\n}\nrequire_once ABSPATH . 'wp-settings.php';\n"
 	} > "$core/wp-config.php"
+}
+
+# The offline WordPress.org mu-plugin, into this job's own copy of core (the
+# copy is the job's; the image's file stays root-owned and read-only).
+install_mu_plugin() { # <core>
+	local dest="$1/wp-content/mu-plugins"
+	mkdir -p "$dest" || die "can't create $dest"
+	cp "$MU_PLUGIN" "$dest/sdrr-offline-wporg.php" || die "can't copy $MU_PLUGIN into $dest"
+	chmod 0644 "$dest/sdrr-offline-wporg.php"
 }
 
 alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
@@ -131,6 +148,8 @@ setup() {
 	[[ "$DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "SDRR_WP_DIR '$DIR' must be absolute and use only A-Z a-z 0-9 . _ - /"
 	"$WP_DB" check-dir "$DIR"
 	phpbin="$(php_bin "$php")"
+	# Before anything is set up: without it, every update check warns.
+	[ -f "$MU_PLUGIN" ] || die "no $MU_PLUGIN: this image's wp-e2e flavor is incomplete"
 	t0="$(date +%s%N)"
 	url="http://$host:$port"
 
@@ -148,6 +167,7 @@ setup() {
 	[ -f "$WP_CORE_DIR/wp-content/themes/$theme/style.css" ] || die "theme '$theme' isn't bundled with WordPress $WP_VERSION (it has: $(cd "$WP_CORE_DIR/wp-content/themes" && ls -d */ 2>/dev/null | tr -d / | tr '\n' ' '))"
 
 	write_config "$WP_CORE_DIR" "$SDRR_WP_DB_SOCKET" "$url"
+	install_mu_plugin "$WP_CORE_DIR"
 	printf 'path: %s\nurl: %s\n' "$WP_CORE_DIR" "$url" > "$DIR/wp-cli.yml"
 	WP_CLI_CONFIG_PATH="$DIR/wp-cli.yml" "$phpbin" "$WP_CLI" theme activate "$theme" >&2 || die "wp-cli couldn't activate theme $theme"
 	# Pretty permalinks, as on a wp-env site; the router sends them to index.php.

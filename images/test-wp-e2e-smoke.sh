@@ -4,7 +4,9 @@
 # uid 61000, fresh scratch on disk), wp-e2e-setup serves a baked WordPress on
 # 127.0.0.1 and the baked Cypress runs images/wp-e2e/smoke/ against it in
 # the baked browsers: front page with the chosen theme, a wp-admin login, a
-# REST and a pretty-permalink route. Nothing is downloaded: the smoke project
+# REST and a pretty-permalink route, and a second spec file in the same run
+# (each run must get past the switch to its second spec file: Chrome 158 with
+# Cypress < 16.3.0 stops there). Nothing is downloaded: the smoke project
 # uses the toolkit's locked node_modules from the image.
 # Needs Docker and the built image; skips (exit 0) when either is missing.
 # Run: bash images/test-wp-e2e-smoke.sh [image]   (default sdrr-flavor/wp-e2e:dev)
@@ -64,9 +66,13 @@ check_run() { # <name> <wp> <php> <theme> <browser...>
 		n=$((n + 1))
 		out_contains "$out" "== cypress run --browser $b" && ok || bad "$name: $b never ran"
 	done
-	# Every browser run passed its three tests and exited 0.
+	# Every browser run started both spec files, passed all four tests in them
+	# and exited 0. The pass count is what catches Chrome 158 + Cypress < 16.3.0:
+	# that run prints the second "Running:" line, then dies with "* is not a
+	# valid URL" (checked against a 158 image, 2026-11-21).
+	[ "$(printf '%s\n' "$out" | grep -cE 'Running: +[a-z]+\.cy\.js +\(2 of 2\)')" = "$n" ] && ok || bad "$name: not every run started two spec files"
 	[ "$(printf '%s\n' "$out" | grep -c '^rc=0$')" = "$n" ] && ok || bad "$name: a cypress run failed"
-	[ "$(printf '%s\n' "$out" | grep -cE 'All specs passed!.*\b3\b')" = "$n" ] && ok || bad "$name: not every run passed 3 tests"
+	[ "$(printf '%s\n' "$out" | grep -cE 'All specs passed! +[^ ]+ +4 +4 ')" = "$n" ] && ok || bad "$name: not every run passed 4 tests in 2 spec files"
 }
 
 check_run "latest php8.3" latest 8.3 twentytwentyfive chrome-for-testing electron

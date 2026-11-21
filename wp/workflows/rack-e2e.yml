@@ -83,8 +83,7 @@ on:
       browser:
         description: >-
           electron (Cypress's own, the default) or chrome-for-testing (the image's Chrome; Cypress finds nothing for chrome).
-          Chrome for Testing 158 with Cypress 14.5.4 stops at the second spec file of a run ("* is not a valid URL",
-          seen on the dev box 2026-11-21), so use it only with a spec that matches one file.
+          The image's Chrome for Testing is held at 157 (158 stops Cypress 14.5.4 at a run's second spec file).
         type: string
         required: false
         default: electron

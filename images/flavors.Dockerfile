@@ -406,16 +406,29 @@ ARG TARGETARCH
 ARG CYPRESS_VERSION=14.5.4
 ARG CYPRESS_SHA256_X64=9461fc54dadc6b2d018c428522d520882d057ed826cda40ebc9272aaceece4bb
 ARG CYPRESS_SHA512_X64=a3ee6dda87fec955cf4c4aff8e26043ed19cbf94aeec5bce9ad6458833ad235ce8cb0f54c3022290d837c4b33f12f40e421f0029b67b8b877939d1e1211459e1
-# Chrome for Testing 158.0.8127.36, the Stable channel on 2026-11-20 (the same
-# version as google-chrome-stable in Google's signed apt repository that day).
-# Why not that .deb: Google's repository serves only the current build
-# (older pool files return 404, checked 2026-11-20), so an exact pin would
-# break the build at every Chrome release; Chrome for Testing keeps each
-# version at a fixed URL and is what Cypress recommends. Its trade-off: no
-# signature, so this SHA-256 (our download, 2026-11-20; it matched the MD5
-# Google Cloud Storage publishes) is the control. docs/WP-TESTING.md 2.5.
-ARG CHROME_VERSION=158.0.8127.36
-ARG CHROME_SHA256_X64=dba9cc838e1ce269c33ea68170881127bd15d078fc3ca5891c90802819a4d7c7
+# Chrome for Testing 157.0.8103.78, the last 157 build. HELD below 158 on
+# purpose: Chrome 158 rejects the CDP call Cypress makes between spec files
+# (Storage.clearDataForOrigin with origin '*'; Chromium commit bdfe61c, first
+# in 158.0.8108.0), so every Cypress before 16.3.0 stops at the second spec
+# of a `cypress run` with "* is not a valid URL" (cypress-io/cypress#35195,
+# fixed in 16.3.0). The toolkit asks for Cypress ^14, so Chrome moves past 157
+# only after the toolkit moves to Cypress >= 16.3.0
+# (packages/mirrors/test/wp-e2e-flavor.test.ts refuses 158+ with an older
+# Cypress; images/test-wp-e2e-smoke.sh runs two specs in each browser). The
+# cost: a Chrome major that no longer gets security fixes, online in a rack
+# job (only LAN ranges are blocked), so third-party content a page loads
+# could exploit it and run code as the job user in the job's sandbox, where
+# the job's own code runs anyway (Cypress's Electron, Chromium 130, is older
+# still). Accepted in docs/THREAT-MODEL.md; docs/WP-TESTING.md 2.5.
+# Why Chrome for Testing, not the google-chrome-stable .deb: Google's
+# repository serves only the current build (older pool files return 404,
+# checked 2026-11-20), so an exact pin would break the build at every Chrome
+# release; Chrome for Testing keeps each version at a fixed URL and is what
+# Cypress recommends. Its trade-off: no signature, so this SHA-256 (our
+# download, 2026-11-21; it matched the MD5 Google Cloud Storage publishes,
+# n3ml73xVw0ZMdH0ruvsZVg==) is the control.
+ARG CHROME_VERSION=157.0.8103.78
+ARG CHROME_SHA256_X64=9223832977a13db3646201b1341c1f9cf08afa3ceae92540116d7b0c062364fb
 RUN set -eux; \
     [ "${TARGETARCH:-amd64}" = amd64 ] || { echo "wp-e2e is amd64 only (no Chrome for Testing for ${TARGETARCH})"; exit 1; }; \
     bash /fetch/fetch-e2e.sh cypress "$CYPRESS_VERSION" "$CYPRESS_SHA256_X64" "$CYPRESS_SHA512_X64" /out/cypress-cache; \
@@ -515,7 +528,7 @@ COPY --from=fetch-e2e /out/chrome/chrome-linux64 /opt/chrome
 COPY --from=e2e-toolkit /build/toolkit /opt/wp-e2e/toolkit
 RUN set -eux; \
     ln -s /opt/chrome/chrome /usr/local/bin/chrome; \
-    /opt/chrome/chrome --version | grep -qE '^Google Chrome for Testing 158\.0\.8127\.36 *$'; \
+    /opt/chrome/chrome --version | grep -qE '^Google Chrome for Testing 157\.0\.8103\.78 *$'; \
     printf 'chrome-for-testing\t%s\ncypress\t%s\n' "$(/opt/chrome/chrome --version | sed 's/ *$//')" 14.5.4 >> /opt/wp-e2e/packages.txt
 
 # `cypress verify` once, at build, as the job user, on a copy of the cache it
@@ -535,6 +548,8 @@ COPY --from=fetch-e2e /out/cypress-cache /opt/cypress-cache
 COPY --from=e2e-verify --chown=0:0 --chmod=0644 /opt/cypress-verify/14.5.4/binary_state.json /opt/cypress-cache/14.5.4/binary_state.json
 COPY --from=e2e-toolkit /build/data /opt/wp-e2e/data
 COPY wp-e2e/router.php /opt/wp-e2e/router.php
+# wp-e2e-setup copies it into each job's WordPress (offline WordPress.org API: no update-check warnings).
+COPY --chmod=0644 wp-e2e/sdrr-offline-wporg.php /opt/wp-e2e/sdrr-offline-wporg.php
 COPY --chmod=0755 wp-e2e/wp-e2e-setup /usr/local/bin/wp-e2e-setup
 ENV CYPRESS_CACHE_FOLDER=/opt/cypress-cache \
     CYPRESS_INSTALL_BINARY=0 \
