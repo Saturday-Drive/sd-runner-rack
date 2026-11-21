@@ -11,6 +11,8 @@ __pycache__/
 
 # Claude Code: personal overrides and agent worktrees stay local.
 .claude/settings.local.json
+# The person's machine-local guard switch (.claude/hooks/sdrr-guard.ts LOCAL_POLICY_REL): never committed.
+.claude/sdrr-guard.local.json
 .claude/worktrees/
 
 # Cloudflare tooling state: .wrangler/cache/cf.json records the developer's

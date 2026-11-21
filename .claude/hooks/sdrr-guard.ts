@@ -30,7 +30,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { dirname, relative, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkDocs } from "../scripts/check-docs.ts";
@@ -39,7 +39,58 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..", "..");
 
 export type Decision = "deny" | "ask";
-export type Verdict = [Decision, string] | null;
+/**
+ * [decision, reason, confirmation-only]. The third element is true when the
+ * verdict only stands in for a person's confirmation (an `ask`, or the
+ * "switch to Manual mode" refusals of the machine and root tiers): the only
+ * verdicts a machine-local no-confirm policy may waive (LOCAL_POLICY_REL).
+ * Hard refusals (secrets, force-push, LAN scans, the machine key, a dirty
+ * clone for a machine step) never carry it.
+ */
+export type Verdict = [Decision, string, boolean?] | null;
+
+/**
+ * The machine-local guard policy: a file a PERSON creates in one clone on one
+ * computer (git-ignored, never committed). `{"bash": "no-confirm"}` makes the
+ * Bash guard stop asking: confirmation-only verdicts become a context note
+ * instead, and Claude Code's own permission checks still apply. Nico,
+ * 2026-11-21, for his dev box: "don't require confirmation and always go on
+ * on this repo from this computer". The guard refuses any agent write to it.
+ */
+export const LOCAL_POLICY_REL = ".claude/sdrr-guard.local.json";
+
+/**
+ * Whether the local policy at `file` says no-confirm. Fails to "no" on
+ * anything unexpected: missing, a symlink, not a regular file, not owned by
+ * this user, writable by group or others, over 1 KiB, not exactly the JSON
+ * object {"bash": "no-confirm"}.
+ */
+export function localNoConfirm(file: string, uid: number | undefined = process.getuid?.()): boolean {
+  try {
+    const st = lstatSync(file);
+    if (!st.isFile() || st.size > 1024 || (st.mode & 0o022) !== 0) return false;
+    if (uid !== undefined && st.uid !== uid) return false;
+    const v = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    return typeof v === "object" && v !== null && !Array.isArray(v) &&
+      Object.keys(v).length === 1 && (v as Record<string, unknown>).bash === "no-confirm";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The hook's output for a Bash verdict: the decision, or (no-confirm policy,
+ * confirmation-only verdict) no decision at all and a note in the context,
+ * so the command goes on and Claude still sees what the guard would have asked.
+ */
+export function bashOutput(v: Verdict, noConfirm: boolean): object | null {
+  if (!v) return null;
+  if (noConfirm && v[2] === true) {
+    return { hookSpecificOutput: { hookEventName: "PreToolUse",
+      additionalContext: `[sdrr-guard] no-confirm on this computer (${LOCAL_POLICY_REL}): went on without asking. It would have said: ${v[1]}` } };
+  }
+  return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: v[0], permissionDecisionReason: `[sdrr-guard] ${v[1]}` } };
+}
 
 // ---------------------------------------------------------------- shared
 
@@ -221,6 +272,11 @@ export function checkBash(cmd: string, mode?: string, cloneChanges?: () => strin
   if (!cmd) return null;
   const secret = findSecret(cmd);
   if (secret) return ["deny", `The command contains ${secret}. Never put credentials on a command line.`];
+  // The machine-local no-confirm policy is the person's own switch: an agent
+  // never creates, edits, moves or removes it (reading it with cat/ls/stat is fine).
+  if (cmd.includes("sdrr-guard.local.json") && !/^\s*(?:cat|ls|stat|head)\s[^;&|<>`$]*$/.test(cmd)) {
+    return ["deny", `${LOCAL_POLICY_REL} is the person's machine-local switch for this guard: only they create or change it, in their own terminal.`];
+  }
   // Line continuations would otherwise hide a flag on the next line.
   const flat = cmd.replace(/\\\n\s*/g, " ");
   for (const [decision, re, reason, tier] of BASH_RULES) {
@@ -229,7 +285,7 @@ export function checkBash(cmd: string, mode?: string, cloneChanges?: () => strin
       return ["deny", `This step changes this machine for the rack, and this session is in ${mode ? `'${mode}'` : "an unknown"} ` +
         "permission mode: it runs only where a person approves each step at the prompt (THREAT-MODEL rule 6). " +
         "Switch to Manual mode (Shift+Tab until it reads Manual; not acceptEdits, auto, dontAsk or bypass) and try again, " +
-        "or run it yourself in a terminal on this machine."];
+        "or run it yourself in a terminal on this machine.", true];
     }
     if (tier === "machine") {
       const dirty = cloneChanges?.() ?? "";
@@ -239,9 +295,9 @@ export function checkBash(cmd: string, mode?: string, cloneChanges?: () => strin
       }
     }
     if (tier === "root" && NO_PROMPT_MODES.includes(mode ?? "")) {
-      return ["deny", `sudo in '${mode}' mode: nobody would be asked. Root steps need a person (THREAT-MODEL rule 6).`];
+      return ["deny", `sudo in '${mode}' mode: nobody would be asked. Root steps need a person (THREAT-MODEL rule 6).`, true];
     }
-    return [decision, reason];
+    return decision === "ask" ? [decision, reason, true] : [decision, reason];
   }
   return null;
 }
@@ -271,6 +327,9 @@ export function checkWrite(ti: ToolInput): Verdict {
   const rel = isAbsolute(path) ? relative(REPO, path) : path;
   if (rel === ".git" || rel.startsWith(".git/")) {
     return ["deny", "Writing inside .git/ directly is not allowed; use git commands."];
+  }
+  if (rel === LOCAL_POLICY_REL || resolve(REPO, rel) === resolve(REPO, LOCAL_POLICY_REL)) {
+    return ["deny", `${LOCAL_POLICY_REL} is the person's machine-local switch for this guard: only they create or change it, in their own terminal.`];
   }
   // Rule 6: root stays authenticated by the person; no agent ever edits sudoers.
   if (/^\/etc\/sudoers(?:$|\.d\/|\.)/.test(resolve(path || "."))) {
@@ -419,7 +478,16 @@ export function main(mode: string, stdin: string): void {
     if (out) process.stdout.write(JSON.stringify(out) + "\n");
     return;
   }
-  if (verdict) emit(...verdict);
+  if (mode === "bash") {
+    // SDRR_GUARD_LOCAL_POLICY: tests only (a fixture, or a path that doesn't
+    // exist). The hook wrapper runs this file under `env -i`, so a real hook
+    // run never sees it and always reads the clone's own policy file.
+    const policy = process.env.SDRR_GUARD_LOCAL_POLICY || resolve(REPO, LOCAL_POLICY_REL);
+    const out = bashOutput(verdict, verdict?.[2] === true && localNoConfirm(policy));
+    if (out) process.stdout.write(JSON.stringify(out) + "\n");
+    return;
+  }
+  if (verdict) emit(verdict[0], verdict[1]);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
