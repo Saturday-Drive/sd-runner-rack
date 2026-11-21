@@ -3,8 +3,10 @@
  * really builds. The agent serves a runner labelled with several flavors with
  * the RICHEST one (packages/agent/src/job.ts flavorFor), which is only safe
  * while every flavor's image contains everything below it. This test parses
- * the Dockerfile and fails CI when a FROM line, an ENV override or a
- * WORKDIR/ENTRYPOINT/CMD/SHELL change would break that superset property.
+ * the Dockerfile and fails CI when a FROM line, an ENV override, a
+ * WORKDIR/ENTRYPOINT/CMD/SHELL change, or a package removal / delete outside
+ * the stage's own build leftovers would break that superset property. It is
+ * static: a COPY that overwrites a lower flavor's file is not caught.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -21,6 +23,31 @@ const CONTRACT = parseFlavorContract(readFileSync(join(REPO, "images", "flavors.
 
 /** Image settings a later stage could change for everything built on it. */
 const RUNTIME_OPS = new Set(["WORKDIR", "ENTRYPOINT", "CMD", "SHELL"]);
+// USER is left out on purpose: every flavor stage switches to root to build and
+// ends as 61000:61000, which flavors-dockerfiles.test.ts and the hardened
+// container args (--user) already enforce.
+
+/**
+ * What a stage above base may delete: only its own build leftovers (apt lists,
+ * the wp bake dir, /tmp). Anything else could take away a tool a lower flavor
+ * provides, and a lower-flavor job would then miss it in this image.
+ */
+const REMOVABLE = /^(\/var\/lib\/apt\/lists\/\*|\/opt\/wp-bake|\/tmp\/\S*)$/;
+
+/** Why a RUN in a stage above base could remove something a lower flavor has ([] = adds only). */
+function removalProblems(run: string): string[] {
+  const p: string[] = [];
+  for (const cmd of run.split(/;|&&|\|\||\|/)) {
+    const t = cmd.trim().split(/\s+/).filter(Boolean);
+    if (/\b(apt-get|apt)\s+(purge|remove|autoremove)\b|--auto-remove|\bdpkg\s+(-r|-P|--remove|--purge)\b/.test(cmd)) p.push(`removes packages: ${cmd.trim()}`);
+    else if (t[0] === "find" && /-delete\b|-exec\s+rm\b/.test(cmd)) p.push(`deletes with find: ${cmd.trim()}`);
+    else if (t[0] === "rm" || t[0] === "unlink") {
+      const bad = t.slice(1).filter((a) => !a.startsWith("-") && !REMOVABLE.test(a));
+      if (bad.length) p.push(`deletes ${bad.join(" ")}`);
+    }
+  }
+  return p;
+}
 
 interface Stage { name: string; from: string; ops: Array<{ op: string; args: string }> }
 
@@ -86,6 +113,7 @@ export function chainProblems(text: string, targets: ReadonlyMap<string, string>
             else inherited.set(k, s.name);
           }
         }
+        if (op === "RUN" && s !== baseStage) for (const r of removalProblems(args)) p.push(`${s.name}: RUN ${r}: a lower-flavor job in the ${flavor} image could miss it`);
         if (RUNTIME_OPS.has(op) && s !== baseStage) p.push(`${s.name}: ${op} above the base stage changes how every lower-flavor job runs in the ${flavor} image`);
       }
     }
@@ -135,6 +163,12 @@ test("the chain check refuses a Dockerfile (or a declaration) that breaks the su
     // Runtime settings changed above base.
     [DOCKERFILE.replace("ENV SDRR_WP_DIR=/tmp/sdrr-wp", "ENV SDRR_WP_DIR=/tmp/sdrr-wp\nWORKDIR /opt/wp"), /wp: WORKDIR above the base stage/],
     [DOCKERFILE.replace("COPY wp-e2e/router.php", "ENTRYPOINT [\"/usr/local/bin/wp-e2e-setup\"]\nCOPY wp-e2e/router.php"), /wp-e2e: ENTRYPOINT above the base stage/],
+    // Removing what a lower flavor installed.
+    [DOCKERFILE.replace("FROM node AS php\n", "FROM node AS php\nRUN rm -rf /opt/node22\n"), /php: RUN deletes \/opt\/node22/],
+    [DOCKERFILE.replace("FROM php AS wp\n", "FROM php AS wp\nRUN set -eux; apt-get purge -y git; true\n"), /wp: RUN removes packages/],
+    [DOCKERFILE.replace("FROM wp AS wp-e2e-libs\n", "FROM wp AS wp-e2e-libs\nRUN apt-get install -y --auto-remove xvfb\n"), /wp-e2e-libs: RUN removes packages/],
+    [DOCKERFILE.replace("FROM wp-e2e-libs AS wp-e2e\n", "FROM wp-e2e-libs AS wp-e2e\nRUN find /usr/local/bin -name wp-db -delete\n"), /wp-e2e: RUN deletes with find/],
+    [DOCKERFILE.replace("FROM node AS php\n", "FROM node AS php\nRUN unlink /usr/local/bin/gh\n"), /php: RUN deletes \/usr\/local\/bin\/gh/],
     // A stage renamed away.
     [DOCKERFILE.replace("FROM php AS wp", "FROM php AS wordpress"), /wp: no build stage wp/],
     // The declaration itself wrong (php declared on base) against the real Dockerfile.
