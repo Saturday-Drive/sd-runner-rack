@@ -80,11 +80,14 @@ test("slots: 1 below 16 GB, 2 from 16 GB; a slot beyond the machine's is refused
   const w = await World.create();
   await w.tick();
   const small = await w.approved();
-  assert.equal((await jit(w, small, 1)).status, 400);
+  // Its own code (#40 B2): 409 slot_out_of_range, never forbidden or bad_request.
+  const out = await jit(w, small, 1);
+  assert.equal(out.status, 409);
+  assert.equal(((await out.json()) as { error: string }).error, "slot_out_of_range");
   const big = await w.approved("tok-bob", { ...FACTS, ram_gib: 31.2 });
   assert.equal((await jit(w, big, 0)).status, 201);
   assert.equal((await jit(w, big, 1)).status, 201);
-  assert.equal((await jit(w, big, 2)).status, 400);
+  assert.equal((await jit(w, big, 2)).status, 409, "slot_out_of_range");
   assert.equal((await w.signed(big, "POST", "/jit", { slot: -1 })).status, 400);
   assert.equal((await w.signed(big, "POST", "/jit", { slot: 0, name: "my-name", labels: ["gpu"] })).status, 400, "a machine can't pick name or labels");
 });
@@ -138,7 +141,7 @@ test("a small machine (3.2 GiB) gets one slot and is minted with sd-rack-small, 
   assert.ok(labels.includes("sd-rack-small") && labels.includes("ram-2gb"), labels.join(","));
   assert.ok(!labels.includes("sd-rack"), "a normal rack job must not be able to match it");
   for (const run of w.gh.runners.values()) w.gh.runners.delete(run.id);
-  assert.equal((await jit(w, small, 1)).status, 400, "one slot only");
+  assert.equal((await jit(w, small, 1)).status, 409, "one slot only (slot_out_of_range)");
   assert.deepEqual(w.gh.violations, []);
 });
 

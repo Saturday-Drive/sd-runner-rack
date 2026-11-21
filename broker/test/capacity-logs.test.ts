@@ -9,6 +9,7 @@ import { OIDC_ISSUER } from "../src/oidc.ts";
 import { LogRejected, MAX_DECOMPRESSED_BYTES, processLog, redact } from "../src/logs.ts";
 import { isAcceptableMachineKey } from "@sdrr/shared";
 import { WebhookAlerter } from "../src/alerts.ts";
+import { RUNNERS_TTL_MS } from "../src/cache.ts";
 import { FACTS, World, mintJwt } from "./helpers/world.ts";
 
 const oidc = async (w: World, over: Record<string, unknown> = {}) => await mintJwt({ alg: "RS256", kid: "k1" }, {
@@ -37,6 +38,8 @@ test("capacity: an img-wp-e2e request counts only runners of machines in the 8 G
   const w = await World.create();
   const tok = await oidc(w);
   const idle = async (labels: string) => ((await (await w.req("GET", `/capacity?labels=${labels}`, { headers: { authorization: `Bearer ${tok}` } })).json()) as { idle: number }).idle;
+  // Each step reads GitHub afresh: past the per-isolate runner-list cache (#40 P3, tested on its own below).
+  const fresh = () => w.advance(RUNNERS_TTL_MS);
   await w.tick();
   const below = await w.enroll("tok-member", { ...FACTS, ram_gib: 6.6 });
   const at = await w.enroll("tok-bob", { ...FACTS, ram_gib: 7.1 });
@@ -45,8 +48,10 @@ test("capacity: an img-wp-e2e request counts only runners of machines in the 8 G
   w.gh.addRunner({ name: `sdrr-${below.id}-0-1`, status: "online", busy: false, labels: e2e });
   w.gh.addRunner({ name: "sdrr-zzzzzzzzzz-0-1", status: "online", busy: false, labels: e2e }); // no such machine
   assert.equal(await idle("self-hosted,sd-rack,img-wp-e2e"), 0, "a below-floor machine's (or unknown machine's) runner is never rack capacity for E2E");
+  fresh();
   assert.equal(await idle("self-hosted,sd-rack"), 2, "other requests count them as before");
   w.gh.addRunner({ name: `sdrr-${at.id}-0-1`, status: "online", busy: false, labels: e2e });
+  fresh();
   assert.equal(await idle("self-hosted,sd-rack,img-wp-e2e"), 1, "the 8 GB class machine counts");
 });
 

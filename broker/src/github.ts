@@ -10,7 +10,8 @@
  *
  * Two kinds of credentials:
  *   - the installation token (from the App JWT), scoped down when requested
- *     to organization_self_hosted_runners only;
+ *     to INSTALLATION_TOKEN_PERMISSIONS (self-hosted runners write,
+ *     metadata read, members read);
  *   - a person's user token (from the device flow), used once per request to
  *     learn who they are and whether they're in the org / admin team. Never
  *     stored, never logged.
@@ -85,9 +86,33 @@ export interface GitHubApp {
   /** A repo in the org by name, or null when GitHub says 404 (missing, or not visible to the App). */
   getOrgRepo(name: string): Promise<OrgRepo | null>;
   runnerDeprecation(version: string): Promise<Deprecation>;
-  /** Is this login an org member right now? (installation token: the owner isn't there to lend a token). */
-  isOrgMemberLogin(login: string): Promise<boolean>;
+  /**
+   * Is this login an org member right now? (installation token: the owner
+   * isn't there to lend a token). "not_member" only on a definitive answer
+   * (see ownerMembership below); anything ambiguous is "unknown", never
+   * "not_member", because "not_member" locks the machine out for good.
+   */
+  ownerMembership(login: string): Promise<Membership>;
 }
+
+/** The owner check's answer. Only "not_member" may ever lead to markOwnerLeft. */
+export type Membership = "member" | "not_member" | "unknown";
+
+/**
+ * What the broker asks for in every installation token (#40 S1). `members:
+ * read` is what the membership checks (ownerMembership, isOrgMember,
+ * isAdmin) need: docs.github.com "Permissions required for GitHub Apps",
+ * Organization permissions for "Members" (read) lists GET
+ * /orgs/{org}/members/{username}, /orgs/{org}/memberships/{username} and
+ * /orgs/{org}/teams/{team_slug}/memberships/{username}. Without it they fail.
+ * The App itself must hold each of these (ADMIN-SETUP §1), or GitHub refuses
+ * the token and the broker gets no token at all (fail closed).
+ */
+export const INSTALLATION_TOKEN_PERMISSIONS = Object.freeze({
+  organization_self_hosted_runners: "write",
+  metadata: "read",
+  members: "read",
+});
 
 export interface GitHubUsers {
   /** Login of the token's user, or null if the token is invalid. */
@@ -122,7 +147,8 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
   private readonly fetchFn: Fetch;
   private readonly nowS: () => number;
   private key: CryptoKey | null = null;
-  private token: { value: string; expiresAtS: number } | null = null;
+  /** `permissions`: what GitHub says the token was granted (its answer's `permissions`), null when it didn't say. */
+  private token: { value: string; expiresAtS: number; permissions: Record<string, string> | null } | null = null;
 
   constructor(o: GitHubOptions) {
     this.o = { appId: o.appId, installationId: o.installationId, privateKeyPem: o.privateKeyPem };
@@ -167,20 +193,32 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
   }
 
   /**
-   * Cached until a minute before it expires; scoped to self-hosted runners
-   * plus read-only repository metadata (the watchdog's workflow-repository
-   * check, GET /repos).
+   * Cached until a minute before it expires; scoped to exactly
+   * INSTALLATION_TOKEN_PERMISSIONS: self-hosted runners, read-only
+   * repository metadata (the watchdog's workflow-repository check, GET
+   * /repos) and read-only members (the membership checks).
    */
   private async installationToken(): Promise<string> {
     const now = this.nowS();
     if (this.token && this.token.expiresAtS - 60 > now) return this.token.value;
     const r = await this.call("POST", `/app/installations/${this.o.installationId}/access_tokens`, "app-jwt",
-      { permissions: { organization_self_hosted_runners: "write", metadata: "read" } });
+      { permissions: { ...INSTALLATION_TOKEN_PERMISSIONS } });
     if (r.status !== 201) throw new GitHubError(r.status, "refused an installation token");
-    const j = (await r.json()) as { token?: unknown; expires_at?: unknown };
+    const j = (await r.json()) as { token?: unknown; expires_at?: unknown; permissions?: unknown };
     if (typeof j.token !== "string" || typeof j.expires_at !== "string") throw new GitHubError(r.status, "returned a malformed installation token");
-    this.token = { value: j.token, expiresAtS: Math.floor(Date.parse(j.expires_at) / 1000) };
+    const p = j.permissions;
+    const permissions = p && typeof p === "object" && !Array.isArray(p)
+      ? Object.fromEntries(Object.entries(p as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === "string"))
+      : null;
+    this.token = { value: j.token, expiresAtS: Math.floor(Date.parse(j.expires_at) / 1000), permissions };
     return j.token;
+  }
+
+  /** Does the current installation token carry Members read (as GitHub reported when it issued it)? */
+  private async tokenHasMembers(): Promise<boolean> {
+    await this.installationToken();
+    const m = this.token?.permissions?.["members"];
+    return m === "read" || m === "write";
   }
 
   // ---------------------------------------------------------------- GitHubApp
@@ -284,12 +322,35 @@ export class GitHubClient implements GitHubApp, GitHubUsers {
     return { runner_version: version, registration_deprecates_at: d("registration_deprecates_at"), runtime_deprecates_at: d("runtime_deprecates_at") };
   }
 
-  async isOrgMemberLogin(login: string): Promise<boolean> {
+  /**
+   * The daily owner check (#40 S1). "not_member" locks the machine out for
+   * good (markOwnerLeft), so it needs a definitive answer, all of:
+   *   1. GET /orgs/{org}/members/{login} answers 404 (documented: "Not Found
+   *      if requester is an organization member and user is not a member");
+   *   2. the installation token provably holds Members read: GitHub listed
+   *      `members` in the `permissions` it granted the token. Without that,
+   *      a 404 (or 403) may only mean the token can't see members: GitHub's
+   *      docs don't say which status a missing permission gets (🔶);
+   *   3. GET /orgs/{org}/memberships/{login} agrees: 404, or a state other
+   *      than "active" (an invitation is not membership).
+   * 204 is "member". Every other answer (403, 5xx, a contradiction between
+   * the two endpoints, a token without Members) is "unknown": the caller
+   * fails closed without locking anyone out, alerts, and asks again later.
+   * A redirect still throws (call() never follows one); so do GitHub errors
+   * on the token itself. The caller treats a throw like "unknown".
+   */
+  async ownerMembership(login: string): Promise<Membership> {
     if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) throw new GitHubRefused("refused: bad login");
     const r = await this.call("GET", `/orgs/${ORG_SEG}/members/${login}`, "installation");
-    if (r.status === 204) return true;
-    if (r.status === 404) return false;
-    throw new GitHubError(r.status, "refused the org membership lookup");
+    if (r.status === 204) return "member";
+    if (r.status !== 404) return "unknown";
+    if (!(await this.tokenHasMembers())) return "unknown";
+    const m = await this.call("GET", `/orgs/${ORG_SEG}/memberships/${login}`, "installation");
+    if (m.status === 404) return "not_member";
+    if (m.status !== 200) return "unknown";
+    const j = (await m.json()) as { state?: unknown };
+    if (j.state === "active") return "unknown"; // the two endpoints disagree: never a lockout
+    return typeof j.state === "string" ? "not_member" : "unknown";
   }
 
   // ---------------------------------------------------------------- GitHubUsers

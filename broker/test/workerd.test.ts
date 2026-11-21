@@ -28,7 +28,7 @@ import { createHash } from "node:crypto";
 import { Miniflare } from "miniflare";
 import { clientIdResponse, generateMachineKey, rackConfigHash, signRequest, capacityResponse, enrollStartResponse, jitResponse, machinesResponse, revokeResponse, heartbeatResponse, logsResponse } from "@sdrr/shared";
 import { FakeGitHub } from "./helpers/fake-github.ts";
-import { APP_ID, ORG_ID, FACTS, TEST_AGENT_VERSION, TEST_COMMIT, TEST_RACK, mintJwt, oidcSigningKey, pkcs8Pem, proofFor, rsaKeyPair } from "./helpers/world.ts";
+import { APP_ID, ORG_ID, FACTS, TEST_AGENT_VERSION, TEST_COMMIT, TEST_RACK, TEST_RISK_NOTE, mintJwt, oidcSigningKey, pkcs8Pem, proofFor, rsaKeyPair } from "./helpers/world.ts";
 import { OIDC_ISSUER } from "../src/oidc.ts";
 
 const BROKER = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -49,7 +49,7 @@ function workerModules(): Array<{ type: "ESModule"; path: string; contents: stri
     const toShared = relative(dirname(file), join(SHARED, "index.ts")).replace(/\\/g, "/");
     code = code.replace(/from "@sdrr\/shared"/g, `from "${toShared.startsWith(".") ? toShared : "./" + toShared}"`);
     code = code.replace(/import runnerGroupJson from "[^"]+" with \{ type: "json" \};/,
-      `const runnerGroupJson = ${JSON.stringify({ ...cfg, group_id: 7 })};`);
+      `const runnerGroupJson = ${JSON.stringify({ ...cfg, group_id: 7, restricted_workflows: false, workflow_restriction_risk: TEST_RISK_NOTE })};`);
     code = code.replace(/import rackJson from "[^"]+" with \{ type: "json" \};/, `const rackJson = ${JSON.stringify(TEST_RACK)};`);
     return { type: "ESModule" as const, path: file, contents: code };
   });
@@ -203,13 +203,11 @@ test("workerd: every endpoint and the cron, end to end", async () => {
 });
 
 test("workerd: a redirected GitHub call is an error and the redirect target is never fetched", async () => {
-  gh.redirectPaths.add("/orgs/Saturday-Drive/actions/runners");
+  // GET /user (the person-token lookup): never cached, so the call really goes out.
+  // (/capacity would be answered from the per-isolate runner-list cache the first test filled, #40 P3.)
+  gh.redirectPaths.add("/user");
   const before = outboundHosts.length;
-  const token = await mintJwt({ alg: "RS256", kid: "k1" }, {
-    iss: OIDC_ISSUER, aud: "sdrr-broker", repository_owner: "Saturday-Drive", repository_owner_id: String(ORG_ID),
-    repository: "Saturday-Drive/nf-four", runner_environment: "github-hosted", exp: Math.floor(Date.now() / 1000) + 300,
-  });
-  const r = await call("GET", "/capacity?labels=sd-rack", { headers: { authorization: `Bearer ${token}` } });
+  const r = await call("GET", "/machines", { headers: { authorization: "Bearer tok-member" } });
   gh.redirectPaths.clear();
   assert.equal(r.status, 500);
   assert.deepEqual(await r.json(), { error: "internal", message: "internal error" });

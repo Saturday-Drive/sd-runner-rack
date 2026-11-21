@@ -5,7 +5,10 @@
  * Atomicity rules, since several requests can race:
  *   - a slot is reserved by an INSERT that the unique partial index
  *     `jit_one_open_per_slot` refuses when the slot already has an open
- *     runner (ON CONFLICT DO NOTHING, then check `changes`);
+ *     runner (ON CONFLICT DO NOTHING, then check `changes`), and the
+ *     rack-wide runner ceiling is part of that same INSERT … SELECT … WHERE
+ *     (reserveSlotUnderCeiling), never a separate count;
+ *   - a heartbeat's approved ↔ unhealthy flip is a CASE in its one UPDATE;
  *   - an enrollment is consumed by an UPDATE guarded on `finished = 0`;
  *   - status changes are UPDATEs guarded on the allowed previous statuses;
  *   - nonces and rate limits are single upserts.
@@ -221,15 +224,35 @@ export class Store implements NonceStore {
   }
 
   /**
-   * A heartbeat. The versions are written every time, null included: an
-   * agent that stops reporting them (downgraded to one from before the
-   * check) becomes outdated again instead of keeping its old answer.
+   * A heartbeat in ONE statement (#40 P2): the reported values, the facts
+   * and labels only when they changed (`derived` null: left as they are),
+   * and the approved ↔ unhealthy flip, returning the status after it.
+   * The versions are written every time, null included: an agent that
+   * stops reporting them (downgraded to one from before the check) becomes
+   * outdated again instead of keeping its old answer.
+   *
+   * The flip is decided in SQL from the row's current status, so it can't
+   * act on a stale read: only approved → unhealthy (not healthy) and
+   * unhealthy → approved (healthy, and the owner never left). pending and
+   * revoked are never changed here.
    */
-  async recordHeartbeat(id: string, at: string, detail: string, runnerVersion: string, facts: HardwareFacts, labels: string[],
-    versions: { agent_version: string | null; agent_commit: string | null; rack_config_hash: string | null }): Promise<void> {
-    await this.db.prepare(
-      "UPDATE machines SET last_seen = ?, health_detail = ?, runner_version = ?, facts_json = ?, labels_json = ?, agent_version = ?, agent_commit = ?, rack_config_hash = ? WHERE id = ?",
-    ).bind(at, detail, runnerVersion, JSON.stringify(facts), JSON.stringify(labels), versions.agent_version, versions.agent_commit, versions.rack_config_hash, id).run();
+  async heartbeatUpdate(id: string, at: string, detail: string, runnerVersion: string,
+    derived: { facts: HardwareFacts; labels: string[] } | null,
+    versions: { agent_version: string | null; agent_commit: string | null; rack_config_hash: string | null },
+    healthy: boolean): Promise<MachineStatus | null> {
+    const r = await this.db.prepare(
+      `UPDATE machines SET last_seen = ?1, health_detail = ?2, runner_version = ?3,
+         agent_version = ?4, agent_commit = ?5, rack_config_hash = ?6,
+         facts_json = COALESCE(?7, facts_json), labels_json = COALESCE(?8, labels_json),
+         status = CASE
+           WHEN ?9 = 1 AND status = 'unhealthy' AND owner_left_at IS NULL THEN 'approved'
+           WHEN ?9 = 0 AND status = 'approved' THEN 'unhealthy'
+           ELSE status END
+       WHERE id = ?10 RETURNING status`,
+    ).bind(at, detail, runnerVersion, versions.agent_version, versions.agent_commit, versions.rack_config_hash,
+      derived ? JSON.stringify(derived.facts) : null, derived ? JSON.stringify(derived.labels) : null, healthy ? 1 : 0, id,
+    ).first<{ status: MachineStatus }>();
+    return r?.status ?? null;
   }
 
   async markOwnerChecked(id: string, at: string): Promise<void> {
@@ -268,6 +291,32 @@ export class Store implements NonceStore {
       "INSERT INTO jit (runner_name, machine_id, slot, created_at, state) VALUES (?, ?, ?, ?, 'open') ON CONFLICT DO NOTHING",
     ).bind(runnerName, machineId, slot, at).run();
     return r.meta.changes === 1;
+  }
+
+  /**
+   * Reserve a slot under the rack-wide runner ceiling in ONE statement
+   * (#40 B5): the count and the insert can't be split by a concurrent
+   * request (SQLite, and so D1, runs a statement atomically), so the rack
+   * never holds more than `max` open runners. "busy": that machine slot
+   * already has an open runner (the unique partial index); "full": the
+   * ceiling is reached.
+   */
+  async reserveSlotUnderCeiling(runnerName: string, machineId: string, slot: number, at: string, max: number): Promise<"reserved" | "busy" | "full"> {
+    const r = await this.db.prepare(
+      `INSERT INTO jit (runner_name, machine_id, slot, created_at, state)
+       SELECT ?1, ?2, ?3, ?4, 'open' WHERE (SELECT count(*) FROM jit WHERE state = 'open') < ?5
+       ON CONFLICT DO NOTHING`,
+    ).bind(runnerName, machineId, slot, at, max).run();
+    if (r.meta.changes === 1) return "reserved";
+    // Nothing inserted: say why (only the error code depends on this read).
+    return (await this.openJitFor(machineId, slot)) ? "busy" : "full";
+  }
+
+  /** Closed JIT rows older than `beforeIso`, at most `limit` per call (#40 B5: the table is pruned). */
+  async pruneClosedJit(beforeIso: string, limit = 1000): Promise<number> {
+    return (await this.db.prepare(
+      "DELETE FROM jit WHERE rowid IN (SELECT rowid FROM jit WHERE state = 'closed' AND closed_at < ? LIMIT ?)",
+    ).bind(beforeIso, limit).run()).meta.changes;
   }
 
   async setRunnerId(runnerName: string, runnerId: number): Promise<void> {
@@ -323,13 +372,36 @@ export class Store implements NonceStore {
     return r.meta.changes === 1;
   }
 
-  async completeLog(runnerName: string): Promise<void> {
-    await this.db.prepare("UPDATE logs SET complete = 1 WHERE runner_name = ?").bind(runnerName).run();
+  /**
+   * Mark a reservation complete. With `r2Key`, only the reservation that
+   * holds that key: false if it was taken over (stale) by another upload.
+   */
+  async completeLog(runnerName: string, r2Key?: string): Promise<boolean> {
+    const st = r2Key
+      ? this.db.prepare("UPDATE logs SET complete = 1 WHERE runner_name = ? AND r2_key = ? AND complete = 0").bind(runnerName, r2Key)
+      : this.db.prepare("UPDATE logs SET complete = 1 WHERE runner_name = ?").bind(runnerName);
+    return (await st.run()).meta.changes === 1;
   }
 
-  /** Release a reservation whose R2 write failed. */
-  async releaseLog(runnerName: string): Promise<void> {
-    await this.db.prepare("DELETE FROM logs WHERE runner_name = ? AND complete = 0").bind(runnerName).run();
+  /** Release a reservation whose R2 write failed (with `r2Key`: only that reservation, never one that took it over). */
+  async releaseLog(runnerName: string, r2Key?: string): Promise<void> {
+    const st = r2Key
+      ? this.db.prepare("DELETE FROM logs WHERE runner_name = ? AND r2_key = ? AND complete = 0").bind(runnerName, r2Key)
+      : this.db.prepare("DELETE FROM logs WHERE runner_name = ? AND complete = 0").bind(runnerName);
+    await st.run();
+  }
+
+  /**
+   * Reservations that never completed (the Worker died between the
+   * reservation and the R2 write), reserved before `beforeIso`: dropped,
+   * so the runner's logs can be uploaded again instead of answering 409
+   * for the whole 14-day retention (#40 B5). `runnerName`: only that one.
+   * A complete row is never touched.
+   */
+  async releaseStaleLogs(beforeIso: string, runnerName?: string): Promise<number> {
+    const sql = "DELETE FROM logs WHERE complete = 0 AND stored_at < ?" + (runnerName ? " AND runner_name = ?" : "");
+    const st = this.db.prepare(sql);
+    return (await (runnerName ? st.bind(beforeIso, runnerName) : st.bind(beforeIso)).run()).meta.changes;
   }
 
   /** Test/admin helper: a complete log row in one step. */

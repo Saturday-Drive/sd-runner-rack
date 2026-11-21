@@ -20,12 +20,25 @@ export interface RunnerGroupConfig {
   /** `owner/name`, all in the Saturday-Drive org, all private (checked by the watchdog live). */
   repositories: string[];
   /**
-   * Optional (THREAT-MODEL rule 3): when present, the group must be
-   * restricted to exactly these workflow refs
-   * (`Saturday-Drive/<repo>/.github/workflows/<file>.yml@<ref>`), and the
-   * watchdog pauses minting on any difference. Absent = not checked.
+   * THREAT-MODEL rule 3 (#40 S2). Required once `group_id` is set, never
+   * silently off:
+   *   - a non-empty list of exact workflow refs
+   *     (`Saturday-Drive/<repo>/.github/workflows/<file>.yml@<ref>`): the
+   *     group must be restricted (`restricted_to_workflows`) to exactly
+   *     these, and the watchdog pauses minting on any difference;
+   *   - `false`: the group is deliberately NOT restricted to workflows (for
+   *     example the Team plan offers no "Workflow access", WP-TESTING 2.2).
+   *     Then `workflow_restriction_risk` must say why (the accepted risk),
+   *     and the watchdog pauses minting if the live group IS restricted
+   *     (the file no longer describes the group).
+   * Absent is allowed only while `group_id` is null (the rack is paused anyway).
    */
-  restricted_workflows?: string[];
+  restricted_workflows?: string[] | false;
+  /**
+   * Required when (and only when) `restricted_workflows` is `false`: the
+   * accepted-risk note, reviewed in the PR that records it (ADMIN-SETUP §3).
+   */
+  workflow_restriction_risk?: string;
   /**
    * Optional: org repos that only HOST a restricted (reusable) workflow and
    * are deliberately NOT in `repositories`, e.g. `Saturday-Drive/nf-workflows`
@@ -52,6 +65,10 @@ const CROSS_REPO_REF = /@(?:refs\/heads\/main|[0-9a-f]{40})$/;
 // GET /repos allowlist uses the same rule (broker/src/github.ts REPO_NAME).
 const repoName = str({ min: 3, max: 140, pattern: new RegExp(`^${ORG}/(?!\\.{1,2}$)[A-Za-z0-9._-]{1,100}$`) });
 
+/** Long enough to be a real sentence, never a placeholder like "n/a". */
+const RISK_NOTE = str({ min: 40, max: 1000 });
+const restrictedList = array(workflowRef, { min: 1, max: 100, unique: true });
+
 const shape: Validator<RunnerGroupConfig> = objectWithOptional(
   {
     $comment: str({ max: 2000 }),
@@ -60,10 +77,12 @@ const shape: Validator<RunnerGroupConfig> = objectWithOptional(
     visibility: literal("selected"),
     allows_public_repositories: literal(false),
     repositories: array(repoName, { max: 500, unique: true }),
-    restricted_workflows: array(workflowRef, { min: 1, max: 100, unique: true }),
+    // Exactly `false`, or a non-empty list of refs (true, null, [] are refused).
+    restricted_workflows: (v: unknown, path?: string): Result<string[] | false> => (v === false ? ok(false) : restrictedList(v, path)),
+    workflow_restriction_risk: RISK_NOTE,
     workflow_repositories: array(repoName, { min: 1, max: 20, unique: true }),
   },
-  ["$comment", "restricted_workflows", "workflow_repositories"],
+  ["$comment", "restricted_workflows", "workflow_restriction_risk", "workflow_repositories"],
 ) as Validator<RunnerGroupConfig>;
 
 /** The repo part (`saturday-drive/<name>`) of a workflow ref, lowercased. */
@@ -84,11 +103,20 @@ export function validateRunnerGroupConfig(v: unknown): Result<RunnerGroupConfig>
   // A workflow-only repo is never also a group repo: listing it in both would
   // hide that its own jobs get the group.
   for (const w of wfRepos) if (lower.includes(w)) return err(`workflow_repositories: ${w} is also in repositories`);
-  if (wfRepos.length > 0 && !r.value.restricted_workflows) return err("workflow_repositories needs restricted_workflows");
+  const rw = r.value.restricted_workflows;
+  // #40 S2: once the group is recorded, the workflow restriction is an explicit
+  // decision in this file: exact refs, or false plus the accepted risk. Never
+  // an omitted field that quietly means "don't check".
+  if (r.value.group_id !== null && rw === undefined) {
+    return err("restricted_workflows is required once group_id is set: a list of exact workflow refs, or false with workflow_restriction_risk (docs/ADMIN-SETUP.md section 3)");
+  }
+  if (rw === false && r.value.workflow_restriction_risk === undefined) return err("restricted_workflows: false needs workflow_restriction_risk (the accepted risk: why the group isn't restricted to workflows)");
+  if (rw !== false && r.value.workflow_restriction_risk !== undefined) return err("workflow_restriction_risk is only for restricted_workflows: false");
+  if (wfRepos.length > 0 && !Array.isArray(rw)) return err("workflow_repositories needs restricted_workflows (a list of refs)");
   // A restricted workflow must live in one of the group's repositories, or in
   // an explicitly listed workflow repository with an exact ref.
   const used = new Set<string>();
-  for (const w of r.value.restricted_workflows ?? []) {
+  for (const w of Array.isArray(rw) ? rw : []) {
     const repo = workflowRepo(w);
     if (lower.includes(repo)) continue;
     if (!wfRepos.includes(repo)) return err(`restricted_workflows: ${w} is not in a listed repository or workflow repository`);

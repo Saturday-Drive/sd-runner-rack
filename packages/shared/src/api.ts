@@ -75,6 +75,14 @@ export const machineStatus: Validator<MachineStatus> = literal(...MACHINE_STATUS
  *                        (./setup.sh update), and asks again later: the
  *                        broker may be the one behind (deployed after the
  *                        machine updated)
+ *   slot_out_of_range (409)  /jit for a slot at or beyond slotsFor(the RAM
+ *                        recorded at enrollment): the machine is fine, that
+ *                        slot isn't one of its slots (live RAM grew since
+ *                        enrollment). Not retryable. Its own code so the
+ *                        agent can stop asking for that slot (sticky)
+ *                        instead of flapping health (#40 B2: the agent side
+ *                        is a separate change; until it lands the agent
+ *                        treats this code as a fault)
  */
 export const ERROR_HTTP_STATUS = {
   bad_request: 400,
@@ -85,6 +93,7 @@ export const ERROR_HTTP_STATUS = {
   conflict: 409,
   slot_busy: 409,
   outdated: 409,
+  slot_out_of_range: 409,
   too_large: 413,
   rate_limited: 429,
   github_error: 502,

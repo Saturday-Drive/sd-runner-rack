@@ -14,6 +14,7 @@ import { MemoryAlerter } from "../../src/alerts.ts";
 import { GitHubClient } from "../../src/github.ts";
 import { JwksCache } from "../../src/oidc.ts";
 import { Store } from "../../src/store.ts";
+import { IsolateCache } from "../../src/cache.ts";
 import { MemoryR2, SqliteD1 } from "./d1.ts";
 import { FakeGitHub } from "./fake-github.ts";
 
@@ -43,10 +44,16 @@ export function pemWithLabel(der: Uint8Array, label: string): string { return pe
 
 export const FACTS: HardwareFacts = { arch: "x64", cpus: 4, ram_gib: 7.1, x64_level: "v3", ssd: true, flavors: ["base", "node"] };
 
+/** A test accepted-risk note (>= 40 chars) for restricted_workflows: false. */
+export const TEST_RISK_NOTE = "Test rack: the fake group offers no workflow access, so every workflow in a group repo may target the rack.";
+
 export const CONFIG: RunnerGroupConfig = (() => {
   const v = validateRunnerGroupConfig({
     name: "sd-runner-rack", group_id: 7, visibility: "selected", allows_public_repositories: false,
     repositories: ["Saturday-Drive/nf-four", "Saturday-Drive/ninja-forms"],
+    // An explicit decision is required once group_id is set (#40 S2). The fake group is unrestricted.
+    restricted_workflows: false,
+    workflow_restriction_risk: TEST_RISK_NOTE,
   });
   if (!v.ok) throw new Error(v.error);
   return v.value;
@@ -101,6 +108,7 @@ export class World {
     const w = new World();
     const app = await appKeyPair();
     w.gh = new FakeGitHub(app.publicKey, APP_ID);
+    w.gh.clock = () => w.nowMs;
     w.gh.jwks = [{ ...(await oidcSigningKey()).jwk, kid: "k1", alg: "RS256", use: "sig" }];
     w.gh.users.set("tok-member", { login: "alice", member: true, admin: false });
     w.gh.users.set("tok-admin", { login: "nico", member: true, admin: true });
@@ -111,7 +119,7 @@ export class World {
       store: w.store, github: client, users: client, logs: w.r2, alerts: w.alerts, config: w.config, rackConfig: TEST_RACK,
       jwks: new JwksCache(w.gh.fetch),
       settings: { clientId: "Iv1.testclient", audience: "sdrr-broker", orgId: ORG_ID, maxRackRunners: 50 },
-      now: () => new Date(w.nowMs), ...overrides,
+      now: () => new Date(w.nowMs), cache: new IsolateCache(), ...overrides,
     };
     w.broker = new Broker(w.deps);
     try { w.rackHash = await rackConfigHash(w.deps.rackConfig); } catch { /* a test feeding a broken rack config */ }

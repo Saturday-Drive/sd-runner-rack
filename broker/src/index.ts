@@ -25,6 +25,7 @@ import type { Env, ExecutionContext, ScheduledController } from "./env.ts";
 import { GitHubClient, type Fetch } from "./github.ts";
 import { DEFAULT_AUDIENCE, JwksCache } from "./oidc.ts";
 import { Store } from "./store.ts";
+import { IsolateCache } from "./cache.ts";
 
 /** The bundled runner-group config. An invalid file throws at startup: the Worker refuses to run. */
 export function loadRunnerGroupConfig(raw: unknown = runnerGroupJson): RunnerGroupConfig {
@@ -38,7 +39,7 @@ export function parseOrgId(raw: string | undefined): number | null {
   return raw && /^\d{1,15}$/.test(raw) && Number(raw) > 0 ? Number(raw) : null;
 }
 
-/** One isolate keeps its JWKS and installation-token caches between requests. */
+/** One isolate keeps its JWKS, installation-token, verdict and runner-list caches between requests. */
 let cached: { env: Env; fetchFn: Fetch; deps: Deps } | null = null;
 
 const globalFetch: Fetch = (i, init) => fetch(i, init);
@@ -67,6 +68,7 @@ export function makeDeps(env: Env, fetchFn: Fetch = globalFetch, now: () => Date
       maxRackRunners: Number.isInteger(maxRunners) && maxRunners > 0 && maxRunners <= 1000 ? maxRunners : 50,
     },
     now,
+    cache: new IsolateCache(),
   };
   cached = { env, fetchFn, deps };
   return deps;

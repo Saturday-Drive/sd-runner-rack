@@ -12,6 +12,11 @@
  *   - an installation call without the current installation token, or an
  *     App JWT that doesn't verify against the App's public key.
  * Tests assert `violations` is empty at the end.
+ *
+ * It also models installation-token scopes (#40 S1): a token carries only
+ * what the broker asked for (and the installation was granted); a Members
+ * route called with a token without `members` fails (403 by default, or
+ * 404: missingMembersStatus), the way GitHub refuses an under-scoped token.
  */
 
 import { fromBase64Url, isRackRunnerName, utf8 } from "@sdrr/shared";
@@ -31,6 +36,8 @@ export class FakeGitHub {
   redirectPaths = new Set<string>();
   /** Runner ids whose DELETE fails with a 500. */
   failDeletes = new Set<number>();
+  /** Path (exact, no query) → how many more times it answers 502 before working again (a transient GitHub error). */
+  failTimes = new Map<string, number>();
   groupRepos: Array<{ full_name: string; private: boolean }> = [
     { full_name: "Saturday-Drive/nf-four", private: true },
     { full_name: "Saturday-Drive/ninja-forms", private: true },
@@ -46,6 +53,36 @@ export class FakeGitHub {
   down = false;
   /** Permissions requested for the last installation token. */
   lastTokenPermissions: unknown = null;
+  /**
+   * What the App installation was granted (ADMIN-SETUP §1). A token request
+   * may ask for these or fewer; asking for more is answered 422, GitHub's
+   * documented "Validation failed" status for this endpoint (#40 S1). The
+   * token carries exactly what was asked for, and its `permissions` echo
+   * says so, like GitHub's answer.
+   */
+  installationPermissions: Record<string, string> = { organization_self_hosted_runners: "write", metadata: "read", members: "read" };
+  /**
+   * Test knob: the `permissions` the token answer claims, overriding the
+   * echo (null: the answer has no `permissions` field). The token's real
+   * scopes don't change: only what the broker is told.
+   */
+  tokenPermissionsAnswer: Record<string, string> | null | undefined = undefined;
+  /**
+   * How a Members route answers a token WITHOUT `members` (#40 S1). GitHub's
+   * docs don't name the status for a missing permission (🔶): 403 "Resource
+   * not accessible by integration" is the common one, but the members
+   * endpoint documents only 204/302/404, so 404 is modelled too. The broker
+   * must never read either as "not a member".
+   */
+  missingMembersStatus: 403 | 404 = 403;
+  /** Test knob: scopes left out of the token although asked for and granted (a token that, for whatever reason, lacks them). */
+  withheldScopes = new Set<string>();
+  /** The clock token expiry is computed from (World sets it to the test clock, so a token really expires). */
+  clock: () => number = () => Date.now();
+  /** Scopes of the current installation token (what the last request asked for). */
+  private tokenScopes: Record<string, string> = {};
+  /** Answer GET /orgs/{org}/memberships/{login} with this state for these logins, whatever the user says (a contradiction between endpoints). */
+  membershipStateOverride = new Map<string, string>();
   /** How many times the org-membership endpoint was asked. */
   memberLookups = 0;
   jwksFetches = 0;
@@ -137,8 +174,17 @@ export class FakeGitHub {
     if ((m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(path)) && method === "POST") {
       if (!(await this.appJwtValid(auth))) return this.violation("installation token requested without a valid App JWT");
       if (this.down) return j(503, { message: "down" });
-      this.lastTokenPermissions = JSON.parse(String(init.body ?? "{}")).permissions ?? null;
-      return j(201, { token: INSTALLATION_TOKEN, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      const asked = (JSON.parse(String(init.body ?? "{}")) as { permissions?: Record<string, string> }).permissions ?? null;
+      this.lastTokenPermissions = asked;
+      // No `permissions` at all = everything the installation has (GitHub's default).
+      const scopes = asked ?? { ...this.installationPermissions };
+      const rank = (x: string | undefined) => (x === "write" ? 2 : x === "read" ? 1 : 0);
+      for (const [k, v] of Object.entries(scopes)) {
+        if (rank(v) === 0 || rank(v) > rank(this.installationPermissions[k])) return j(422, { message: "The permissions requested are not granted to this installation." });
+      }
+      this.tokenScopes = Object.fromEntries(Object.entries(scopes).filter(([k]) => !this.withheldScopes.has(k)));
+      const echo = this.tokenPermissionsAnswer === undefined ? this.tokenScopes : this.tokenPermissionsAnswer;
+      return j(201, { token: INSTALLATION_TOKEN, expires_at: new Date(this.clock() + 3600_000).toISOString(), ...(echo === null ? {} : { permissions: echo }) });
     }
 
     // User-token routes.
@@ -150,6 +196,8 @@ export class FakeGitHub {
     // Installation-token routes.
     if (auth !== `Bearer ${INSTALLATION_TOKEN}`) return this.violation(`installation route without the installation token: ${method} ${path}`);
     if (this.down) return j(503, { message: "down" });
+    const fails = this.failTimes.get(path) ?? 0;
+    if (fails > 0) { this.failTimes.set(path, fails - 1); return j(502, { message: "Server Error" }); }
     const wire = (r: FakeRunner) => ({ ...r, os: "Linux", ephemeral: true, labels: r.labels.map((name) => ({ name })) });
 
     if (path === "/orgs/Saturday-Drive/actions/runners/generate-jitconfig" && method === "POST") {
@@ -186,7 +234,18 @@ export class FakeGitHub {
       const r = [...this.orgRepos.values()].find((x) => x.full_name.toLowerCase() === `saturday-drive/${m![1]!.toLowerCase()}`);
       return r ? j(200, { ...r, owner: { login: r.owner, type: "Organization" } }) : j(404, { message: "Not Found" });
     }
+    // Members routes need the token's `members` scope (docs.github.com
+    // "Permissions required for GitHub Apps": Members, read).
+    const membersRoute = /^\/orgs\/Saturday-Drive\/(members|memberships|teams\/[^/]+\/memberships)\/[^/]+$/.test(path);
+    if (membersRoute && method === "GET" && !this.tokenScopes["members"]) {
+      if (/\/members\//.test(path)) this.memberLookups++;
+      return this.missingMembersStatus === 403
+        ? j(403, { message: "Resource not accessible by integration" })
+        : j(404, { message: "Not Found" });
+    }
     if ((m = /^\/orgs\/Saturday-Drive\/memberships\/([^/]+)$/.exec(path)) && method === "GET") {
+      const forced = this.membershipStateOverride.get(m[1]!);
+      if (forced) return j(200, { state: forced, role: "member" });
       const u = [...this.users.values()].find((x) => x.login === m![1]);
       if (!u || !(u.member || u.invited)) return j(404, { message: "Not Found" });
       return j(200, { state: u.member ? "active" : "pending", role: "member" });

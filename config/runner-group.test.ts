@@ -34,3 +34,14 @@ test("group_id is null until admin setup, which keeps the rack paused", () => {
   assert.equal(raw.group_id, null);
   assert.equal(runnerGroupConfigured(r.value), false);
 });
+
+test("recording group_id also needs the workflow restriction decision (#40 S2): refs, or false with the accepted risk", () => {
+  const recorded = { ...raw, group_id: 123456 };
+  const r = validateRunnerGroupConfig(recorded);
+  assert.equal(r.ok, false, "group_id alone is refused");
+  assert.match(r.ok ? "" : r.error, /restricted_workflows is required once group_id is set/);
+  assert.ok(validateRunnerGroupConfig({ ...recorded, restricted_workflows: ["Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main"] }).ok);
+  assert.ok(validateRunnerGroupConfig({ ...recorded, restricted_workflows: false,
+    workflow_restriction_risk: "Team plan: the group has no Workflow access setting, so any workflow in nf-four or ninja-forms can target the rack." }).ok);
+  assert.equal(validateRunnerGroupConfig({ ...recorded, restricted_workflows: false }).ok, false, "false without the accepted risk");
+});

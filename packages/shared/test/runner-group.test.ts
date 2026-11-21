@@ -18,6 +18,9 @@ const RACK_UNIT = "Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@r
 const NF4 = "Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main";
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const good = { ...base, restricted_workflows: [RACK_UNIT, NF4], workflow_repositories: ["Saturday-Drive/nf-workflows"] };
+/** No workflow restriction, as an explicit decision with its accepted risk (#40 S2). */
+const RISK = "The Team plan group offers no workflow access; every workflow in a group repo may target the rack.";
+const unrestricted = { ...base, restricted_workflows: false, workflow_restriction_risk: RISK };
 
 const okay = (v: unknown) => validateRunnerGroupConfig(v).ok;
 const why = (v: unknown) => { const r = validateRunnerGroupConfig(v); return r.ok ? "" : r.error; };
@@ -30,7 +33,7 @@ test("a reusable workflow in a listed workflow repository is accepted, at main o
   assert.ok(okay({ ...good, restricted_workflows: [RACK_UNIT.replace("nf-workflows", "NF-Workflows")] }));
   // Unchanged: no workflow_repositories, workflows in listed repos only.
   assert.ok(okay({ ...base, restricted_workflows: [NF4] }));
-  assert.ok(okay(base));
+  assert.ok(okay(unrestricted), why(unrestricted));
   assert.equal(workflowRepo(RACK_UNIT), "saturday-drive/nf-workflows");
   // A dot-named org repo (the .github repo) is a valid workflow repository; the broker can look it up.
   assert.ok(okay({ ...good, workflow_repositories: ["Saturday-Drive/.github"], restricted_workflows: ["Saturday-Drive/.github/.github/workflows/rack.yml@refs/heads/main"] }));
@@ -75,14 +78,34 @@ test("negative: case and name tricks", () => {
 
 test("negative: '.' and '..' are never repo names (anywhere); '.github' is", () => {
   for (const r of ["Saturday-Drive/..", "Saturday-Drive/."]) {
-    assert.equal(okay({ ...base, repositories: [...base.repositories, r] }), false, r);
+    assert.equal(okay({ ...unrestricted, repositories: [...base.repositories, r] }), false, r);
   }
-  assert.ok(okay({ ...base, repositories: [...base.repositories, "Saturday-Drive/.github"] }));
+  assert.ok(okay({ ...unrestricted, repositories: [...base.repositories, "Saturday-Drive/.github"] }));
 });
 
 test("negative: a listed workflow repo must be used, needs restricted_workflows, and the list can't be empty", () => {
   assert.match(why({ ...good, workflow_repositories: ["Saturday-Drive/nf-workflows", "Saturday-Drive/spare"] }), /hosts none/);
-  assert.match(why({ ...base, workflow_repositories: ["Saturday-Drive/nf-workflows"] }), /needs restricted_workflows/);
+  assert.match(why({ ...unrestricted, workflow_repositories: ["Saturday-Drive/nf-workflows"] }), /workflow_repositories needs restricted_workflows/);
   assert.equal(okay({ ...good, workflow_repositories: [] }), false);
   assert.equal(okay({ ...good, workflow_repositories: "Saturday-Drive/nf-workflows" }), false);
+});
+
+// ---- #40 S2: the workflow restriction is an explicit decision once group_id is set
+
+test("S2: with a group_id, restricted_workflows is required; absent is allowed only while group_id is null", () => {
+  assert.match(why(base), /restricted_workflows is required once group_id is set/);
+  assert.ok(okay({ ...base, group_id: null }), "not configured yet: the rack is paused anyway");
+  assert.ok(okay({ ...base, restricted_workflows: [NF4] }), "exact refs");
+  assert.ok(okay(unrestricted), why(unrestricted));
+});
+
+test("S2 negative: false needs a real accepted-risk note; the note only goes with false; no other values", () => {
+  assert.match(why({ ...base, restricted_workflows: false }), /needs workflow_restriction_risk/);
+  assert.equal(okay({ ...base, restricted_workflows: false, workflow_restriction_risk: "n/a" }), false, "a placeholder note");
+  assert.equal(okay({ ...base, restricted_workflows: false, workflow_restriction_risk: "" }), false);
+  assert.match(why({ ...base, restricted_workflows: [NF4], workflow_restriction_risk: RISK }), /only for restricted_workflows: false/);
+  assert.match(why({ ...base, group_id: null, workflow_restriction_risk: RISK }), /only for restricted_workflows: false/);
+  for (const v of [true, null, [], "false", 0, [""]]) assert.equal(okay({ ...base, restricted_workflows: v }), false, JSON.stringify(v));
+  // false can't go with a workflow-only repository (that repo exists only to host a restricted workflow).
+  assert.match(why({ ...unrestricted, workflow_repositories: ["Saturday-Drive/nf-workflows"] }), /workflow_repositories needs restricted_workflows/);
 });

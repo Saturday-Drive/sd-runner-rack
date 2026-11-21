@@ -8,7 +8,7 @@ CREATE TABLE machines (
   public_key      TEXT NOT NULL UNIQUE,           -- raw Ed25519, base64url
   owner           TEXT NOT NULL,                  -- GitHub login that enrolled it
   facts_json      TEXT NOT NULL,                  -- HardwareFacts at enrollment (+ flavor updates)
-  labels_json     TEXT NOT NULL,                  -- derived by the broker, never chosen by the machine
+  labels_json     TEXT NOT NULL,                  -- derived by the broker (deriveLabels): the machine never sends labels, but the img-* flavor labels follow the flavors its heartbeat reports (accepted risk, THREAT-MODEL; comment corrected in #40 S7, wrangler tracks migrations by file name only)
   runtime         TEXT NOT NULL,
   status          TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'unhealthy', 'revoked')),
   enrolled_at     TEXT NOT NULL,
