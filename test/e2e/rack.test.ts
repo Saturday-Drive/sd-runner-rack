@@ -27,8 +27,8 @@ import { join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { generateMachineKey, JIT_CONFIG_ENV, parseAgentStatus } from "@sdrr/shared";
 import {
-  BACKOFF_MIN_MS, BrokerClient, BrokerError, NetLink, OUTDATED_POLL_MS, agentVersionAt, buildAgent, githubDeviceFlow, installedAgentDir, installedRackFile,
-  listSpool, loadAgentConfig, loadManifest, loadMachineKey, netSideDeps, runNetSide, uploadSpool, versionsOf, type Agent, type FetchLike,
+  BACKOFF_MIN_MS, BrokerClient, BrokerError, NetLink, OUTDATED_POLL_MS, REFUSED_POLL_MS, agentVersionAt, buildAgent, githubDeviceFlow, installedAgentDir, installedRackFile,
+  listSpool, loadAgentConfig, loadManifest, loadMachineKey, netSideDeps, runNetSide, scratchTrashIdle, uploadSpool, versionsOf, type Agent, type FetchLike,
 } from "@sdrr/agent";
 import { main } from "@sdrr/cli";
 import { ORIGIN, World } from "../../broker/test/helpers/world.ts";
@@ -213,7 +213,9 @@ test("e2e: enroll -> pending -> approve -> one job end to end -> status -> pause
   const jobName = job.args[job.args.indexOf("--name") + 1]!;
   assert.ok(exec.calls.some((c) => c.cmd === "docker" && c.args.slice(2).join(" ") === `rm -f ${jobName}`));
   assert.ok(!host.alive.has(jobName));
-  assert.deepEqual(readdirSync(paths.scratchRoot), [], "scratch wiped");
+  await scratchTrashIdle(); // removal moves scratch into .trash and deletes it in the background (#40 B5)
+  assert.deepEqual(readdirSync(paths.scratchRoot).filter((e) => e !== ".trash"), [], "scratch wiped");
+  assert.deepEqual(readdirSync(join(paths.scratchRoot, ".trash")), [], "and nothing left in .trash");
   assert.equal(listSpool(paths.spoolDir).length, 1);
   // _diag is uploaded in the background step (root hands the entry NAME to the net side) and stored redacted.
   assert.equal(await uploadSpool(paths.spoolDir, agent.d.uploadEntry, log), 1);
@@ -428,4 +430,39 @@ test("e2e negative: the net side is down -> root can't reach the broker, so no j
   assert.equal(r.outcome.kind === "broker_error" && r.outcome.code, null, "no broker answer: back off and retry");
   assert.equal(brokerCalls.length, before, "root never reached the broker itself");
   assert.ok(!exec.calls.some((c) => c.cmd === "docker" && c.args[2] === "run" && !/sdrr-job-st-|sdrr-mirror-/.test(c.args.join(" "))), "no job container");
+}));
+
+test("e2e negative (#40 B2): a runner refused after its mint holds the slot; the old flap loop (unhealthy, alert, forbidden, healthy, mint again) never starts", () => withTmp(async (root) => {
+  const { w, agent, link, paths, exec } = await approvedMachine(root);
+  // The machine was enrolled at 7.1 GiB (the broker labels it sd-rack), but its LIVE RAM now makes it small.
+  agent.o.config.rackLabel = "sd-rack-small";
+  const mints = async () => (await w.store.auditLog()).filter((e) => e.event === "jit.mint").length;
+  const jobRuns = () => exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run" && !/sdrr-job-st-|sdrr-mirror-/.test(c.args.join(" "))).length;
+  const alertsBefore = w.alerts.sent.length;
+  // Six rounds of the slot loop and the heartbeat loop, against the real broker.
+  const outcomes: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const r = await agent.slotOnce(0, 0);
+    outcomes.push(r.outcome.kind);
+    assert.equal(r.waitMs, REFUSED_POLL_MS, `round ${i}: a long, steady hold, not a 30 s backoff`);
+    assert.deepEqual(await agent.heartbeatOnce(), { status: "approved", paused_by_watchdog: false }, `round ${i}: the broker keeps it approved`);
+  }
+  assert.deepEqual(outcomes, ["refused", "paused", "paused", "paused", "paused", "paused"]);
+  assert.equal(await mints(), 1, "one JIT config minted at GitHub, not one per round");
+  const events = (await w.store.auditLog()).map((e) => e.event);
+  assert.ok(!events.includes("machine.unhealthy") && !events.includes("machine.healthy"), `no health flap: ${events.join(", ")}`);
+  assert.equal(w.alerts.sent.length, alertsBefore, "no admin alert storm");
+  assert.equal(jobRuns(), 0, "no runner container started");
+  await flushStatus(agent, link);
+  const st = parseAgentStatus(readFileSync(paths.statusFile, "utf8"));
+  assert.ok(st.ok);
+  if (st.ok) {
+    assert.equal(st.value.health, "healthy");
+    assert.equal(st.value.slots[0]!.state, "paused");
+    assert.ok(st.value.problems.some((p) => /^REFUSED \(slot 0, no jobs until it changes\): .*sd-rack, but this machine's RAM now makes it sd-rack-small/.test(p)), JSON.stringify(st.value.problems));
+  }
+  // The broker's view shows why (the heartbeat detail it stored).
+  const m = await w.store.getMachine(agent.o.machineId);
+  assert.match(m?.health_detail ?? "", /REFUSED \(slot 0/);
+  assert.deepEqual(w.gh.violations, []);
 }));

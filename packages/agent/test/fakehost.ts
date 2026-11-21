@@ -50,6 +50,10 @@ export interface HostKnobs {
   duringJob?: () => void | Promise<void>;
   diag?: Record<string, string>;
   presentImages?: string[];
+  /** `docker pull <ref>` fails like a network error (the image never arrives). */
+  pullFails?: (ref: string) => boolean;
+  /** `docker kill <name>` fails (the container keeps running) while this says so. */
+  killFails?: (name: string) => boolean;
   /** `docker info` output (runtimes TAB default runtime); default: runsc registered and default. */
   engineInfo?: string;
   /** `docker network inspect` answers by name (null = missing); default: both rack networks as created. */
@@ -170,6 +174,8 @@ export function fakeHost(k: HostKnobs = {}) {
       return { stdout: `true ${label}\n` };
     }
     if (a[0] === "pull" && MIRROR_IMAGES.includes(a[a.length - 1]!)) { present.add(a[a.length - 1]!); return {}; } // job images: the tests decide
+    if (a[0] === "pull" && k.pullFails?.(a[a.length - 1]!)) return { code: 1, stderr: 'Error response from daemon: Get "https://ghcr.io/v2/": net/http: TLS handshake timeout' };
+    if (a[0] === "kill" && k.killFails?.(a[1]!)) return { code: 1, stderr: "Error response from daemon: cannot kill container: tried to kill container, but did not receive an exit event" };
     if (a[0] === "kill" || a[0] === "pull") {
       if (a[0] === "kill") killed.push(a[1]!);
       return {};

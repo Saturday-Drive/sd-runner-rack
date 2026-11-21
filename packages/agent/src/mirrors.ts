@@ -97,9 +97,31 @@ export interface MirrorDeps {
    * quota round and purgeAll() hold it while they touch mirror containers.
    */
   lock: MirrorLock;
-  /** How long to wait for another holder (the agent: briefly; the CLI: minutes, a person is waiting). */
+  /**
+   * How long to wait for another holder (the agent: briefly; the CLI:
+   * minutes, a person is waiting). ensure() waits at most this long for the
+   * in-process chain too (a quota round in progress, #40 B4).
+   */
   lockWaitMs: number;
+  /** Both `du` runs of one measurement together get at most this long (default DU_BUDGET_MS). */
+  duBudgetMs?: number;
+  /** Clock for the du budget (default Date.now). */
+  now?: () => number;
 }
+
+/**
+ * The time ONE measurement (both `du` runs) may take: past it the volume
+ * counts as unmeasurable and the mirror is stopped (fail closed). Before
+ * #40 B4 each run had 300 s of its own.
+ */
+export const DU_BUDGET_MS = 300_000;
+
+/**
+ * ensure() waited lockWaitMs for a quota round (or a purge) still running
+ * in this process and gave up: preflight takes no job (the DNS cache wasn't
+ * checked) and tries again soon (job.ts maps it to a "waiting" outcome).
+ */
+export class MirrorsBusy extends Error {}
 
 /** The mirror config files, under /var/lib/sdrr/mirrors (removed with /var/lib/sdrr by `sdrr remove`). */
 export interface MirrorFiles {
@@ -153,8 +175,13 @@ export async function measureVolume(d: MirrorDeps, m: MirrorSpec): Promise<{ byt
   // Never `du` a path the engine hands back unless it is exactly the rack's own volume dir.
   const want = posix.join(d.dockerDataDir, "volumes", vol, "_data");
   if (path !== want) throw new Error(`volume ${vol} is at ${JSON.stringify(printable(path, 200))}, expected ${want}`);
+  // One budget for both runs (B4): a slow disk can't hold the mirrors chain for twice the limit.
+  const now = d.now ?? Date.now;
+  const deadline = now() + (d.duBudgetMs ?? DU_BUDGET_MS);
   const run = async (args: string[], what: string) => {
-    const r = await d.exec.run("du", [...args, "--", path], { timeoutMs: 300_000 });
+    const left = deadline - now();
+    if (left <= 0) throw new Error(`du ${what} ${path}: no time left of the ${Math.round((d.duBudgetMs ?? DU_BUDGET_MS) / 1000)} s measurement budget`);
+    const r = await d.exec.run("du", [...args, "--", path], { timeoutMs: left });
     if (r.code !== 0) throw new Error(`du ${what} ${path} failed: ${printable(r.stderr.trim(), 200)}`);
     return parseDu(r.stdout, path, what);
   };
@@ -325,6 +352,31 @@ export class MirrorManager {
     return run;
   }
   /**
+   * serial(), but wait at most `waitMs` for what is ahead in the chain
+   * (#40 B4: preflight calls ensure() while it holds preflightLock, and a
+   * quota round's two `du` runs can take minutes). On timeout `fn` never
+   * runs, now or later, and the promise rejects with MirrorsBusy. The chain
+   * stays in order: whoever comes next still waits for what was ahead.
+   */
+  private serialWithin<T>(waitMs: number, fn: () => Promise<T>): Promise<T> {
+    const ahead = this.chain;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const run = ahead.then(() => {
+      clearTimeout(timer);
+      if (timedOut) return undefined as T; // gave up already: never act late
+      return fn();
+    });
+    this.chain = run.catch(() => undefined);
+    const busy = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new MirrorsBusy(`another mirror task (a quota round or a purge) is still running after ${Math.round(waitMs / 1000)} s: retrying soon`));
+      }, waitMs);
+    });
+    return Promise.race([run, busy]);
+  }
+  /**
    * Whether a quota round has measured the "agent"-evicted mirrors since
    * start-up. Its stops live in memory only, so until then ensure() starts
    * none of them: a mirror the watchdog stopped before a restart must not
@@ -359,7 +411,8 @@ export class MirrorManager {
    * (C9 still checked), and the next ensure() tries again.
    */
   ensure(o: { pullNow?: boolean; only?: ReadonlySet<string> } = {}): Promise<string[]> {
-    return this.serial(() => this.d.lock.with(this.d.lockWaitMs, () => this.ensureNow(o), (why) => {
+    // Bounded (B4): rejects with MirrorsBusy when a quota round holds the chain longer than lockWaitMs.
+    return this.serialWithin(this.d.lockWaitMs, () => this.d.lock.with(this.d.lockWaitMs, () => this.ensureNow(o), (why) => {
       // Someone else is changing the mirrors (a purge): none counts as up,
       // and without a verified DNS cache no job starts (fail closed).
       for (const m of this.catalog) if (!o.only || o.only.has(m.name)) this.startFailed.set(m.name, why);

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { TRASH_DIR, removeScratch, scratchTrashIdle } from "../src/scratch.ts";
 import { join } from "node:path";
 import { generateMachineKey, looksLikeSecret } from "@sdrr/shared";
 import { Agent, BACKOFF_MAX_MS, BACKOFF_MIN_MS, afterOutcome, nextBackoff, type AgentDeps } from "../src/agent.ts";
@@ -353,3 +354,67 @@ test("heartbeat detail is redacted like the status file: planted tokens, a PEM h
   assert.match(detail, /broker: 401 Bearer \[REDACTED:github-token\]; docker: \[REDACTED:private-key\]; problem withheld \(looked like a credential\); engine: ACTIONS_RUNTIME_TOKEN=\[REDACTED:env\]; rules: chain forward lacks: x/);
   assert.ok(detail.length <= 500);
 });
+
+// ---------------------------------------------------------------- #40 B5: scratch removal never blocks the root event loop
+
+test("B5: removeScratch moves the dir into <root>/.trash at once (same filesystem) and deletes it in the background, never synchronously", () => withTmp(async (dir) => {
+  const root = join(dir, "scratch");
+  const job = join(root, "0-abc123");
+  mkdirSync(join(job, "work", "deep", "er"), { recursive: true });
+  for (let i = 0; i < 50; i++) writeFileSync(join(job, "work", "deep", "er", `f${i}`), "x".repeat(1000));
+  assert.equal(removeScratch(job, quietLog()), true);
+  // Synchronously after the call: gone from its place, but still being deleted under .trash (it was moved, not rmSync'ed).
+  assert.equal(existsSync(job), false);
+  const trash = join(root, TRASH_DIR);
+  const moved = readdirSync(trash);
+  assert.equal(moved.length, 1);
+  assert.match(moved[0]!, /^0-abc123-[0-9a-f]{8}$/);
+  assert.equal(statSync(trash).dev, statSync(root).dev, "same filesystem as the scratch root (never tmpfs: preflight checks that root)");
+  assert.equal(statSync(trash).mode & 0o777, 0o700);
+  await scratchTrashIdle();
+  assert.deepEqual(readdirSync(trash), [], "then deleted in the background");
+  // Already gone counts as gone; a dir that can't be moved is reported, not thrown.
+  assert.equal(removeScratch(job, quietLog()), true);
+  const log = quietLog();
+  writeFileSync(join(dir, "plainfile"), "");
+  assert.equal(removeScratch(join(dir, "plainfile", "child"), log), false);
+  assert.ok(log.lines.some((l) => /couldn't remove/.test(l)), log.lines.join("\n"));
+}));
+
+test("B5: the start-up sweep deletes what an earlier run left in .trash and never takes .trash for a job's scratch", () => withTmp(async (dir) => {
+  const root = join(dir, "scratch");
+  mkdirSync(join(root, TRASH_DIR, "0-old-deadbeef", "work"), { recursive: true });
+  writeFileSync(join(root, TRASH_DIR, "0-old-deadbeef", "work", "f"), "x");
+  mkdirSync(join(root, "1-left"), { recursive: true });
+  const exec = fakeExec((c) => (c.args[2] === "ps" ? { stdout: "" } : undefined));
+  const r = await sweepLeftovers(new Docker(exec), root, quietLog());
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.scratch, [join(root, "1-left")], ".trash is not a job scratch dir");
+  await scratchTrashIdle();
+  assert.deepEqual(readdirSync(join(root, TRASH_DIR)), [], "the earlier run's leftovers are deleted");
+  assert.equal(existsSync(join(root, "1-left")), false);
+}));
+
+test("review: on SIGTERM the agent exits only after the background scratch deletes finished (bounded), so a job's _work doesn't outlive it", () => withTmp(async (dir) => {
+  const root = join(dir, "scratch");
+  const job = join(root, "0-live1");
+  mkdirSync(join(job, "work", "repo", ".git"), { recursive: true });
+  for (let i = 0; i < 300; i++) writeFileSync(join(job, "work", "repo", `f${i}`), "x".repeat(4096));
+  writeFileSync(join(job, "work", "repo", ".git", "config"), "[http] extraheader = AUTHORIZATION: basic xyz\n");
+  const reg = newRegistry();
+  reg.containers.add("sdrr-job-0-live1");
+  reg.scratch.add(job);
+  const exec = fakeExec((c) => (c.args[2] === "ps" ? { stdout: "" } : undefined));
+  let leftAtExit: string[] | null = null;
+  const done = new Promise<void>((resolve) => {
+    const off = installSignalCleanup(reg, new Docker(exec), () => undefined, () => {
+      leftAtExit = existsSync(join(root, TRASH_DIR)) ? readdirSync(join(root, TRASH_DIR)) : [];
+      off();
+      resolve();
+    });
+  });
+  process.emit("SIGTERM" as never);
+  await done;
+  assert.equal(existsSync(job), false);
+  assert.deepEqual(leftAtExit, [], "nothing of the job's scratch left when the process exits");
+}));

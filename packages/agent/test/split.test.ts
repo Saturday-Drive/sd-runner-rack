@@ -149,11 +149,11 @@ const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-1", labels: ["self-ho
 const HB: HeartbeatRequest = { healthy: true, isolation: "ok", detail: "", runner_version: "2.338.2", flavors: ["base"] };
 
 /** Root's NetLink and an in-process net side on a real socket in `dir`. */
-async function linked(dir: string, o: { netKey?: { publicKey: string; privateKey: string }; machineId?: string; broker?: Partial<NetSideDeps["broker"]> } = {}) {
+async function linked(dir: string, o: { netKey?: { publicKey: string; privateKey: string }; machineId?: string; broker?: Partial<NetSideDeps["broker"]>; requestTimeoutMs?: number } = {}) {
   const key = await generateMachineKey();
   const sock = join(dir, "r", "s");
   const rootLog = quietLog(), netLog = quietLog();
-  const link = new NetLink({ socketPath: sock, machineId: "abcdefghij", publicKey: key.publicKey, gid: null, log: rootLog, helloTimeoutMs: 1000, requestTimeoutMs: 2000 });
+  const link = new NetLink({ socketPath: sock, machineId: "abcdefghij", publicKey: key.publicKey, gid: null, log: rootLog, helloTimeoutMs: 1000, requestTimeoutMs: o.requestTimeoutMs ?? 2000 });
   await link.listen();
   const statuses: AgentStatus[] = [];
   const uploaded: LogsRequest[] = [];
@@ -435,3 +435,71 @@ test("agent: heartbeats carry the versions; /jit answered outdated holds the slo
   assert.deepEqual(st.versions, TEST_VERSIONS);
   assert.equal(agent.heartbeatDetail().includes("OUTDATED"), true, "the broker's admins see it too");
 });
+
+// ---------------------------------------------------------------- #40 B5: a late answer never drops the link
+
+test("B5: a late answer to a timed-out request is discarded; the link stays up and the next request works", () => withTmp(async (dir) => {
+  let slow = true;
+  const l = await linked(dir, { requestTimeoutMs: 100, broker: { jit: async () => { if (slow) { slow = false; await new Promise((r) => setTimeout(r, 300)); } return JIT; } } });
+  try {
+    await until(() => l.link.connected);
+    await assert.rejects(l.link.jit(0), /didn't answer jit in time/);
+    await until(() => l.rootLog.lines.some((x) => /a late answer to jit request \d+ \(it had timed out\): discarded/.test(x)));
+    assert.equal(l.link.connected, true, "the link survived the late answer");
+    assert.deepEqual(await l.link.heartbeat(HB), { status: "approved", paused_by_watchdog: false });
+    assert.deepEqual(await l.link.jit(0), JIT, "and later jit requests are answered");
+    for (const line of l.rootLog.lines) assert.ok(!line.includes(JIT_SECRET), line);
+  } finally { await l.stop(); }
+}));
+
+/**
+ * An authenticated peer that answers root's requests as `answer` says
+ * (after `delayMs`), to break the protocol on purpose.
+ */
+async function authedPeer(sock: string, key: { privateKey: string }, answer: (req: { id: number; op: string }) => Array<Record<string, unknown>>, delayMs: number) {
+  const { fromBase64Url, toBase64Url, utf8, ipcChallengeText } = await import("@sdrr/shared");
+  const sk = await crypto.subtle.importKey("pkcs8", fromBase64Url(key.privateKey), { name: "Ed25519" }, false, ["sign"]);
+  const s = createConnection(sock);
+  let buf = "";
+  s.on("data", (c) => {
+    buf += c.toString();
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const m = JSON.parse(buf.slice(0, i)) as { type: string; nonce?: string; id?: number; op?: string };
+      buf = buf.slice(i + 1);
+      if (m.type === "challenge") {
+        void crypto.subtle.sign({ name: "Ed25519" }, sk, utf8(ipcChallengeText(m.nonce!))).then((sig) => {
+          s.write(`${JSON.stringify({ v: 1, type: "hello", machine_id: "abcdefghij", signature: toBase64Url(new Uint8Array(sig)) })}\n`);
+        });
+      } else if (m.type === "request") {
+        setTimeout(() => { if (!s.destroyed) for (const a of answer({ id: m.id!, op: m.op! })) s.write(`${JSON.stringify({ v: 1, type: "response", ...a })}\n`); }, delayMs);
+      }
+    }
+  });
+  s.on("error", () => undefined);
+  return s;
+}
+
+test("B5: still dropped (negative cases): an answer to an id never asked, a late answer with another op, a late answer sent twice", () => withTmp(async (dir) => {
+  const key = await generateMachineKey();
+  const HB_OK = { op: "heartbeat", ok: true, heartbeat: { status: "approved", paused_by_watchdog: false } };
+  const cases: Array<[string, (r: { id: number; op: string }) => Array<Record<string, unknown>>, number, RegExp]> = [
+    ["never asked", (r) => [{ id: r.id + 1000, ...HB_OK }], 0, /an answer to no request/],
+    ["late, another op", (r) => [{ id: r.id, ...HB_OK }], 250, /answered heartbeat to a timed-out jit request/],
+    ["late, twice", (r) => [{ id: r.id, op: "jit", ok: true, jit: JIT }, { id: r.id, op: "jit", ok: true, jit: JIT }], 250, /an answer to no request/],
+  ];
+  for (const [name, answer, delay, why] of cases) {
+    const sock = join(dir, name.replace(/[^a-z]/g, ""), "s");
+    const log = quietLog();
+    const link = new NetLink({ socketPath: sock, machineId: "abcdefghij", publicKey: key.publicKey, gid: null, log, helloTimeoutMs: 1000, requestTimeoutMs: 100 });
+    await link.listen();
+    const peer = await authedPeer(sock, key, answer, delay);
+    try {
+      await until(() => link.connected);
+      await assert.rejects(link.jit(0), name);
+      await until(() => log.lines.some((l) => why.test(l)) || !link.connected);
+      await until(() => !link.connected);
+      assert.ok(log.lines.some((l) => why.test(l)), `${name}: ${log.lines.join(" | ")}`);
+    } finally { peer.destroy(); await link.close(); }
+  }
+}));

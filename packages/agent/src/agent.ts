@@ -1,10 +1,13 @@
 /**
  * The sdrr-agent service: one loop per slot plus three background tasks.
  *
- *   slots       runOneJob forever: done -> straight to the next warm runner;
- *               paused -> poll; unhealthy / broker errors -> exponential
- *               backoff (30 s .. 10 min, jittered for broker errors),
- *               status file updated each time. A /jit refused with
+ *   slots       runOneJob forever: done (or an idle runner recycled) ->
+ *               straight to the next warm runner; paused -> poll; waiting
+ *               (an image still pulling, a quota round) -> short poll, not a
+ *               problem; refused after a mint, or slot_out_of_range -> that
+ *               slot holds (sticky, `refusals`); unhealthy / broker errors
+ *               -> exponential backoff (30 s .. 10 min, jittered for broker
+ *               errors), status file updated each time. A /jit refused with
  *               unauthorized/forbidden stops every slot (brokerErrorAction).
  *               How many slots run is slotsFor() from the shared contract,
  *               the same function the broker checks /jit against (main.ts)
@@ -18,6 +21,7 @@
  *   logs        every minute: hand each spooled _diag entry (by name) to the
  *               net process to upload, delete it once stored
  *   images      every 10 minutes: background pulls of wanted image digests
+ *               (start-up awaits one round before its first preflight)
  *   mirrors     every 10 minutes: the quota watchdog for mirrors without
  *               their own size limit (mirrors.ts): purge when over, stop
  *               when it can't measure
@@ -40,8 +44,7 @@ import {
   type HeartbeatResponse, type MachineStatus,
 } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
-import type { CheckResult } from "./checks.ts";
-import { preflight, runOneJob, type JobConfig, type JobDeps, type JobOutcome } from "./job.ts";
+import { preflight, runOneJob, type JobConfig, type JobDeps, type JobOutcome, type PreflightResult } from "./job.ts";
 import { QUOTA_POLL_MS, type QuotaOutcome } from "./mirrors.ts";
 import { WITHHELD, safeProblem } from "./redact.ts";
 import { cleanupAll, sweepLeftovers } from "./registry.ts";
@@ -78,6 +81,32 @@ export const PAUSED_POLL_MS = 30_000;
  * broker redeploys from a newer main (then the next ask succeeds).
  */
 export const OUTDATED_POLL_MS = 300_000;
+/**
+ * How often a slot looks again while preflight is waiting for something on
+ * its way (the base image being pulled, a mirror quota round): short, and
+ * no backoff, because nothing is wrong (#40 B3, B4).
+ */
+export const WAITING_POLL_MS = 15_000;
+/**
+ * A slot refused after its JIT config was minted (labels this machine can't
+ * serve, an image that isn't ready; never a failed isolation check such as the
+ * container args checker, which is unhealthy) or
+ * answered `slot_out_of_range` checks every REFUSED_POLL_MS whether
+ * something relevant changed (an image became ready: readyFlavors differ),
+ * and otherwise asks again only after REFUSED_RETRY_MS (#40 B2). A restart
+ * (./setup.sh update, a config change, re-enroll) clears every refusal.
+ */
+export const REFUSED_POLL_MS = 30_000;
+export const REFUSED_RETRY_MS = 6 * 3_600_000;
+/**
+ * The broker's answer when a slot is beyond the machine's slot count as the
+ * broker counts it (RAM recorded at enrollment; the agent counts live RAM).
+ * TODO(#40 broker PR): the code joins BROKER_ERROR_CODES in packages/shared
+ * (HTTP 409) with the broker fix; until then it is matched as a string.
+ */
+export const SLOT_OUT_OF_RANGE = "slot_out_of_range";
+/** The hold before the broker has answered any heartbeat. */
+export const FIRST_HEARTBEAT = "waiting for the first heartbeat";
 
 /** Next backoff: doubles from BACKOFF_MIN up to BACKOFF_MAX. */
 export function nextBackoff(prev: number): number {
@@ -107,13 +136,17 @@ export function jittered(ms: number, random: () => number): number {
  *            for this slot; hold (OUTDATED_POLL_MS) and show the fix
  *            (./setup.sh update). The machine itself is fine, so it isn't
  *            reported unhealthy
+ *   slot     slot_out_of_range: the broker counts fewer slots for this
+ *            machine than the agent runs. Sticky for THIS slot (#40 B2):
+ *            asking again changes nothing until a restart or re-enroll
  *   fault    anything else (bad_request, not_configured, a malformed answer):
  *            a real problem: back off and report the machine unhealthy
  */
-export type BrokerErrorAction = "retry" | "refused" | "outdated" | "fault";
+export type BrokerErrorAction = "retry" | "refused" | "outdated" | "slot" | "fault";
 
 export function brokerErrorAction(code: string | null, status: number | null): BrokerErrorAction {
   if (code === null) return "retry";
+  if (code === SLOT_OUT_OF_RANGE) return "slot";
   if (code === "unauthorized" || code === "forbidden") return "refused";
   if (code === "outdated") return "outdated";
   if ((BROKER_ERROR_CODES as readonly string[]).includes(code)) return isRetryableBrokerError(code as BrokerErrorCode) ? "retry" : "fault";
@@ -126,10 +159,14 @@ export function afterOutcome(o: JobOutcome, backoff: number, random: () => numbe
   switch (o.kind) {
     case "done": return { waitMs: 0, backoff: 0, state: "cleaning" };
     case "paused": return { waitMs: PAUSED_POLL_MS, backoff: 0, state: "paused" };
-    case "unhealthy": case "refused": { const b = nextBackoff(backoff); return { waitMs: b, backoff: b, state: "unhealthy" }; }
+    case "waiting": return { waitMs: WAITING_POLL_MS, backoff: 0, state: "paused" };
+    case "unhealthy": { const b = nextBackoff(backoff); return { waitMs: b, backoff: b, state: "unhealthy" }; }
+    // Sticky (B2): the slot holds; slotOnce decides when it may ask again.
+    case "refused": return { waitMs: REFUSED_POLL_MS, backoff: 0, state: "paused" };
     case "broker_error": {
       const action = brokerErrorAction(o.code, o.status);
       if (action === "refused") return { waitMs: PAUSED_POLL_MS, backoff: 0, state: "paused" };
+      if (action === "slot") return { waitMs: REFUSED_POLL_MS, backoff: 0, state: "paused" };
       if (action === "outdated") return { waitMs: OUTDATED_POLL_MS, backoff: 0, state: "paused" };
       const b = nextBackoff(backoff);
       return { waitMs: jittered(b, random), backoff: b, state: action === "retry" ? "backoff" : "unhealthy" };
@@ -142,7 +179,7 @@ export class Agent {
   readonly o: AgentOptions;
   stopped = false;
   /** Set from the last heartbeat answer: the broker says don't take jobs. */
-  brokerHold: string | null = "waiting for the first heartbeat";
+  brokerHold: string | null = FIRST_HEARTBEAT;
   lastProblems: string[] = [];
   isolation: "ok" | "failed" | "unknown" = "unknown";
   brokerStatus: MachineStatus | null = null;
@@ -169,16 +206,44 @@ export class Agent {
    * /jit that isn't answered `outdated`.
    */
   outdated: string | null = null;
+  /**
+   * Sticky per-slot refusals (#40 B2): after a JIT config was minted the
+   * agent refused to start the runner (labels for another RAM tier or a
+   * flavor this machine can't take, an image not ready; a failing isolation
+   * check is never one of these), or /jit answered slot_out_of_range. Asking again would
+   * change nothing and mint (and waste) another GitHub runner each time, so
+   * the slot holds until something relevant changes: `flavors` (the ready
+   * images when it was refused) differ, REFUSED_RETRY_MS passed, or the
+   * agent restarts (an update, a config change, re-enroll). A notice, not a
+   * health problem, like `outdated`: counting it would mark the machine
+   * unhealthy at the broker (an admin alert), the broker would then refuse
+   * /jit for THAT, the refusal would clear lastProblems, and the machine
+   * would flap healthy/unhealthy with an alert and a wasted runner every
+   * minute or two, which is exactly the loop this replaces.
+   */
+  readonly refusals = new Map<number, { reason: string; flavors: string; at: number }>();
+  /** Set while preflight waits for something on its way (an image pull, a quota round); a notice, not a problem. */
+  waitingFor: string | null = null;
 
   /**
    * Everything to report (status file, heartbeat detail): the machine's own
    * problems, then notices that are NOT about its health: a standing broker
-   * refusal and stopped mirrors. Only lastProblems decide `healthy`: if a
-   * refusal counted, the broker would mark the machine unhealthy, refuse
-   * /jit for that, and the two would hold each other up forever.
+   * refusal, sticky slot refusals, what preflight waits for, and stopped
+   * mirrors. Only lastProblems decide `healthy`: if a refusal counted, the
+   * broker would mark the machine unhealthy, refuse /jit for that, and the
+   * two would hold each other up forever.
    */
   problems(): string[] {
-    return [...this.lastProblems, ...(this.brokerRefusal ? [this.brokerRefusal.reason] : []), ...(this.outdated ? [this.outdated] : []), ...this.mirrorNotes.values()];
+    const refused = [...this.refusals].sort(([a], [b]) => a - b).map(([slot, r]) => `REFUSED (slot ${slot}, no jobs until it changes): ${r.reason}`);
+    return [
+      ...this.lastProblems, ...(this.brokerRefusal ? [this.brokerRefusal.reason] : []), ...(this.outdated ? [this.outdated] : []),
+      ...refused, ...(this.waitingFor ? [`waiting: ${this.waitingFor}`] : []), ...this.mirrorNotes.values(),
+    ];
+  }
+
+  /** What a refusal depends on that may change while the agent runs: the images ready here. */
+  private readyKey(): string {
+    return [...this.d.images.readyFlavors()].sort().join(",");
   }
 
   status(): Status {
@@ -187,7 +252,8 @@ export class Agent {
       schema: 1, updated_at: new Date(this.d.now()).toISOString(), machine_id: this.o.machineId,
       health: this.lastProblems.length ? "unhealthy" : this.isolation === "ok" ? "healthy" : "starting",
       isolation: this.isolation, problems: problems.map((p) => printable(p, 300)),
-      paused: this.d.isPaused() || this.brokerHold !== null || this.brokerRefusal !== null || this.outdated !== null, broker_status: this.brokerStatus,
+      paused: this.d.isPaused() || this.brokerHold !== null || this.brokerRefusal !== null || this.outdated !== null
+        || (this.slots.length > 0 && this.refusals.size === this.slots.length), broker_status: this.brokerStatus,
       runtime: this.o.config.runtime, flavors: this.d.images.readyFlavors(), slots: this.slots, versions: this.o.versions,
     };
   }
@@ -243,9 +309,34 @@ export class Agent {
 
   /** One slot iteration: respects the broker hold, runs one job, records the outcome. */
   async slotOnce(slot: number, backoff: number): Promise<{ waitMs: number; backoff: number; outcome: JobOutcome }> {
+    // B3: start-up's preflight was still waiting (an image pull), so no
+    // heartbeat could carry a real result yet and the first-heartbeat hold
+    // stands. Re-check (never a /jit) until it can: then the heartbeat goes
+    // out, and the broker's answer decides the hold as usual.
+    if (this.brokerHold === FIRST_HEARTBEAT && this.waitingFor !== null && !this.brokerRefusal) {
+      this.setSlot(slot, "checking");
+      await this.preflightOnce();
+      if (this.waitingFor === null) await this.heartbeatOnce();
+      this.setSlot(slot, "paused");
+      return this.waitingFor !== null
+        ? { waitMs: WAITING_POLL_MS, backoff: 0, outcome: { kind: "waiting", reason: this.waitingFor } }
+        : { waitMs: 0, backoff: 0, outcome: { kind: "paused" } };
+    }
     if (this.brokerHold || this.brokerRefusal) {
       this.setSlot(slot, "paused");
       return { waitMs: PAUSED_POLL_MS, backoff: 0, outcome: { kind: "paused" } };
+    }
+    // B2: a sticky refusal holds this slot until something relevant changed.
+    const refusal = this.refusals.get(slot);
+    if (refusal) {
+      const changed = refusal.flavors !== this.readyKey() ? "the images ready here changed"
+        : this.d.now() - refusal.at >= REFUSED_RETRY_MS ? `${Math.round(REFUSED_RETRY_MS / 3_600_000)} h passed` : null;
+      if (changed === null) {
+        this.setSlot(slot, "paused");
+        return { waitMs: REFUSED_POLL_MS, backoff: 0, outcome: { kind: "paused" } };
+      }
+      this.refusals.delete(slot);
+      this.d.log(`slot ${slot}: asking for a job again (${changed}) after: ${printable(refusal.reason, 300)}`);
     }
     this.setSlot(slot, "checking");
     let outcome: JobOutcome;
@@ -254,20 +345,35 @@ export class Agent {
     } catch (e) {
       outcome = { kind: "unhealthy", problems: [`internal error: ${printable(String((e as Error).message ?? e), 300)}`] };
     }
-    if (outcome.kind === "unhealthy" || outcome.kind === "refused") {
+    if (outcome.kind !== "waiting") this.waitingFor = null;
+    if (outcome.kind === "unhealthy") {
       this.lastProblems = outcome.problems;
       this.isolation = outcome.problems.some((p) => p.startsWith("rules:") || p.startsWith("self-test:")) ? "failed" : this.isolation;
       this.d.log(`slot ${slot}: not taking jobs: ${printable(outcome.problems.join("; "), 500)}`);
+    } else if (outcome.kind === "refused") {
+      // Preflight passed (the machine is fine); this slot holds (sticky, see `refusals`).
+      this.lastProblems = [];
+      this.isolation = "ok";
+      this.refuseSlot(slot, outcome.problems.join("; "));
+    } else if (outcome.kind === "waiting") {
+      // Not a problem and not an isolation result (B3). Nothing was checked
+      // this round either, so earlier problems and the isolation result stand
+      // until a full preflight passes (#40 review).
+      if (this.waitingFor !== outcome.reason) this.d.log(`slot ${slot}: waiting: ${outcome.reason}`);
+      this.waitingFor = outcome.reason;
     } else if (outcome.kind === "done") {
       this.lastProblems = [];
       this.outdated = null;
       this.isolation = "ok";
-      this.d.log(`slot ${slot}: ${outcome.runner} finished (exit ${outcome.exit}${outcome.disk ? ", stopped for disk" : ""})`);
+      this.d.log(`slot ${slot}: ${outcome.runner} ${outcome.exit === "idle" ? "got no job within the idle cap: recycled" : `finished (exit ${outcome.exit}${outcome.disk ? ", stopped for disk" : ""})`}`);
     } else if (outcome.kind === "broker_error") {
       this.isolation = "ok"; // preflight passed before the broker call
       const action = brokerErrorAction(outcome.code, outcome.status);
       if (action !== "outdated") this.outdated = null;
-      if (action === "outdated") {
+      if (action === "slot") {
+        this.lastProblems = [];
+        this.refuseSlot(slot, `the broker counts fewer slots for this machine than it runs (${printable(outcome.error, 200)}): its RAM changed since enrollment; re-enroll it (./setup.sh remove, then ./setup.sh)`);
+      } else if (action === "outdated") {
         // Not this machine's health: it's on another rack config or an older agent.
         // Short, fix first: problem lines are cut to their last 300 characters.
         this.outdated = `OUTDATED (no jobs until updated: ${OUTDATED_FIX}): ${printable(outcome.error, 200)}`;
@@ -289,6 +395,12 @@ export class Agent {
     const next = afterOutcome(outcome, backoff, this.d.random ?? Math.random);
     this.setSlot(slot, next.state, outcome.kind === "done" ? outcome.runner : null);
     return { ...next, outcome };
+  }
+
+  /** Hold `slot` (sticky refusal, B2); logged once, when it starts. */
+  private refuseSlot(slot: number, reason: string): void {
+    this.refusals.set(slot, { reason, flavors: this.readyKey(), at: this.d.now() });
+    this.d.log(`slot ${slot}: refused, holding until something changes (an image becomes ready, a restart, or ${Math.round(REFUSED_RETRY_MS / 3_600_000)} h): ${printable(reason, 500)}`);
   }
 
   /**
@@ -340,11 +452,18 @@ export class Agent {
    * "not checked yet", which the contract can only say as "failed".
    */
   async preflightOnce(): Promise<void> {
-    let r: CheckResult;
+    let r: PreflightResult;
     try { r = await this.d.preflightLock(() => preflight(this.d, this.o.config)); } catch (e) {
       r = { ok: false, problems: [`internal error: ${printable(String((e as Error).message ?? e), 300)}`] };
     }
+    this.waitingFor = null;
     if (r.ok) { this.isolation = "ok"; this.lastProblems = []; return; }
+    if (r.waiting !== undefined && !r.problems.length) {
+      // B3: still on its way (an image pull): neither a problem nor an isolation result; earlier problems stand.
+      this.waitingFor = r.waiting;
+      this.d.log(`start-up check: waiting: ${r.waiting}`);
+      return;
+    }
     this.lastProblems = r.problems;
     this.isolation = r.problems.some((p) => p.startsWith("rules:") || p.startsWith("self-test:")) ? "failed" : this.isolation;
     this.d.log(`start-up check: not taking jobs yet: ${printable(r.problems.join("; "), 500)}`);
@@ -360,6 +479,10 @@ export class Agent {
    */
   async startup(): Promise<boolean> {
     if (!(await this.sweepUntilClean())) return false;
+    // B3: one image round first, so the first preflight doesn't race the
+    // pulls and report a missing base image (refresh never throws; a failed
+    // pull leaves the image not ready, and preflight then waits for it).
+    try { await this.d.images.refresh(); } catch (e) { this.d.log(`image refresh: ${printable(String((e as Error).message ?? e), 200)}`); }
     await this.preflightOnce();
     await this.heartbeatOnce();
     return true;

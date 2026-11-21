@@ -15,8 +15,17 @@
  *      the container through the docker CLI's environment (`-e SDRR_JIT_CONFIG`
  *      by name), never the host command line (see RUNNER_CMD).
  *      The runner registers and waits idle: the warm runner.
- *   5. Wait for it to exit (one job), with a hard time limit and the disk
- *      watchdog (below the floor: stop the job, report "disk").
+ *   5. Wait for it to exit (one job), in two phases (#40 B1):
+ *        idle  until the runner starts a job (its _diag Worker_*.log
+ *              appears, jobStarted in scratch.ts), at most idleMaxMs
+ *              (RUNNER_IDLE_MAX_MS). Past that the idle runner is stopped
+ *              and the slot starts over with a fresh preflight and
+ *              self-test, so the checks a job runs behind are never older
+ *              than the idle cap.
+ *        job   from the moment the job started: jobMaxMs (job_max_hours).
+ *              The idle time before it never counts against the job.
+ *      Alongside: the disk watchdog (below the floor: stop the job, report
+ *      "disk") and the rules re-check (S4).
  *   6. Copy _diag to the root-only spool (redacted), then delete the
  *      container and the scratch, whatever happened. Rule 1.
  * Log upload happens elsewhere, in the background (spool.ts).
@@ -33,7 +42,8 @@ import { BrokerError } from "./broker.ts";
 import type { Docker } from "./docker.ts";
 import { runnerExpired, type ImageManager } from "./images.ts";
 import { removeJob, retryStuck, type Registry } from "./registry.ts";
-import { makeScratch, type ScratchDeps } from "./scratch.ts";
+import { jobStarted, makeScratch, type ScratchDeps } from "./scratch.ts";
+import { MirrorsBusy } from "./mirrors.ts";
 import { spoolDiag } from "./spool.ts";
 import type { Exec } from "./sys.ts";
 
@@ -47,6 +57,12 @@ export interface JobConfig {
   limits: { memory: string; cpus: string; pids: number };
   diskFloorBytes: number;
   jobMaxMs: number;
+  /**
+   * How long a warm runner may wait for a job before it is recycled (B1).
+   * Unset: RUNNER_IDLE_MAX_MS. Not a rack setting (config/rack.json has no
+   * field for it); tests set it to drive the fake clock.
+   */
+  idleMaxMs?: number;
   /**
    * The rack label this machine's LIVE RAM gives it (shared memoryTier:
    * sd-rack or sd-rack-small). The broker labels runners from the RAM
@@ -93,8 +109,12 @@ export interface JobDeps {
   diskPollMs?: number;
   /** Rules re-check interval while a job runs (ms, S4). */
   rulesPollMs?: number;
+  /** How often the idle/job phase watchdog looks at the runner and the clock (ms, B1). */
+  phasePollMs?: number;
   /** The statfs magic of the filesystem holding a path (scratch must not be RAM-backed). */
   fsType: (path: string) => number;
+  /** The job container args checker (default containerArgsProblems; tests replace it to make it refuse). */
+  argsProblems?: typeof containerArgsProblems;
   /**
    * Registry overrides for mirrors that aren't up right now (mirrors.ts
    * MirrorManager.jobEnv): the job goes to the public registries instead.
@@ -120,6 +140,13 @@ export interface JobDeps {
 
 export type JobOutcome =
   | { kind: "paused" }
+  /**
+   * Not unhealthy, not a job: preflight is waiting for something on its way
+   * (the base image still being pulled, a mirror quota round in progress).
+   * No /jit was made; the slot polls again soon (agent.ts WAITING_POLL_MS).
+   * Never reported as an isolation failure (#40 B3).
+   */
+  | { kind: "waiting"; reason: string }
   | { kind: "unhealthy"; problems: string[] }
   /**
    * /jit failed. `code` is the broker's error code (shared contract) or a
@@ -129,7 +156,34 @@ export type JobOutcome =
    */
   | { kind: "broker_error"; error: string; code: string | null; status: number | null }
   | { kind: "refused"; problems: string[] }
-  | { kind: "done"; runner: string; exit: number | "timeout"; disk: boolean; spooled: boolean };
+  /**
+   * exit: the runner's exit code; "timeout" = the job hit jobMaxMs (counted
+   * from the job's start); "idle" = no job came within the idle cap and the
+   * warm runner was recycled (none had started).
+   */
+  | { kind: "done"; runner: string; exit: number | "timeout" | "idle"; disk: boolean; spooled: boolean };
+
+/**
+ * The idle cap of a warm runner (B1): 45 minutes. A runner that got no job
+ * by then is stopped and replaced, which re-runs the whole preflight (rules,
+ * engine, mirrors, the quick self-test). Long enough that a busy rack rarely
+ * recycles, short enough that a job never runs behind checks hours old.
+ * The cost: a job GitHub assigns within one poll interval before the cap
+ * can be stopped before the agent sees it start; GitHub then fails that job
+ * (its runner went away) and it has to be re-run. 🔶 rare; checked on s5.
+ */
+export const RUNNER_IDLE_MAX_MS = 45 * 60_000;
+/** How often the phase watchdog looks (default for JobDeps.phasePollMs). */
+export const PHASE_POLL_MS = 5_000;
+/** After a stop, the kill is repeated this often until the container exits. */
+export const KILL_RETRY_MS = 30_000;
+/** After a stop that hasn't taken this long, the container is force-removed (rm -f). */
+export const KILL_ESCALATE_MS = 120_000;
+/** `docker wait`'s own timeout on top of idle + job: a backstop only; the phase watchdog stops the runner first. */
+export const WAIT_BACKSTOP_MS = 10 * 60_000;
+
+/** What preflight found: ok, problems (unhealthy), or nothing wrong but something still on its way (waiting). */
+export interface PreflightResult extends CheckResult { waiting?: string }
 
 /** statfs f_type magics of RAM-backed filesystems (linux/magic.h): TMPFS_MAGIC, RAMFS_MAGIC. */
 export const RAM_FS: ReadonlySet<number> = new Set([0x01021994, 0x858458f6]);
@@ -180,11 +234,10 @@ export function flavorFor(labels: readonly string[]): Flavor | { error: string }
 }
 
 /** Everything that must hold before asking for a job. Fail closed on any problem. */
-export async function preflight(d: JobDeps, c: JobConfig): Promise<CheckResult> {
+export async function preflight(d: JobDeps, c: JobConfig): Promise<PreflightResult> {
   const problems: string[] = [];
   if (runnerExpired(c.runnerDeadline, new Date(d.now()))) problems.push(`runner version is past GitHub's deadline (${c.runnerDeadline}): update the image`);
   const base = d.images.ready("base");
-  if (!base) problems.push("the base image isn't pulled and verified yet");
   // S2: a container we couldn't remove blocks everything until it's gone.
   if (d.registry.stuck.size) {
     const left = await retryStuck(d.registry, d.docker, d.log);
@@ -199,6 +252,20 @@ export async function preflight(d: JobDeps, c: JobConfig): Promise<CheckResult> 
     const t = d.fsType(d.scratch.root);
     if (RAM_FS.has(t)) problems.push(`scratch ${d.scratch.root} is on a RAM filesystem (tmpfs/ramfs): job scratch must be on the SSD`);
   } catch (e) { problems.push(`can't read the scratch filesystem type: ${String((e as Error).message)}`); }
+  // B3: the base image still on its way is neither a fault nor an isolation
+  // result: wait (no rules load, no self-test, no /jit) and look again soon.
+  // Next to a real problem it is listed with it (unhealthy).
+  // A pull that FAILED ITS CHECK (digest mismatch, signature) is a real
+  // problem, never "waiting" (#40 review): a supply-chain signal is raised.
+  if (!base) {
+    const f = d.images.failure("base");
+    if (f?.check) problems.push(`the base image failed its check: ${printable(f.error, 200)}`);
+    else {
+      const why = `the base image isn't pulled and verified yet${f ? ` (last pull failed: ${printable(f.error, 200)}; retried)` : ""}`;
+      if (!problems.length) return { ok: false, problems: [], waiting: why };
+      problems.push(why);
+    }
+  }
   // Re-decide the foreign-forward drop every time (fail closed): forwarding
   // that was the owner's at enroll may since have lost the firewall that
   // made it safe (system Docker uninstalled) while 90-sdrr.conf still turns
@@ -219,7 +286,12 @@ export async function preflight(d: JobDeps, c: JobConfig): Promise<CheckResult> 
   if (problems.length || !base) return { ok: false, problems };
   // Only now (rules and engine verified) may a mirror be (re)started (#25).
   let mirrorProblems: string[];
-  try { mirrorProblems = await d.ensureMirrors(); } catch (e) { mirrorProblems = [`couldn't check them: ${printable(String((e as Error).message ?? e), 200)}`]; }
+  try { mirrorProblems = await d.ensureMirrors(); } catch (e) {
+    // B4: a quota round held the mirrors past the wait bound. No job (fail
+    // closed: the DNS cache wasn't checked), but not a fault: retry soon.
+    if (e instanceof MirrorsBusy) return { ok: false, problems: [], waiting: `mirrors: ${e.message}` };
+    mirrorProblems = [`couldn't check them: ${printable(String((e as Error).message ?? e), 200)}`];
+  }
   if (mirrorProblems.length) return { ok: false, problems: mirrorProblems.map((p) => `mirrors: ${p}`) };
   const st = await runSelftest({ docker: d.docker, registry: d.registry, scratch: d.scratch, controls: d.controls, newId: d.newId }, {
     mode: "quick", runtime: c.runtime, image: base, probeNode: c.probeNode, dnsIp: c.dnsIp, host: await d.host(),
@@ -233,7 +305,7 @@ export async function preflight(d: JobDeps, c: JobConfig): Promise<CheckResult> 
 export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise<JobOutcome> {
   if (d.isPaused()) return { kind: "paused" };
   const pf = await d.preflightLock(() => preflight(d, c));
-  if (!pf.ok) return { kind: "unhealthy", problems: pf.problems };
+  if (!pf.ok) return pf.waiting !== undefined && !pf.problems.length ? { kind: "waiting", reason: pf.waiting } : { kind: "unhealthy", problems: pf.problems };
 
   let jit: JitResponse;
   try { jit = await d.broker.jit(slot); } catch (e) {
@@ -266,15 +338,17 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
   d.registry.containers.add(name); // registered BEFORE docker run: a half-started run is still removed
 
   const body = async (): Promise<JobOutcome> => {
-    scratch = makeScratch(d.scratch.root, id, RUNNER, d.scratch);
-    d.registry.scratch.add(scratch);
+    const dir = makeScratch(d.scratch.root, id, RUNNER, d.scratch);
+    scratch = dir;
+    d.registry.scratch.add(dir);
     const args = jobContainerArgs({
       name, runtime: c.runtime, image, scratchRoot: d.scratch.root,
       memory: c.limits.memory, cpus: c.limits.cpus, pidsLimit: c.limits.pids, dnsIp: c.dnsIp,
       passEnv: [JIT_CONFIG_ENV], registryEnv: d.jobEnv(), cmd: RUNNER_CMD,
     });
-    const problems = containerArgsProblems(args, { scratchRoot: d.scratch.root, dnsIp: c.dnsIp });
-    if (problems.length) return { kind: "refused", problems: problems.map((p) => `container args: ${p}`) };
+    const problems = (d.argsProblems ?? containerArgsProblems)(args, { scratchRoot: d.scratch.root, dnsIp: c.dnsIp });
+    // An isolation check failing: unhealthy (reported, alerted), never a sticky "refused" notice (#40 review).
+    if (problems.length) return { kind: "unhealthy", problems: problems.map((p) => `container args: ${p}`) };
     // The value travels only in the docker CLI's environment (B1).
     await d.docker.run(args, { [JIT_CONFIG_ENV]: jit.encoded_jit_config });
     d.log(`slot ${slot}: warm runner ${jit.runner_name} (${flavor}) started`);
@@ -301,9 +375,53 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
       }, (e) => haltAll(d, [`rules: couldn't check them: ${String((e as Error).message ?? e)}`], `slot ${slot}`))
         .finally(() => { checking = false; });
     }, d.rulesPollMs ?? 15_000);
-    let exit: number | "timeout";
-    try { exit = await d.docker.wait(name, c.jobMaxMs); } finally { clearInterval(diskTimer); clearInterval(rulesTimer); }
-    if (exit === "timeout") d.log(`slot ${slot}: ${jit.runner_name} hit the ${Math.round(c.jobMaxMs / 3_600_000)} h limit`);
+    // B1: two phases. Idle until the runner starts its job (at most idleMax),
+    // then the job limit, counted from the job's start. Times come from
+    // d.now() (the injected clock), looked at every phasePollMs.
+    const idleMax = c.idleMaxMs ?? RUNNER_IDLE_MAX_MS;
+    const warmAt = d.now();
+    let jobAt: number | null = null;
+    let stopped: "idle" | "timeout" | null = null;
+    let stoppedAt = 0, lastKill = 0, removing = false;
+    const phaseTimer = setInterval(() => {
+      const t = d.now();
+      if (stopped) {
+        // A kill that didn't take (Docker.kill swallows errors) is retried
+        // every KILL_RETRY_MS, and after KILL_ESCALATE_MS the container is
+        // force-removed: the limit holds within minutes, never only at the
+        // docker wait backstop (#40 review).
+        if (t - lastKill >= KILL_RETRY_MS) { lastKill = t; void d.docker.kill(name); }
+        if (!removing && t - stoppedAt >= KILL_ESCALATE_MS) {
+          removing = true;
+          d.log(`slot ${slot}: ${jit.runner_name} is still running ${Math.round((t - stoppedAt) / 1000)} s after its stop: removing it (rm -f)`);
+          void d.docker.remove(name);
+        }
+        return;
+      }
+      // Looked at first, so a job seen starting this very tick is never stopped as idle.
+      if (jobAt === null && jobStarted(dir, d.log)) {
+        jobAt = t;
+        d.log(`slot ${slot}: ${jit.runner_name} started a job after ${Math.round((t - warmAt) / 60_000)} min idle: its ${Math.round(c.jobMaxMs / 60_000)} min limit starts now`);
+      }
+      if (jobAt === null && t - warmAt >= idleMax) {
+        stopped = "idle";
+        stoppedAt = lastKill = t;
+        d.log(`slot ${slot}: ${jit.runner_name} got no job in ${Math.round(idleMax / 60_000)} min: recycling it (fresh preflight and self-test)`);
+        void d.docker.kill(name);
+      } else if (jobAt !== null && t - jobAt >= c.jobMaxMs) {
+        stopped = "timeout";
+        stoppedAt = lastKill = t;
+        d.log(`slot ${slot}: ${jit.runner_name} hit the ${Math.round(c.jobMaxMs / 60_000)} min job limit`);
+        void d.docker.kill(name);
+      }
+    }, d.phasePollMs ?? PHASE_POLL_MS);
+    let exit: number | "timeout" | "idle";
+    try {
+      // The backstop covers a job that starts right at the idle cap and runs its full limit.
+      const w = await d.docker.wait(name, idleMax + c.jobMaxMs + WAIT_BACKSTOP_MS);
+      exit = stopped ?? w;
+    } finally { clearInterval(diskTimer); clearInterval(rulesTimer); clearInterval(phaseTimer); }
+    if (exit === "timeout" && stopped === null) d.log(`slot ${slot}: ${jit.runner_name}: docker wait hit its backstop`);
 
     // S2: the container must be verifiably gone BEFORE its scratch is read:
     // scratch.ts's no-symlink-swap guarantee assumes nothing in the job can

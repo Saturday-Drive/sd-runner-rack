@@ -3,7 +3,13 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BROKER_ERROR_CODES, ERROR_HTTP_STATUS, isRetryableBrokerError, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "@sdrr/shared";
-import { Agent, BACKOFF_MIN_MS, PAUSED_POLL_MS, afterOutcome, brokerErrorAction, jittered, type AgentDeps } from "../src/agent.ts";
+import {
+  Agent, BACKOFF_MIN_MS, PAUSED_POLL_MS, REFUSED_POLL_MS, REFUSED_RETRY_MS, SLOT_OUT_OF_RANGE, WAITING_POLL_MS, afterOutcome, brokerErrorAction, jittered, type AgentDeps,
+} from "../src/agent.ts";
+import { MirrorsBusy } from "../src/mirrors.ts";
+import { RUNNER_IDLE_MAX_MS, preflight } from "../src/job.ts";
+import { jobStarted } from "../src/scratch.ts";
+import { symlinkSync } from "node:fs";
 import { BrokerError } from "../src/broker.ts";
 import type { Status } from "../src/state.ts";
 import { containerArgsProblems, rackDaemonConfig } from "@sdrr/isolation";
@@ -11,6 +17,7 @@ import { Docker } from "../src/docker.ts";
 import { ImageManager } from "../src/images.ts";
 import { flavorFor, labelledFlavors, runOneJob, type JobConfig, type JobDeps } from "../src/job.ts";
 import { newRegistry } from "../src/registry.ts";
+import { TRASH_DIR, scratchTrashIdle } from "../src/scratch.ts";
 import { listSpool } from "../src/spool.ts";
 import { spec } from "../../isolation/test/fixtures.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
@@ -36,8 +43,19 @@ function writeDaemonJson(dir: string, over: Record<string, unknown> = {}): strin
   return p;
 }
 
+/** mkdir -p, returning the path. */
+const mkd = (p: string) => { mkdirSync(p, { recursive: true }); return p; };
+
+/** What is left under a scratch root once background deletions finished: its entries, and whatever is still in .trash (B5). */
+async function scratchLeft(root: string): Promise<string[]> {
+  await scratchTrashIdle();
+  if (!existsSync(root)) return [];
+  const trash = join(root, TRASH_DIR);
+  return [...readdirSync(root).filter((e) => e !== TRASH_DIR), ...(existsSync(trash) ? readdirSync(trash).map((e) => `${TRASH_DIR}/${e}`) : [])];
+}
+
 /** Wire a job environment on a temp dir. */
-async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { jit?: () => Promise<JitResponse>; free?: () => number } = {}) {
+async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { jit?: (slot: number) => Promise<JitResponse>; free?: () => number } = {}) {
   const host = fakeHost(k);
   const docker = new Docker(host.exec);
   const log = quietLog();
@@ -48,7 +66,7 @@ async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { 
   let n = 0;
   const d: JobDeps = {
     exec: host.exec, docker, registry: newRegistry(), images,
-    broker: { jit: async (slot) => { jitCalls.push(slot); return (over.jit ?? (async () => JIT))(); } },
+    broker: { jit: async (slot) => { jitCalls.push(slot); return (over.jit ?? (async () => JIT))(slot); } },
     scratch: { root: join(dir, "scratch"), chown: null, log },
     paths: { rulesFile: join(dir, "sdrr.nft"), spoolDir: join(dir, "spool"), probeDir: "/opt/sdrr/probe", engineConfig: writeDaemonJson(dir) },
     host: async () => ({ gatewayIp: "10.213.0.1", router: "192.168.77.1", hostLanIp: "192.168.77.20", lanHosts: [], sweep: [], hostMacs: [], hostIps: ["192.168.77.20"], hostKernel: "6.18.0-host", lanNames: ["s5"], wan4: [] }),
@@ -83,7 +101,7 @@ test("happy path: rules + self-test pass, one JIT, hardened container, diag spoo
   // Every container removed, every scratch dir gone, nothing registered.
   const removed = host.exec.calls.filter((c) => c.args[2] === "rm").map((c) => c.args[4]);
   assert.deepEqual(removed.sort(), names.sort());
-  assert.deepEqual(readdirSync(join(dir, "scratch")), []);
+  assert.deepEqual(await scratchLeft(join(dir, "scratch")), []);
   assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
   assert.equal(listSpool(join(dir, "spool")).length, 1);
   // The rules were applied before the job (nft -f, then list + verify).
@@ -100,7 +118,6 @@ const NEVER_ASKS: Array<[string, HostKnobs, Partial<JobConfig>, RegExp]> = [
   ["the self-test sees the host kernel (a runc-like sandbox)", { probeIO: isolatedIO({ kernel: () => "6.18.0-host" }) }, {}, /self-test: check kernel_identity failed/],
   ["the self-test can't reach GitHub", { probeIO: isolatedIO({ fetchStatus: async () => { throw new Error("ENETUNREACH"); } }) }, {}, /github_reachable failed/],
   ["the runner version is past GitHub's deadline", {}, { runnerDeadline: "2026-01-01T00:00:00Z" }, /past GitHub's deadline/],
-  ["the base image isn't there", { presentImages: [] }, {}, /base image isn't pulled/],
 ];
 
 for (const [what, knobs, cfg, want] of NEVER_ASKS) {
@@ -212,7 +229,7 @@ test("a docker run that fails half-way still removes the container name and the 
   const r = await runOneJob(d, CONFIG, 0);
   assert.equal(r.kind, "unhealthy");
   assert.ok(host.exec.calls.some((c) => c.args[2] === "rm"));
-  assert.ok(!existsSync(join(dir, "scratch")) || readdirSync(join(dir, "scratch")).length === 0);
+  assert.deepEqual(await scratchLeft(join(dir, "scratch")), []);
   assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
 }));
 
@@ -352,7 +369,7 @@ test("S3: `docker run` failing after /jit is an unhealthy outcome (not a throw);
   assert.ok(r.kind === "unhealthy" && /job sdrr-job-0-id2x couldn't run: docker run failed/.test(r.problems[0]!), JSON.stringify(r));
   assert.deepEqual(jitCalls, [0]);
   assert.equal(host.alive.size, 0, "the created container was removed");
-  assert.deepEqual(readdirSync(join(dir, "scratch")), []);
+  assert.deepEqual(await scratchLeft(join(dir, "scratch")), []);
   assert.equal(d.registry.containers.size + d.registry.scratch.size + d.registry.stuck.size, 0);
 }));
 
@@ -442,18 +459,18 @@ test("mirror overrides: the job container gets the registry env the mirrors say;
 // ---------------------------------------------------------------- broker errors on /jit (shared contract)
 
 /** An Agent over the job setup: a real preflight against the fake host, /jit answering `jit`. */
-async function agentOver(dir: string, jit: () => Promise<JitResponse>, heartbeat: () => Promise<HeartbeatResponse> = async () => ({ status: "approved", paused_by_watchdog: false })) {
-  const s = await setup(dir, {}, { jit });
+async function agentOver(dir: string, jit: (slot: number) => Promise<JitResponse>, heartbeat: (r: HeartbeatRequest) => Promise<HeartbeatResponse> = async () => ({ status: "approved", paused_by_watchdog: false }), over: Partial<JobDeps> = {}, k: HostKnobs = {}) {
+  const s = await setup(dir, k, { jit, ...over });
   const statuses: Status[] = [];
   const beats: HeartbeatRequest[] = [];
   const d: AgentDeps = {
-    ...s.d, heartbeat: async (r) => { beats.push(r); return heartbeat(); }, uploadEntry: async () => ({}),
+    ...s.d, heartbeat: async (r) => { beats.push(r); return heartbeat(r); }, uploadEntry: async () => ({}),
     writeStatus: (st) => { statuses.push(st); }, sleep: async () => undefined, random: () => 0.5,
     mirrors: { checkQuotas: async () => [] },
   };
   const agent = new Agent(d, { machineId: "abcdefghij", slots: 2, runnerVersion: "2.338.2", versions: TEST_VERSIONS, config: CONFIG });
   assert.equal(await agent.startup(), true); // sweep, first preflight, first heartbeat (approved: no hold)
-  assert.equal(agent.brokerHold, null);
+  if (agent.waitingFor === null) assert.equal(agent.brokerHold, null); // (still waiting for an image: no heartbeat yet, B3)
   return { ...s, agent, statuses, beats };
 }
 
@@ -511,7 +528,8 @@ test("start-up: a machine whose first preflight fails says so in its first heart
 
 test("brokerErrorAction follows isRetryableBrokerError for every code in the shared contract", () => {
   for (const code of BROKER_ERROR_CODES) {
-    const want = code === "unauthorized" || code === "forbidden" ? "refused" : code === "outdated" ? "outdated" : isRetryableBrokerError(code) ? "retry" : "fault";
+    // slot_out_of_range (#40 B2) joins the contract with the broker fix: sticky for that slot, whatever its retryability.
+    const want = (code as string) === SLOT_OUT_OF_RANGE ? "slot" : code === "unauthorized" || code === "forbidden" ? "refused" : code === "outdated" ? "outdated" : isRetryableBrokerError(code) ? "retry" : "fault";
     assert.equal(brokerErrorAction(code, ERROR_HTTP_STATUS[code]), want, code);
   }
   // The ones the agent must handle, spelled out (not only derived).
@@ -764,3 +782,325 @@ test("flavorFor: the richest labelled chain flavor; base with none; labelledFlav
   assert.ok("error" in (flavorFor(["img-php", "img-bogus"]) as object));
   assert.deepEqual(labelledFlavors(["linux", "img-php", "img-node", "img-php"]), ["php", "node"]);
 });
+
+// ---------------------------------------------------------------- #40 B1: the job limit counts the job, not the warm runner's idle time
+
+const MIN = 60_000, HOUR = 3_600_000;
+const T0 = Date.parse("2026-11-19T10:00:00Z");
+const WORKER_LOG = "Worker_20261119-100000-utc.log";
+
+/**
+ * One warm runner on a FAKE clock. The fake `docker wait` calls duringJob,
+ * which steps the clock by `stepMs` and, at `jobStartsAfter` (from the
+ * container start), writes the runner's Worker_*.log as a real job start
+ * would. After each step it waits until the phase watchdog has looked at
+ * that time (it reads d.now()), so the clock and the watchdog stay in step
+ * under any CI load. Returns when the container was killed (killedAfter =
+ * fake time from its start) or after `until`.
+ */
+async function clockedJob(dir: string, cfg: Partial<JobConfig>, o: { stepMs: number; jobStartsAfter: number | null; until: number }, k: HostKnobs = {}) {
+  let clock = T0;
+  let looks = 0;
+  let host: ReturnType<typeof fakeHost> | null = null;
+  let killedAfter: number | null = null;
+  let watchdogSeen = true;
+  const duringJob = async () => {
+    const name = [...host!.containers.keys()].find((n) => !n.startsWith("sdrr-job-st-"))!;
+    const diag = host!.containers.get(name)!.find((a) => a.endsWith(":/home/runner/_diag"))!.split(":")[0]!;
+    const warm = clock;
+    while (clock - warm < o.until) {
+      clock += o.stepMs;
+      if (o.jobStartsAfter !== null && clock - warm >= o.jobStartsAfter && !existsSync(join(diag, WORKER_LOG))) writeFileSync(join(diag, WORKER_LOG), "worker\n");
+      const seen = looks;
+      // Without a phase watchdog nothing reads the clock: stop waiting for one after the first miss.
+      const end = Date.now() + (watchdogSeen ? 2000 : 0);
+      while (looks === seen && Date.now() < end) await new Promise((r) => setTimeout(r, 1));
+      if (looks === seen) watchdogSeen = false;
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); // the kill it may have sent
+      if (host!.killed.includes(name) || !host!.alive.has(name)) { killedAfter = clock - warm; return; } // killed, or force-removed
+    }
+  };
+  const s = await setup(dir, { ...k, duringJob }, { now: () => { looks++; return clock; }, phasePollMs: 1 });
+  host = s.host;
+  const r = await runOneJob(s.d, { ...CONFIG, ...cfg }, 0);
+  return { r, killedAfter: killedAfter as number | null, s };
+}
+
+test("B1: an idle warm runner reaches the idle cap and is recycled (stopped, no job killed); the next one gets a fresh preflight and self-test", () => withTmp(async (dir) => {
+  const { r, killedAfter, s } = await clockedJob(dir, { jobMaxMs: 6 * HOUR }, { stepMs: MIN, jobStartsAfter: null, until: 2 * HOUR });
+  assert.equal(killedAfter, RUNNER_IDLE_MAX_MS, "stopped exactly at the idle cap (45 min), not at the 6 h job limit");
+  assert.equal(RUNNER_IDLE_MAX_MS, 45 * MIN);
+  assert.ok(r.kind === "done" && r.exit === "idle", JSON.stringify(r));
+  assert.deepEqual(afterOutcome(r, 0), { waitMs: 0, backoff: 0, state: "cleaning" }, "straight to the next warm runner");
+  assert.deepEqual(await scratchLeft(join(dir, "scratch")), [], "its container and scratch are gone");
+  // Recycling = a new runOneJob: the whole preflight again, with a new self-test container.
+  const selftests = () => [...s.host.containers.keys()].filter((n) => n.startsWith("sdrr-job-st-")).length;
+  const before = selftests();
+  const nftBefore = s.host.exec.calls.filter((c) => c.cmd === "nft" && c.args[0] === "-f").length;
+  s.host.killed.length = 0;
+  await runOneJob(s.d, { ...CONFIG, idleMaxMs: 10 * MIN, jobMaxMs: 6 * HOUR }, 0); // (the fake clock no longer moves: this one exits 0)
+  assert.equal(selftests(), before + 1, "a fresh self-test before the next runner");
+  assert.equal(s.host.exec.calls.filter((c) => c.cmd === "nft" && c.args[0] === "-f").length, nftBefore + 1, "the rules re-applied");
+}));
+
+test("B1: a job that starts at 5h50m of idle gets its FULL job limit, counted from its start (not from the container start)", () => withTmp(async (dir) => {
+  // An idle cap as long as the job limit, so the 5h50m start of the issue can happen at all.
+  const { r, killedAfter } = await clockedJob(dir, { idleMaxMs: 6 * HOUR, jobMaxMs: 6 * HOUR }, { stepMs: 10 * MIN, jobStartsAfter: 5 * HOUR + 50 * MIN, until: 14 * HOUR });
+  assert.equal(killedAfter, 5 * HOUR + 50 * MIN + 6 * HOUR, "not at 6 h after the container start (10 min into the job): 6 h after the job began");
+  assert.ok(r.kind === "done" && r.exit === "timeout", JSON.stringify(r));
+}));
+
+test("B1: with the default idle cap, a job starting at 44 min idle runs its full limit; a job that ends on its own is never killed", () => withTmp(async (dir) => {
+  const late = await clockedJob(dir, { jobMaxMs: 2 * HOUR }, { stepMs: MIN, jobStartsAfter: 44 * MIN, until: 4 * HOUR });
+  assert.equal(late.killedAfter, 44 * MIN + 2 * HOUR, "the idle cap doesn't touch a job that started before it");
+  assert.ok(late.r.kind === "done" && late.r.exit === "timeout");
+  const ends = await clockedJob(mkd(join(dir, "b")), { jobMaxMs: 2 * HOUR }, { stepMs: MIN, jobStartsAfter: 30 * MIN, until: 90 * MIN });
+  assert.equal(ends.killedAfter, null);
+  assert.ok(ends.r.kind === "done" && ends.r.exit === 0, JSON.stringify(ends.r));
+}));
+
+test("B1: jobStarted is true only for a runner Worker_*.log in a real diag dir (negative cases: none, Runner_ only, odd names, a symlinked diag)", () => withTmp(async (dir) => {
+  const log = quietLog();
+  const scratch = join(dir, "s");
+  mkdirSync(scratch);
+  assert.equal(jobStarted(scratch, log), false, "no diag dir");
+  mkdirSync(join(scratch, "diag"));
+  writeFileSync(join(scratch, "diag", "Runner_20261119-100000-utc.log"), "listening\n");
+  assert.equal(jobStarted(scratch, log), false, "the listener alone is idle");
+  writeFileSync(join(scratch, "diag", "Worker_ x.log"), "");
+  mkdirSync(join(scratch, "diag", "Worker_dir"));
+  assert.equal(jobStarted(scratch, log), false, "names the runner never writes don't count");
+  writeFileSync(join(scratch, "diag", WORKER_LOG), "");
+  assert.equal(jobStarted(scratch, log), true);
+  // diag replaced by a symlink to a dir that has a Worker log: refused, never followed.
+  const other = join(dir, "other");
+  mkdirSync(join(other, "diag"), { recursive: true });
+  writeFileSync(join(other, "diag", WORKER_LOG), "");
+  const linked = join(dir, "l");
+  mkdirSync(linked);
+  symlinkSync(join(other, "diag"), join(linked, "diag"));
+  assert.equal(jobStarted(linked, log), false);
+}));
+
+// ---------------------------------------------------------------- #40 B2: refusals after a mint are sticky
+
+
+/** The broker's side of the old loop: heartbeats move approved <-> unhealthy (an alert each time), /jit is forbidden while unhealthy, mints are counted. */
+function brokerLoop(answer: (slot: number) => JitResponse | Error) {
+  const b = brokerHealth();
+  const mints: number[] = [];
+  const jit = async (slot: number): Promise<JitResponse> => {
+    if (b.status() !== "approved") throw new BrokerError(403, "forbidden", `machine is ${b.status()}; only approved machines get JIT configs`);
+    const a = answer(slot);
+    if (a instanceof Error) throw a;
+    mints.push(slot);
+    return a;
+  };
+  return { ...b, jit, mints };
+}
+
+test("B2: a runner refused after its mint (labels for another RAM tier) holds its slot: no health flap, no alert storm, no runner minted every minute", () => withTmp(async (dir) => {
+  let clock = T0;
+  const small: JitResponse = { ...JIT, labels: ["self-hosted", "sd-rack-small", "linux", "x64"] }; // enrolled small, now measured sd-rack
+  const loop = brokerLoop(() => small);
+  const { agent, statuses, beats, host } = await agentOver(dir, loop.jit, loop.heartbeat, { now: () => clock });
+  const jobRuns = () => [...host.containers.keys()].filter((n) => !n.startsWith("sdrr-job-st-")).length;
+  // Ten rounds of the slot loop and the heartbeat loop (what used to be an alert and a wasted runner every round or two).
+  for (let i = 0; i < 10; i++) {
+    const r = await agent.slotOnce(0, 0);
+    if (i === 0) assert.equal(r.outcome.kind, "refused");
+    else assert.deepEqual(r.outcome, { kind: "paused" }, `round ${i}: the slot holds`);
+    assert.equal(r.waitMs, REFUSED_POLL_MS);
+    clock += r.waitMs;
+    await agent.heartbeatOnce();
+  }
+  assert.deepEqual(loop.mints, [0], "one runner minted, not one per round");
+  assert.deepEqual(loop.flips, [], "never approved -> unhealthy -> approved (each flip was an admin alert)");
+  assert.ok(beats.every((b) => b.healthy && b.isolation === "ok"), "the machine itself is fine");
+  assert.match(beats.at(-1)!.detail, /REFUSED \(slot 0, no jobs until it changes\): the broker labelled .* sd-rack-small, but this machine's RAM now makes it sd-rack/);
+  const st = statuses.at(-1)!;
+  assert.equal(st.health, "healthy");
+  assert.equal(st.slots[0]!.state, "paused");
+  assert.ok(st.problems.some((p) => /^REFUSED \(slot 0/.test(p)), JSON.stringify(st.problems));
+  assert.equal(jobRuns(), 0, "no runner container ever started");
+  // Something relevant changes: an image becomes ready -> it asks again (once).
+  agent.d.images.want({ wp: WP_IMAGE });
+  host.present.add(WP_IMAGE);
+  await agent.d.images.refresh();
+  assert.equal((await agent.slotOnce(0, 0)).outcome.kind, "refused");
+  assert.deepEqual(loop.mints, [0, 0]);
+  assert.deepEqual((await agent.slotOnce(0, 0)).outcome, { kind: "paused" });
+  // Nothing changes for REFUSED_RETRY_MS: one more try, then it holds again.
+  clock += REFUSED_RETRY_MS;
+  assert.equal((await agent.slotOnce(0, 0)).outcome.kind, "refused");
+  assert.deepEqual(loop.mints, [0, 0, 0]);
+  assert.deepEqual(loop.flips, []);
+}));
+
+test("B2: /jit slot_out_of_range is sticky for THAT slot only; the other slot keeps running jobs and the machine stays healthy", () => withTmp(async (dir) => {
+  const loop = brokerLoop((slot) => (slot === 1 ? new BrokerError(409, SLOT_OUT_OF_RANGE, "slot 1 is beyond this machine's 1 slot(s)") : JIT));
+  const asked: number[] = [];
+  const { agent, statuses, beats } = await agentOver(dir, async (slot) => { asked.push(slot); return loop.jit(slot); }, loop.heartbeat);
+  for (let i = 0; i < 5; i++) {
+    const r1 = await agent.slotOnce(1, 0);
+    assert.equal(r1.waitMs, REFUSED_POLL_MS);
+    assert.equal((await agent.slotOnce(0, 0)).outcome.kind, "done", `round ${i}: slot 0 still serves jobs`);
+    await agent.heartbeatOnce();
+  }
+  assert.equal(asked.filter((s) => s === 1).length, 1, "slot 1 asked once");
+  assert.equal(asked.filter((s) => s === 0).length, 5);
+  assert.deepEqual(loop.flips, []);
+  assert.ok(beats.every((b) => b.healthy));
+  const st = statuses.at(-1)!;
+  assert.equal(st.health, "healthy");
+  assert.equal(st.paused, false, "one slot of two holds: the machine isn't paused");
+  assert.ok(st.problems.some((p) => /^REFUSED \(slot 1, .*broker counts fewer slots .*re-enroll/.test(p)), JSON.stringify(st.problems));
+  assert.equal(brokerErrorAction(SLOT_OUT_OF_RANGE, 409), "slot");
+  assert.deepEqual(afterOutcome({ kind: "broker_error", error: "x", code: SLOT_OUT_OF_RANGE, status: 409 }, 0), { waitMs: REFUSED_POLL_MS, backoff: 0, state: "paused" });
+}));
+
+test("B2: every post-mint refusal kind holds (flavor not ready, off-chain labels); a real fault is still unhealthy and backs off (negative case)", () => withTmp(async (dir) => {
+  for (const [what, labels] of [["image-not-ready", ["self-hosted", "sd-rack", "linux", "x64", "img-php"]], ["off-chain", ["self-hosted", "sd-rack", "linux", "x64", "img-android"]]] as const) {
+    const loop = brokerLoop(() => ({ ...JIT, labels: [...labels] }));
+    const { agent } = await agentOver(mkd(join(dir, what)), loop.jit, loop.heartbeat);
+    for (let i = 0; i < 4; i++) { await agent.slotOnce(0, 0); await agent.heartbeatOnce(); }
+    assert.deepEqual(loop.mints, [0], what);
+    assert.deepEqual(loop.flips, [], what);
+  }
+  const fault = brokerLoop(() => new BrokerError(400, "bad_request", "nope"));
+  const { agent } = await agentOver(mkd(join(dir, "fault")), fault.jit, fault.heartbeat);
+  const r = await agent.slotOnce(0, 0);
+  assert.equal(r.backoff, BACKOFF_MIN_MS);
+  assert.equal(agent.refusals.size, 0, "not sticky: a fault isn't a refusal");
+  assert.equal(agent.status().health, "unhealthy");
+}));
+
+// ---------------------------------------------------------------- #40 B3: image refresh before the first preflight; "not ready" is waiting
+
+test("B3: start-up awaits the image round already pulling before its first preflight: the first heartbeat is healthy, never a missing-image flap", () => withTmp(async (dir) => {
+  const b = brokerHealth();
+  const s = await setup(dir, { presentImages: [NODE_IMAGE, ...MIRROR_IMAGES] });
+  // The base image arrives 40 ms into its pull (run() starts the image loop next to start-up).
+  const inner = s.host.exec.run.bind(s.host.exec);
+  s.host.exec.run = async (cmd, args, o) => {
+    if (cmd === "docker" && args[2] === "pull" && args.at(-1) === BASE_IMAGE) { await new Promise((r) => setTimeout(r, 40)); s.host.present.add(BASE_IMAGE); return { code: 0, stdout: "", stderr: "" }; }
+    return inner(cmd, args, o);
+  };
+  const beats: HeartbeatRequest[] = [];
+  const d: AgentDeps = {
+    ...s.d, heartbeat: async (r) => { beats.push(r); return b.heartbeat(r); }, uploadEntry: async () => ({}), writeStatus: () => undefined,
+    sleep: async () => undefined, random: () => 0.5, mirrors: { checkQuotas: async () => [] },
+  };
+  const agent = new Agent(d, { machineId: "abcdefghij", slots: 1, runnerVersion: "2.338.2", versions: TEST_VERSIONS, config: CONFIG });
+  const background = agent.d.images.refresh(); // the background loop's first round, already running
+  assert.equal(await agent.startup(), true);
+  await background;
+  assert.equal(agent.d.images.ready("base"), BASE_IMAGE);
+  assert.deepEqual([beats[0]!.healthy, beats[0]!.isolation], [true, "ok"], beats[0]!.detail);
+  assert.deepEqual(b.flips, []);
+}));
+
+test("B3: a base image not ready is a waiting state with a short poll: no rules load, no /jit, never `isolation: failed` or unhealthy", () => withTmp(async (dir) => {
+  const { agent, beats, statuses, jitCalls, host } = await agentOver(dir, async () => JIT, undefined, {}, { presentImages: [NODE_IMAGE, ...MIRROR_IMAGES], pullFails: (ref) => ref === BASE_IMAGE });
+  const WAIT_RE = /^the base image isn't pulled and verified yet \(last pull failed: .*TLS handshake timeout; retried\)$/;
+  assert.match(agent.waitingFor ?? "", WAIT_RE, "start-up's preflight already waits (a network failure is retried, not a fault)");
+  const nftLoads = () => host.exec.calls.filter((c) => c.cmd === "nft" && c.args[0] === "-f").length;
+  for (let i = 0; i < 3; i++) {
+    const r = await agent.slotOnce(0, 0);
+    assert.ok(r.outcome.kind === "waiting" && WAIT_RE.test(r.outcome.reason), JSON.stringify(r.outcome));
+    assert.deepEqual([r.waitMs, r.backoff], [WAITING_POLL_MS, 0], "short poll, no growing backoff");
+  }
+  assert.deepEqual(jitCalls, []);
+  assert.equal(nftLoads(), 0);
+  assert.notEqual(agent.isolation, "failed");
+  assert.deepEqual(agent.lastProblems, []);
+  await agent.heartbeatOnce();
+  assert.ok(!beats.some((b) => b.isolation === "failed" || !b.healthy), JSON.stringify(beats));
+  const st = statuses.at(-1)!;
+  assert.notEqual(st.health, "unhealthy");
+  assert.equal(st.slots[0]!.state, "paused");
+  assert.ok(st.problems.some((p) => p.startsWith("waiting: ") && WAIT_RE.test(p.slice("waiting: ".length))), JSON.stringify(st.problems));
+  // The image arrives: the next poll runs the full preflight and sends the
+  // first heartbeat (a real result now), which lifts the first-heartbeat hold...
+  host.present.add(BASE_IMAGE);
+  await agent.d.images.refresh();
+  const lift = await agent.slotOnce(0, 0);
+  assert.deepEqual([lift.outcome.kind, lift.waitMs], ["paused", 0]);
+  assert.equal(agent.waitingFor, null);
+  assert.equal(agent.brokerHold, null);
+  assert.deepEqual([beats.at(-1)!.healthy, beats.at(-1)!.isolation], [true, "ok"]);
+  assert.deepEqual(jitCalls, [], "still no /jit while it was held");
+  // ...and the slot goes straight on to its first job.
+  assert.equal((await agent.slotOnce(0, 0)).outcome.kind, "done");
+}));
+
+test("B3: a missing base image next to a real problem is still unhealthy, with both listed (negative case)", () => withTmp(async (dir) => {
+  const { d, jitCalls } = await setup(dir, { presentImages: [NODE_IMAGE], pullFails: (ref) => ref === BASE_IMAGE }, { free: () => 12 * GIB });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /below twice/.test(p)) && r.problems.some((p) => /base image isn't pulled/.test(p)), JSON.stringify(r));
+  assert.deepEqual(jitCalls, []);
+}));
+
+// ---------------------------------------------------------------- #40 B4: mirrors busy is waiting, not a fault
+
+test("B4: a preflight whose mirror check gave up (MirrorsBusy) takes no job and waits briefly; the self-test and /jit never run", () => withTmp(async (dir) => {
+  const { d, jitCalls, host } = await setup(dir, {}, { ensureMirrors: async () => { throw new MirrorsBusy("another mirror task (a quota round or a purge) is still running after 10 s: retrying soon"); } });
+  const pf = await preflight(d, CONFIG);
+  assert.equal(pf.ok, false, "fail closed: the DNS cache wasn't checked");
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "waiting" && /^mirrors: another mirror task .* retrying soon$/.test(r.reason), JSON.stringify(r));
+  assert.deepEqual(afterOutcome(r, 120_000), { waitMs: WAITING_POLL_MS, backoff: 0, state: "paused" });
+  assert.deepEqual(jitCalls, []);
+  assert.equal(host.containers.size, 0, "no self-test container either");
+}));
+
+// ---------------------------------------------------------------- #40 review (rack-security-reviewer) follow-ups
+
+test("review: container args the checker refuses are UNHEALTHY (an isolation check failing), never a sticky healthy notice", () => withTmp(async (dir) => {
+  const loop = brokerLoop(() => JIT);
+  const { agent, statuses, host } = await agentOver(dir, loop.jit, loop.heartbeat, { argsProblems: () => ["--privileged is not allowed"] });
+  const r = await agent.slotOnce(0, 0);
+  assert.ok(r.outcome.kind === "unhealthy" && r.outcome.problems.includes("container args: --privileged is not allowed"), JSON.stringify(r.outcome));
+  assert.equal(r.backoff, BACKOFF_MIN_MS);
+  assert.equal(agent.refusals.size, 0, "not a sticky refusal");
+  assert.equal(statuses.at(-1)!.health, "unhealthy");
+  await agent.heartbeatOnce();
+  assert.deepEqual(loop.flips, ["approved->unhealthy"], "reported to the broker (an admin alert)");
+  assert.ok(![...host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "no runner container started");
+}));
+
+test("review: a base image that arrived but FAILED ITS CHECK (digest mismatch) is a problem, never 'waiting'", () => withTmp(async (dir) => {
+  // The pull "completes" but the image isn't there under its digest: ImageManager says digest mismatch.
+  const { d, jitCalls } = await setup(dir, { presentImages: [NODE_IMAGE, ...MIRROR_IMAGES] });
+  assert.deepEqual(d.images.failure("base"), { error: "digest mismatch after pull", check: true });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /^the base image failed its check: digest mismatch after pull$/.test(p)), JSON.stringify(r));
+  assert.deepEqual(jitCalls, []);
+  // A network failure is the other kind: retried, so waiting.
+  const net = await setup(mkd(join(dir, "net")), { presentImages: [NODE_IMAGE, ...MIRROR_IMAGES], pullFails: (ref) => ref === BASE_IMAGE });
+  assert.equal(net.d.images.failure("base")?.check, false);
+  assert.equal((await runOneJob(net.d, CONFIG, 0)).kind, "waiting");
+}));
+
+test("review: a waiting round leaves earlier problems and the isolation result as they were (nothing was checked)", () => withTmp(async (dir) => {
+  let busy = false;
+  const { agent, statuses } = await agentOver(dir, async () => JIT, undefined, {
+    ensureMirrors: async () => { if (busy) throw new MirrorsBusy("another mirror task (a quota round or a purge) is still running after 10 s: retrying soon"); return ["the rack DNS cache isn't running: boom"]; },
+  });
+  assert.equal((await agent.slotOnce(0, 0)).outcome.kind, "unhealthy");
+  const before = [...agent.lastProblems];
+  busy = true;
+  assert.equal((await agent.slotOnce(1, 0)).outcome.kind, "waiting");
+  assert.deepEqual(agent.lastProblems, before, "the mirror problem stands");
+  assert.equal(statuses.at(-1)!.health, "unhealthy", "never flips to healthy without a passing preflight");
+}));
+
+test("review: a kill that doesn't take is retried every 30 s, and the container is force-removed 2 min after its stop", () => withTmp(async (dir) => {
+  const { r, killedAfter, s } = await clockedJob(dir, { jobMaxMs: 6 * HOUR }, { stepMs: 30_000, jobStartsAfter: null, until: 2 * HOUR }, { killFails: () => true });
+  const host = s.host;
+  assert.equal(killedAfter, RUNNER_IDLE_MAX_MS + 2 * MIN, "force-removed at the idle cap + 2 min, not at the 6 h 55 min docker wait backstop");
+  const name = [...host.containers.keys()].find((n) => !n.startsWith("sdrr-job-st-"))!;
+  const kills = host.exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "kill" && c.args[3] === name).length;
+  assert.ok(kills >= 4, `kill retried (${kills} attempts)`);
+  assert.ok(r.kind === "done" && r.exit === "idle", JSON.stringify(r));
+}));
