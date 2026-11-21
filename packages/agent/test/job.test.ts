@@ -259,6 +259,17 @@ test("#40: the JIT config is in no argv and no environment; the runner gets it o
   assert.deepEqual(await scratchLeft(join(dir, "scratch")), []);
 }));
 
+test("#40 review: writing the runner config failing is unhealthy: no job container, no scratch left (negative case)", () => withTmp(async (dir) => {
+  const chown = (p: string) => { if (p.includes("/cfg/")) throw new Error("EPERM: chown failed"); };
+  const { d, host } = await setup(dir, {}, { scratch: { root: join(dir, "scratch"), chown, log: quietLog() } });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.equal(r.kind, "unhealthy");
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /couldn't run: EPERM/.test(p)), JSON.stringify(r));
+  assert.ok(![...host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "no job container was started");
+  assert.deepEqual(await scratchLeft(join(dir, "scratch")), []);
+  assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
+}));
+
 test("#40: a malformed JIT config starts no runner: refused before any scratch or container, with no content in the message (negative cases)", () => withTmp(async (dir) => {
   const b64 = (s: string) => Buffer.from(s).toString("base64");
   const good = JSON.parse(Buffer.from(fakeJitConfig("leak-marker-zz"), "base64").toString()) as Record<string, string>;

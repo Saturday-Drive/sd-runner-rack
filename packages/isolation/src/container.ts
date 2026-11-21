@@ -28,7 +28,7 @@
  *   - no docker socket, no devices, no added capabilities, no host
  *     namespaces, no published ports;
  *   - container logs off (--log-driver none): job output never lands in
- *     Docker's log files on the host (C8 spirit: no tokens on disk). The
+ *     Docker's log files on the host (C8 spirit: no job output and no tokens in host log files). The
  *     runner's own _diag logs are copied out and redacted by the agent.
  */
 
@@ -228,7 +228,7 @@ const FORBIDDEN_REASON: ReadonlyMap<string, string> = new Map([
  * `-e NAME` pass-through (it would copy the docker CLI's environment), and
  * never the JIT config in any form.
  */
-export function containerArgsProblems(args: readonly string[], opts: { scratchRoot: string; dnsIp: string; probeDir?: string }): string[] {
+export function containerArgsProblems(args: readonly string[], opts: { scratchRoot: string; dnsIp: string; probeDir?: string; cmd?: readonly string[] }): string[] {
   const p: string[] = [];
   if (args[0] !== "run") return ["not a `docker run` argument list"];
   const seen = new Map<string, string[]>();
@@ -320,5 +320,15 @@ export function containerArgsProblems(args: readonly string[], opts: { scratchRo
 
   if (i >= args.length) p.push("no image");
   else if (!DIGEST_IMAGE_RE.test(args[i]!)) p.push(`image ${args[i]} is not pinned by digest`);
+
+  // The command after the image is on the docker CLI's host argv too
+  // (/proc/<pid>/cmdline is world-readable): never a JIT config there (#40
+  // review). With opts.cmd it must be exactly that command.
+  const cmd = args.slice(i + 1);
+  for (const a of cmd) {
+    if (/jitconfig|SDRR_JIT_CONFIG/i.test(a)) p.push("command: a JIT config (or --jitconfig) never goes on a command line");
+    else if (/[A-Za-z0-9+/_-]{200,}={0,2}/.test(a)) p.push("command: holds a long base64 run (a secret?) on the command line");
+  }
+  if (opts.cmd && JSON.stringify(cmd) !== JSON.stringify(opts.cmd)) p.push(`command must be exactly ${JSON.stringify(opts.cmd)}, got ${JSON.stringify(cmd.map((a) => a.slice(0, 60)))}`);
   return p;
 }

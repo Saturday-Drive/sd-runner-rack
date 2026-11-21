@@ -368,7 +368,7 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
       memory: c.limits.memory, cpus: c.limits.cpus, pidsLimit: c.limits.pids, dnsIp: c.dnsIp,
       registryEnv: d.jobEnv(), cmd: [...RUNNER_CMD],
     });
-    const problems = (d.argsProblems ?? containerArgsProblems)(args, { scratchRoot: d.scratch.root, dnsIp: c.dnsIp });
+    const problems = (d.argsProblems ?? containerArgsProblems)(args, { scratchRoot: d.scratch.root, dnsIp: c.dnsIp, cmd: RUNNER_CMD });
     // An isolation check failing: unhealthy (reported, alerted), never a sticky "refused" notice (#40 review).
     if (problems.length) return { kind: "unhealthy", problems: problems.map((p) => `container args: ${p}`) };
     // Into this job's own fresh scratch only (the `cfg` mount the checker

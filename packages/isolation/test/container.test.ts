@@ -48,6 +48,23 @@ test("#40: the runner config mount is exactly this job's own scratch cfg, read-w
   }
 });
 
+test("#40 review: the command after the image never carries a JIT config, and is exactly the expected one when given (negative cases)", () => {
+  const RUN = ["/home/runner/bin/Runner.Listener", "run"];
+  const good = jobContainerArgs(SPEC);
+  assert.deepEqual(containerArgsProblems(good, { ...OPTS, cmd: RUN }), []);
+  const blob = "eyJ" + "A".repeat(300);
+  for (const [what, cmd, want] of [
+    ["--jitconfig back", [...RUN, "--jitconfig", "eyJzZWNyZXQiOjF9"], /never goes on a command line/],
+    ["the env name in a shell", ["/bin/sh", "-c", 'exec run.sh "$SDRR_JIT_CONFIG"'], /never goes on a command line/],
+    ["a long base64 value", [...RUN, blob], /long base64 run/],
+  ] as const) {
+    const args = jobContainerArgs({ ...SPEC, cmd: [...cmd] });
+    assert.ok(containerArgsProblems(args, OPTS).some((x) => want.test(x)), `${what}: refused even without opts.cmd`);
+  }
+  const other = jobContainerArgs({ ...SPEC, cmd: ["/home/runner/run.sh"] });
+  assert.ok(containerArgsProblems(other, { ...OPTS, cmd: RUN }).some((x) => /command must be exactly/.test(x)));
+});
+
 test("#40: the tool cache is the image's read-only /opt/hostedtoolcache, never scratch (negative cases)", () => {
   const good = jobContainerArgs(SPEC);
   for (const bad of ["/home/runner/_work/_tool", "/tmp/tool", ""]) {

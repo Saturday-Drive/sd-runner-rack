@@ -21,7 +21,7 @@
  * that decodes to a JSON object (the runner parses every one as JSON), each
  * at most RUNNER_CONFIG_FILE_MAX bytes. Errors never carry the content.
  * 🔶 That GitHub's real JIT config holds exactly these three files is
- * checked at the first real runner start (docs/MANUAL-CHECKLIST.md 9.10);
+ * checked at the first real runner start (docs/MANUAL-CHECKLIST.md 12.1);
  * a fourth file would refuse every job (safe, and loud).
  *
  * Runtime-neutral (atob, TextDecoder): the agent uses it, tests and the
