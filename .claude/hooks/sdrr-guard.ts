@@ -30,7 +30,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkDocs } from "../scripts/check-docs.ts";
@@ -68,7 +68,8 @@ export const LOCAL_POLICY_REL = ".claude/sdrr-guard.local.json";
 export function localNoConfirm(file: string, uid: number | undefined = process.getuid?.()): boolean {
   try {
     const st = lstatSync(file);
-    if (!st.isFile() || st.size > 1024 || (st.mode & 0o022) !== 0) return false;
+    // Private to its owner (600 or stricter): no group or other bits at all (#40 S6).
+    if (!st.isFile() || st.size > 1024 || (st.mode & 0o077) !== 0) return false;
     if (uid !== undefined && st.uid !== uid) return false;
     const v = JSON.parse(readFileSync(file, "utf8")) as unknown;
     return typeof v === "object" && v !== null && !Array.isArray(v) &&
@@ -76,6 +77,22 @@ export function localNoConfirm(file: string, uid: number | undefined = process.g
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a write to `path` would land on `target` through symlinks (#40 S6):
+ * the path itself, or its parent directory, resolved. A path that doesn't
+ * exist yet is resolved through its parent.
+ */
+export function writesThroughTo(path: string, target: string): boolean {
+  if (!path) return false;
+  const abs = resolve(REPO, path);
+  const real = (p: string): string | null => { try { return realpathSync(p); } catch { return null; } };
+  const t = real(target) ?? resolve(target);
+  const viaFile = real(abs);
+  if (viaFile !== null && viaFile === t) return true;
+  const parent = real(dirname(abs));
+  return parent !== null && resolve(parent, abs.slice(dirname(abs).length + 1)) === t;
 }
 
 /**
@@ -274,7 +291,11 @@ export function checkBash(cmd: string, mode?: string, cloneChanges?: () => strin
   if (secret) return ["deny", `The command contains ${secret}. Never put credentials on a command line.`];
   // The machine-local no-confirm policy is the person's own switch: an agent
   // never creates, edits, moves or removes it (reading it with cat/ls/stat is fine).
-  if (cmd.includes("sdrr-guard.local.json") && !/^\s*(?:cat|ls|stat|head)\s[^;&|<>`$]*$/.test(cmd)) {
+  // Matched loosely (#40 S6): any mention of "guard" next to "local" (sdrr-guard.local.*,
+  // a quoted or split name, a glob) counts, not only the exact file name.
+  // Indirection through variables or command substitution still isn't caught
+  // (THREAT-MODEL residual, as for setup commands): it's a guardrail.
+  if (/guard[^\s]{0,8}\.?local|sdrr-guard\W*\.local/i.test(cmd) && !/^\s*(?:cat|ls|stat|head)\s[^;&|<>`$]*$/.test(cmd)) {
     return ["deny", `${LOCAL_POLICY_REL} is the person's machine-local switch for this guard: only they create or change it, in their own terminal.`];
   }
   // Line continuations would otherwise hide a flag on the next line.
@@ -328,7 +349,7 @@ export function checkWrite(ti: ToolInput): Verdict {
   if (rel === ".git" || rel.startsWith(".git/")) {
     return ["deny", "Writing inside .git/ directly is not allowed; use git commands."];
   }
-  if (rel === LOCAL_POLICY_REL || resolve(REPO, rel) === resolve(REPO, LOCAL_POLICY_REL)) {
+  if (rel === LOCAL_POLICY_REL || resolve(REPO, rel) === resolve(REPO, LOCAL_POLICY_REL) || writesThroughTo(path, resolve(REPO, LOCAL_POLICY_REL))) {
     return ["deny", `${LOCAL_POLICY_REL} is the person's machine-local switch for this guard: only they create or change it, in their own terminal.`];
   }
   // Rule 6: root stays authenticated by the person; no agent ever edits sudoers.

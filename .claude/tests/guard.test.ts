@@ -16,7 +16,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync }
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bashOutput, changedPaths, checkBash, checkStop, checkWrite, localNoConfirm } from "../hooks/sdrr-guard.ts";
+import { bashOutput, changedPaths, checkBash, checkStop, checkWrite, localNoConfirm, writesThroughTo } from "../hooks/sdrr-guard.ts";
 import { checkDocs, slugify } from "../scripts/check-docs.ts";
 
 const CLAUDE = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -262,6 +262,13 @@ test("local no-confirm policy: only exactly {\"bash\":\"no-confirm\"} in a priva
     assert.equal(localNoConfirm(f), false, "group-writable");
     write(JSON.stringify({ bash: "no-confirm" }), 0o602);
     assert.equal(localNoConfirm(f), false, "world-writable");
+    // #40 S6: private to its owner, as CLAUDE.md says (600): readable by others is refused too.
+    for (const mode of [0o644, 0o640, 0o604]) {
+      write(JSON.stringify({ bash: "no-confirm" }), mode);
+      assert.equal(localNoConfirm(f), false, `mode ${mode.toString(8)}`);
+    }
+    write(JSON.stringify({ bash: "no-confirm" }), 0o400);
+    assert.equal(localNoConfirm(f), true, "read-only for its owner is fine");
     for (const bad of ['{"bash":"yes"}', '{"bash":"no-confirm","write":"no-confirm"}', '["no-confirm"]', '"no-confirm"', "not json", `{"bash":"no-confirm","x":"${"a".repeat(1100)}"}`]) {
       write(bad);
       assert.equal(localNoConfirm(f), false, bad.slice(0, 40));
@@ -305,8 +312,34 @@ test("local no-confirm policy: an agent can't create, change or remove it", () =
     assert.notEqual(checkBash(cmd, "default")?.[2], true, `${cmd}: not waivable`);
   }
   assert.equal(checkBash("cat .claude/sdrr-guard.local.json", "default"), null, "reading it is fine");
+  // #40 S6: not only the exact name.
+  for (const cmd of ["cp x .claude/sdrr-guard.local.*", "mv x '.claude/sdrr-guard'.local.json", 'echo "{}" > .claude/sdrr-guard.local.JSON',
+    "touch .claude/SDRR-GUARD.local.json", "cp x .claude/guard.local.json"]) {
+    assert.equal(checkBash(cmd, "default")?.[0], "deny", cmd);
+  }
+  assert.equal(checkBash("cp a.local.json b.json", "default"), null, "an unrelated *.local.json isn't matched");
   assert.equal(w({ file_path: `${REPO}/.claude/sdrr-guard.local.json`, content: '{"bash":"no-confirm"}' }), "deny");
   assert.equal(w({ file_path: ".claude/sdrr-guard.local.json", content: "{}" }), "deny");
+});
+
+test("writesThroughTo: a write that reaches the target through a symlink is caught (#40 S6)", () => {
+  const d = mkdtempSync(join(tmpdir(), "sdrr-wt-"));
+  try {
+    const target = join(d, "real", "policy.json");
+    mkdirSync(join(d, "real"));
+    writeFileSync(target, "{}");
+    symlinkSync(target, join(d, "file-link"));
+    symlinkSync(join(d, "real"), join(d, "dir-link"));
+    assert.equal(writesThroughTo(join(d, "file-link"), target), true, "a symlink to the file");
+    assert.equal(writesThroughTo(join(d, "dir-link", "policy.json"), target), true, "through a symlinked directory");
+    assert.equal(writesThroughTo(target, target), true, "the file itself");
+    assert.equal(writesThroughTo(join(d, "real", "other.json"), target), false, "a sibling");
+    assert.equal(writesThroughTo(join(d, "nope", "policy.json"), target), false, "a missing directory");
+    assert.equal(writesThroughTo("", target), false);
+    // Not created yet: still caught through the parent.
+    rmSync(target);
+    assert.equal(writesThroughTo(join(d, "dir-link", "policy.json"), target), true, "not created yet, via the directory link");
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
 test("hook process: with a no-confirm policy, an ask goes on with a note; a hard refusal still denies", () => {
