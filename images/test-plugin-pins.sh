@@ -103,7 +103,7 @@ pinfile "$T/wrong.txt" "ninja-forms 9.9.1 ${NF_SHA:0:63}0"
 expect_refused "fetch: SHA-256 mismatch" "ninja-forms.9.9.1.zip: SHA-256 $NF_SHA, pinned ${NF_SHA:0:63}0: refusing" bash "$PINS" fetch "$T/wrong.txt" "$T/out2"
 [ -z "$(ls -A "$T/out2" 2>/dev/null)" ] && ok || bad "fetch: a refused zip was unpacked"
 pinfile "$T/nozip.txt" "ninja-forms 1.2.3 $H0"
-expect_refused "fetch: zip missing" "Could not open file" bash "$PINS" fetch "$T/nozip.txt" "$T/out3"
+expect_refused "fetch: zip missing" "curl: (37)" bash "$PINS" fetch "$T/nozip.txt" "$T/out3"
 # Only https (or a test's file://).
 expect_refused "fetch: plain http" "refusing non-HTTPS URL: http://downloads.wordpress.org/plugin/ninja-forms.9.9.1.zip" env SDRR_WP_PLUGIN_DIST=http://downloads.wordpress.org/plugin bash "$PINS" fetch "$GOOD" "$T/out4"
 
@@ -198,7 +198,7 @@ jq '.files["includes/a.php"].sha256 = ["'"$H0"'"]' "$T/sums/ninja-forms/9.9.9.js
 expect_refused "pin: a list where one SHA-256 belongs" "isn't one plain value" bash "$PINS" pin "$P" ninja-forms 9.9.9
 release ninja-forms 9.9.10 > /dev/null
 rm "$T/sums/ninja-forms/9.9.10.json"
-expect_refused "pin: no checksums published" "Could not open file" bash "$PINS" pin "$P" ninja-forms 9.9.10
+expect_refused "pin: no checksums published" "curl: (37)" bash "$PINS" pin "$P" ninja-forms 9.9.10
 unchanged "checksum file problems"
 # Member checks apply at pin time too (before any checksum is read).
 expect_refused "pin: a symlink member" "isn't a plain file or directory" bash "$PINS" pin "$P" ninja-forms 8.0.1
