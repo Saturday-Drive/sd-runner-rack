@@ -146,6 +146,41 @@ test("Cypress: the Dockerfile's binary pin is the version the lock installs, mat
   assert.ok(runtime.includes(`cypress_version='${v}'`), "images/test-flavors-runtime.sh writes the same version out by hand");
 });
 
+/**
+ * Chrome 158 rejects the CDP call every Cypress before 16.3.0 makes between
+ * spec files (Storage.clearDataForOrigin with origin '*'; Chromium commit
+ * bdfe61c, first in 158.0.8108.0; cypress-io/cypress#35195, fixed in 16.3.0):
+ * `cypress run` stops at the second spec with "* is not a valid URL".
+ * Why such a pair can't be baked ([] = fine).
+ */
+export function chromeCypressProblems(chrome: string, cypress: string): string[] {
+  const major = Number(chrome.split(".")[0]);
+  if (!Number.isInteger(major) || !/^\d+\.\d+\.\d+$/.test(cypress)) return [`unreadable versions: chrome '${chrome}', cypress '${cypress}'`];
+  if (major >= 158 && cmpVersion(cypress, "16.3.0") < 0) {
+    return [`Chrome ${chrome} with Cypress ${cypress}: Cypress before 16.3.0 stops at the second spec on Chrome 158+ (cypress-io/cypress#35195); hold Chrome at 157 or move Cypress first`];
+  }
+  return [];
+}
+
+test("Chrome and Cypress: the pinned pair runs more than one spec (Chrome 158+ needs Cypress 16.3.0+)", () => {
+  assert.deepEqual(chromeCypressProblems(argOf("CHROME_VERSION"), argOf("CYPRESS_VERSION")), []);
+  // Negative cases: the pairs that stop at the second spec are refused.
+  for (const [chrome, cypress] of [["158.0.8127.36", "14.5.4"], ["158.0.8108.0", "16.2.1"], ["200.0.1.2", "15.9.9"]] as const) {
+    assert.ok(chromeCypressProblems(chrome, cypress).some((x) => /#35195/.test(x)), `${chrome} + ${cypress} refused`);
+  }
+  for (const [chrome, cypress] of [["157.0.8103.78", "14.5.4"], ["158.0.8127.36", "16.3.0"], ["160.0.1.1", "17.0.0"]] as const) {
+    assert.deepEqual(chromeCypressProblems(chrome, cypress), [], `${chrome} + ${cypress} allowed`);
+  }
+  assert.match(chromeCypressProblems("x", "14.5.4")[0] ?? "", /unreadable/);
+});
+
+test("wp-e2e-setup's offline WordPress.org mu-plugin is baked where the script looks for it", () => {
+  const setup = read("images/wp-e2e/wp-e2e-setup");
+  assert.ok(setup.includes('MU_PLUGIN="${SDRR_WP_E2E_MU_PLUGIN:-/opt/wp-e2e/sdrr-offline-wporg.php}"'));
+  const final = stage("wp-e2e").map((x) => `${x.op} ${x.args}`).join("\n");
+  assert.ok(final.includes("COPY --chmod=0644 wp-e2e/sdrr-offline-wporg.php /opt/wp-e2e/sdrr-offline-wporg.php"), "the wp-e2e stage copies it, 0644");
+});
+
 test("Chrome for Testing: a well-formed pin, the build checks the binary says that version, the runtime test agrees", () => {
   const v = argOf("CHROME_VERSION");
   assert.match(v, /^\d+\.\d+\.\d+\.\d+$/);

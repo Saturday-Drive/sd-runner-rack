@@ -184,7 +184,7 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	# Written out by hand (packages/mirrors/test/wp-e2e-flavor.test.ts keeps
 	# them equal to the Dockerfile's pins).
 	cypress_version='14.5.4'
-	chrome_version='158.0.8127.36'
+	chrome_version='157.0.8103.78'
 	check_exact "wp-e2e: wp flavor underneath" "$img" 'wp-test-setup versions | wc -l; tr "\n" " " < /opt/php/versions' $'5\n'"${php_versions:-php-not-built} "
 	check_exact "wp-e2e: Chrome for Testing" "$img" 'chrome --version | sed "s/ *$//"' "Google Chrome for Testing $chrome_version"
 	check_exact "wp-e2e: Cypress binary, verified at build" "$img" 'cd /tmp && $SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress version --component binary; cat "$CYPRESS_CACHE_FOLDER/'"$cypress_version"'/binary_state.json" | tr -d " \n"' "$cypress_version"$'\n{"verified":true}'
@@ -221,6 +221,47 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 		WordPress/WordPress#7.0.4 8.3 twentytwentyfour 7.0.4
 		current 8.5 twentytwentyfive 7.1.5
 	ROWS
+	# WordPress.org update checks, offline (images/wp-e2e/sdrr-offline-wporg.php):
+	# logged in as admin, the wp-admin pages that check for updates or call
+	# WordPress.org's info API, then the due cron events and the three update
+	# events by name, with WP_DEBUG_LOG on: no warning in debug.log, the
+	# events still scheduled (nothing removed), the update API answers 503,
+	# any other external URL still meets WP_HTTP_BLOCK_EXTERNAL, and an
+	# earlier pre_http_request filter (a plugin's mock) still wins.
+	# <wp> <commands after setup>
+	wporg_cmd() {
+		cat <<-CMD
+			set -e; eval "\$(wp-e2e-setup $1 8.3 2>/dev/null)"; $2
+			mu="\$WP_CORE_DIR/wp-content/mu-plugins/sdrr-offline-wporg.php"
+			test -f "\$mu" && echo mu-plugin=present || echo mu-plugin=absent
+			u="\$SDRR_WP_E2E_URL"; j=/tmp/cookies
+			curl -fsS -o /dev/null -c \$j -b \$j "\$u/wp-login.php"
+			curl -fsS -o /dev/null -c \$j -b \$j -d "log=admin&pwd=password&wp-submit=Log+In&testcookie=1" "\$u/wp-login.php"
+			n=0; for p in index.php update-core.php plugins.php themes.php plugin-install.php theme-install.php "site-health.php?tab=debug" options-general.php; do
+				[ "\$(curl -sS -o /dev/null -w '%{http_code}' -b \$j "\$u/wp-admin/\$p")" = 200 ] && n=\$((n + 1))
+			done; echo "pages=\$n"
+			# Exit status ignored: which events are due varies (the page loads may
+			# have spawned WP-Cron already); the three update events run by name next.
+			wp cron event run --due-now >/dev/null 2>&1 || true
+			echo "ran=\$(wp cron event run wp_version_check wp_update_plugins wp_update_themes 2>&1 | grep -cE "^Executed the cron event 'wp_(version_check|update_plugins|update_themes)'")"
+			echo "scheduled=\$(wp cron event list --fields=hook --format=csv | grep -cxE 'wp_(version_check|update_plugins|update_themes)')"
+			w="\$(cat "\$WP_CORE_DIR/wp-content/debug.log" 2>/dev/null | grep -cE 'PHP (Warning|Notice)|WordPress\.org' || true)"
+			[ "\$w" = 0 ] && echo warnings=0 || echo "warnings=some"
+			wp eval '\$r = wp_remote_get( "https://api.wordpress.org/core/version-check/1.7/" ); echo is_wp_error( \$r ) ? \$r->get_error_code() : wp_remote_retrieve_response_code( \$r ), " ";
+				\$r = wp_remote_get( "https://example.com/" ); echo is_wp_error( \$r ) ? \$r->get_error_code() : "REACHED", " ";
+				add_filter( "pre_http_request", function () { return array( "headers" => array(), "body" => "", "response" => array( "code" => 299, "message" => "mock" ), "cookies" => array() ); } );
+				echo wp_remote_retrieve_response_code( wp_remote_get( "https://api.wordpress.org/plugins/update-check/1.1/" ) ), PHP_EOL;' 2>&1
+			wp-e2e-setup stop >/dev/null 2>&1
+		CMD
+	}
+	for v in latest minimum; do
+		check_exact "wp-e2e: WordPress $v: update checks offline leave no warning in debug.log" "$img" "$(wporg_cmd "$v" "")" \
+			$'mu-plugin=present\npages=8\nran=3\nscheduled=3\nwarnings=0\n503 http_request_not_executed 299'
+	done
+	# Negative: the same with the mu-plugin removed from the job's copy: the warnings are back.
+	check_exact "wp-e2e: without the mu-plugin the update checks warn (the test sees the bug)" "$img" \
+		"$(wporg_cmd latest 'rm -f "$WP_CORE_DIR/wp-content/mu-plugins/sdrr-offline-wporg.php"')" \
+		$'mu-plugin=absent\npages=8\nran=3\nscheduled=3\nwarnings=some\nhttp_request_not_executed http_request_not_executed 299'
 	check_exact "wp-e2e: refuses a non-loopback listen address" "$img" 'for h in 0.0.0.0 localhost 172.17.0.2; do wp-e2e-setup latest 8.3 --host $h >/dev/null 2>&1 && echo "LISTENED $h"; done; test ! -e /tmp/sdrr-wp && echo refused' 'refused'
 	check_exact "wp-e2e: refuses tmpfs" "$img" 'SDRR_WP_DIR=/dev/shm/wp wp-e2e-setup latest 8.3 >/dev/null 2>&1 && echo STARTED || echo refused' 'refused'
 	label="$(docker image inspect "$img" --format '{{index .Config.Labels "org.saturdaydrive.sdrr.php-versions"}}')"

@@ -11,6 +11,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SETUP="$HERE/wp-e2e/wp-e2e-setup"
 ROUTER="$HERE/wp-e2e/router.php"
+MU_PLUGIN="$HERE/wp-e2e/sdrr-offline-wporg.php"
 # shellcheck source=images/check-lib.sh
 . "$HERE/check-lib.sh"
 # shellcheck source=images/wp/test-fakes.sh
@@ -68,7 +69,8 @@ echo "curl ${*: -1}" >> "$FAKE_LOG"
 SH
 chmod +x "$T/fakes/curl"
 export SDRR_WP_TEST_SETUP="$HERE/wp/wp-test-setup" SDRR_WP_DB="$HERE/wp/wp-db" SDRR_WP_ROOT="$T/opt/wp" \
-	SDRR_PHP_ROOT="$T/php" SDRR_WP_CLI="$T/wp-cli.phar" SDRR_WP_E2E_ROUTER="$ROUTER" SDRR_CURL="$T/fakes/curl"
+	SDRR_PHP_ROOT="$T/php" SDRR_WP_CLI="$T/wp-cli.phar" SDRR_WP_E2E_ROUTER="$ROUTER" SDRR_CURL="$T/fakes/curl" \
+	SDRR_WP_E2E_MU_PLUGIN="$MU_PLUGIN"
 unset PHP_CLI_SERVER_WORKERS GITHUB_ENV GITHUB_PATH
 
 run() { # <work dir> <args...>: run setup, stdout to $T/out, stderr to $T/err
@@ -117,6 +119,12 @@ done
 grep -qE "DB_HOST', '[0-9]|:3306" "$cfg" && bad "wp-config.php: a TCP database host" || ok
 [ "$(grep -cE "^define\( '[A-Z_]+_(KEY|SALT)', '[A-Za-z0-9+/]{64}' \);$" "$cfg")" = 8 ] && ok || bad "wp-config.php: salts: $(grep -E 'KEY|SALT' "$cfg")"
 salts1="$(grep -E '_(KEY|SALT)' "$cfg")"
+# The offline WordPress.org mu-plugin: copied into the job's core, byte for byte, 0644.
+mu="$W1/core/wp-content/mu-plugins/sdrr-offline-wporg.php"
+cmp -s "$MU_PLUGIN" "$mu" && ok || bad "mu-plugin not copied into $mu"
+[ "$(stat -c %a "$mu" 2>/dev/null)" = 644 ] && ok || bad "mu-plugin mode: $(stat -c %a "$mu" 2>/dev/null)"
+# No DISABLE_WP_CRON: plugins under test keep their own cron events.
+grep -q "DISABLE_WP_CRON" "$cfg" && bad "wp-config.php disables WP-Cron" || ok
 if command -v php >/dev/null 2>&1; then php -l "$cfg" >/dev/null 2>&1 && ok || bad "wp-config.php: not valid PHP"; fi
 # eval'd, as a job does; under set -e.
 ( set -e; eval "$(cat "$T/out")"; [ "$SDRR_WP_E2E_URL" = http://127.0.0.1:8888 ] && [ "$SDRR_WP_CLI_PREFIX" = "env " ] && [ "$(command -v php)" = "$T/php/8.3/bin/php" ] ) && ok || bad "setup: output doesn't eval"
@@ -168,6 +176,7 @@ expect_refused "bad worker count" "PHP_CLI_SERVER_WORKERS" PHP_CLI_SERVER_WORKER
 expect_refused "root" "refusing to run as root: the job user runs the site" FAKE_ID_U=0 SDRR_WP_DIR="$T/w3" -- latest 8.3
 expect_refused "relative work dir" "must be absolute" SDRR_WP_DIR=rel/dir -- latest 8.3
 expect_refused "quote in PATH" "PATH contains a single quote" "PATH=$PATH:/it's" SDRR_WP_DIR="$T/w3" -- latest 8.3
+expect_refused "no mu-plugin in the image" "no $T/missing.php: this image's wp-e2e flavor is incomplete" SDRR_WP_E2E_MU_PLUGIN="$T/missing.php" SDRR_WP_DIR="$T/w3" -- latest 8.3
 [ ! -e "$T/w3" ] && ok || bad "a refusal still created the work dir"
 if [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ] && [ -w /dev/shm ]; then
 	S="$(mktemp -d -p /dev/shm)"
@@ -202,6 +211,67 @@ expect_refused "server never answers" "no answer from http://127.0.0.1:8888/wp-l
 SDRR_WP_DIR="$T/w7" bash "$SETUP" stop > /dev/null 2>&1
 ( set -e; eval "$(SDRR_WP_DIR="$T/w8" bash "$SETUP" latest 8.3 --host 0.0.0.0 2>/dev/null)"; echo "carried on" ) > "$T/evalout" 2>&1
 grep -q "carried on" "$T/evalout" && bad "eval of a refused setup carried on under set -e" || ok
+
+# --- the offline WordPress.org mu-plugin, under the real PHP with WordPress stubs ---------
+# Which URLs get the 503 (exactly core's warning endpoints on api.wordpress.org,
+# nothing that only looks like them), an earlier filter wins, and it is the
+# last pre_http_request filter. The built image runs it in real WordPress
+# (images/test-flavors-runtime.sh).
+if command -v php >/dev/null 2>&1; then
+	cat > "$T/mu-test.php" <<'PHP'
+<?php
+define( 'ABSPATH', '/x/' );
+$GLOBALS['filters'] = array();
+function wp_parse_url( $url ) { return parse_url( $url ); }
+function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['filters'][] = array( $hook, $cb, $prio, $args ); }
+require $argv[1];
+$out = array();
+$out[] = 'filters=' . json_encode( $GLOBALS['filters'] ) . ' max=' . ( PHP_INT_MAX === $GLOBALS['filters'][0][2] ? 'yes' : 'no' );
+foreach ( array_slice( $argv, 2 ) as $url ) {
+	$r = sdrr_offline_wporg_pre_http_request( false, array(), $url );
+	$out[] = ( false === $r ? 'pass' : $r['response']['code'] . ':' . $r['body'] ) . ' ' . $url;
+}
+// An earlier answer (a plugin's mock, an error) is returned unchanged.
+$mock = array( 'response' => array( 'code' => 200 ), 'body' => 'mock' );
+$out[] = 'earlier=' . ( sdrr_offline_wporg_pre_http_request( $mock, array(), 'https://api.wordpress.org/core/version-check/1.7/' ) === $mock ? 'kept' : 'replaced' );
+echo implode( "\n", $out ), "\n";
+PHP
+	blocked=(
+		'https://api.wordpress.org/core/version-check/1.7/?version=7.1.5'
+		'http://api.wordpress.org/core/version-check/1.7/?version=7.1.5'
+		'https://api.wordpress.org/core/checksums/1.0/?version=7.1.5&locale=en_US'
+		'https://api.wordpress.org/plugins/update-check/1.1/'
+		'https://api.wordpress.org/themes/update-check/1.1/'
+		'https://api.wordpress.org/plugins/info/1.2/?action=query_plugins'
+		'https://api.wordpress.org/themes/info/1.2/?action=feature_list'
+		'https://api.wordpress.org/translations/core/1.0/'
+		'https://API.WordPress.org/plugins/update-check/1.1/'
+	)
+	passed=(
+		'https://api.wordpress.org/core/browse-happy/1.1/'
+		'https://api.wordpress.org/stats/php/1.0/'
+		'https://api.wordpress.org/plugins/info-x/1.2/'
+		'https://api.wordpress.org/core/version-checker/1.7/'
+		'https://api.wordpress.org.example.com/core/version-check/1.7/'
+		'https://api.wordpress.org@example.com/core/version-check/1.7/'
+		'https://example.com/api.wordpress.org/core/version-check/1.7/'
+		'https://downloads.wordpress.org/plugin/hello-dolly.zip'
+		'ftp://api.wordpress.org/core/version-check/1.7/'
+		'http://127.0.0.1:8888/core/version-check/1.7/'
+		'not a url'
+	)
+	out="$(php "$T/mu-test.php" "$MU_PLUGIN" "${blocked[@]}" "${passed[@]}" 2>&1)"
+	want='filters=[["pre_http_request","sdrr_offline_wporg_pre_http_request",9223372036854775807,3]] max=yes'
+	for u in "${blocked[@]}"; do want+=$'\n'"503: $u"; done
+	for u in "${passed[@]}"; do want+=$'\n'"pass $u"; done
+	want+=$'\n''earlier=kept'
+	[ "$out" = "$want" ] && ok || bad "mu-plugin: got:"$'\n'"$out"$'\n'"wanted:"$'\n'"$want"
+	php -l "$MU_PLUGIN" >/dev/null 2>&1 && ok || bad "mu-plugin: not valid PHP"
+	# Outside WordPress (no ABSPATH) it does nothing and prints nothing.
+	[ -z "$(php "$MU_PLUGIN" 2>&1)" ] && ok || bad "mu-plugin ran outside WordPress"
+else
+	echo "php missing: mu-plugin checks not run"
+fi
 
 # --- the router, under the real php -S ---------------------------------------------------
 if command -v php >/dev/null 2>&1; then
