@@ -60,7 +60,7 @@ jobs:
         with:
           node-version: 22.23.5
 
-      - name: Offline tests (signature checks, runner and digest pin PRs, check matchers, php install checks, wp pins and helpers)
+      - name: Offline tests (signature checks, runner and digest pin PRs, check matchers, php install checks, wp pins and helpers, baked plugin pins)
         run: |
           bash images/test-check-lib.sh
           bash images/test-fetch-toolchains.sh
@@ -73,6 +73,7 @@ jobs:
           bash images/test-wp-test-setup.sh
           bash images/test-fetch-e2e.sh
           bash images/test-wp-e2e-setup.sh
+          bash images/test-plugin-pins.sh
 
       - name: Build the flavors (verifies every download during the build)
         run: |

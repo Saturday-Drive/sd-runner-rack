@@ -181,6 +181,23 @@ test("wp-e2e-setup's offline WordPress.org mu-plugin is baked where the script l
   assert.ok(final.includes("COPY --chmod=0644 wp-e2e/sdrr-offline-wporg.php /opt/wp-e2e/sdrr-offline-wporg.php"), "the wp-e2e stage copies it, 0644");
 });
 
+test("baked WordPress.org plugins: fetched only by plugin-pins.sh from the pin file, in a fetch stage, root-owned read-only, where wp-e2e-setup looks", () => {
+  const setup = read("images/wp-e2e/wp-e2e-setup");
+  assert.ok(setup.includes('PLUGINS_ROOT="${SDRR_WP_E2E_PLUGINS:-/opt/wp-e2e/plugins}"'));
+  const fetch = stage("fetch-wp-plugins").map((x) => `${x.op} ${x.args}`);
+  assert.match(fetch[0]!, /^FROM fetch AS fetch-wp-plugins$/, "built from the fetch stage, never a flavor");
+  assert.ok(fetch.includes("COPY wp-e2e/plugin-pins.sh /fetch/plugin-pins.sh") && fetch.includes("COPY wp-e2e/plugins.txt /fetch/plugins.txt"));
+  const runs = fetch.filter((l) => l.startsWith("RUN "));
+  assert.ok(runs.some((l) => l.includes("bash /fetch/plugin-pins.sh fetch /fetch/plugins.txt /out/plugins") && l.includes("chown -R 0:0 /out/plugins") && l.includes("chmod -R a+rX,go-w /out/plugins")), "fetched by the script, then root's and read-only");
+  // No other download in that stage (only apt for unzip, then the script).
+  assert.ok(!fetch.join("\n").match(/\bcurl\b|\bwget\b/), "no curl/wget outside plugin-pins.sh");
+  const fin = stage("wp-e2e").map((x) => `${x.op} ${x.args}`);
+  assert.ok(fin.includes("COPY --from=fetch-wp-plugins /out/plugins /opt/wp-e2e/plugins"), "copied into the final wp-e2e stage");
+  // Only the final stage takes them (wp, wp-e2e-libs and the verify stage never do).
+  const copies = instructions(DOCKERFILE).filter((x) => x.op === "COPY" && x.args.includes("--from=fetch-wp-plugins"));
+  assert.equal(copies.length, 1);
+});
+
 test("Chrome for Testing: a well-formed pin, the build checks the binary says that version, the runtime test agrees", () => {
   const v = argOf("CHROME_VERSION");
   assert.match(v, /^\d+\.\d+\.\d+\.\d+$/);

@@ -30,12 +30,14 @@ ok()  { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; }
 
 # One job: <ctx.json> [spec-edit]. The driver runs in the image; prints its output.
+# The checkout is fixtures/$FIXTURE (default e2e-plugin); a spec-edit is
+# appended to its $EDIT_SPEC (default cypress/e2e/fixture.test.js).
 job() {
 	local ctx="$1" edit="${2:-}" s rc
 	s="$(mktemp -d -p "$SCRATCH")"
 	mkdir -p "$s/work" "$s/diag" "$s/cfg" "$s/tmp"; chmod 0777 "$s"/*
-	cp -R "$HERE/fixtures/e2e-plugin" "$s/work/repo"
-	[ -z "$edit" ] || printf '%s\n' "$edit" >> "$s/work/repo/cypress/e2e/fixture.test.js"
+	cp -R "$HERE/fixtures/${FIXTURE:-e2e-plugin}" "$s/work/repo"
+	[ -z "$edit" ] || printf '%s\n' "$edit" >> "$s/work/repo/${EDIT_SPEC:-cypress/e2e/fixture.test.js}"
 	chmod -R a+rwX "$s/work/repo"
 	node "$HERE/rack-e2e-steps.ts" "$ctx" > "$s/work/driver.sh" || { echo "driver not generated"; return 99; }
 	docker run --rm --pull never --network none --read-only --cap-drop ALL \
@@ -49,19 +51,21 @@ job() {
 	rc=$?
 	# What the steps left in the checkout, for the checks below.
 	[ ! -f "$s/work/repo/cypress.config.js" ] || { echo "--- cypress.config.js env:"; grep -E "precli|baseUrl|TOKEN|absolutePath" "$s/work/repo/cypress.config.js"; }
+	# The site's debug.log, for the add-on checks (PHP warnings from the update check).
+	[ ! -s "$s/tmp/sdrr-wp/core/wp-content/debug.log" ] || { echo "--- debug.log:"; cat "$s/tmp/sdrr-wp/core/wp-content/debug.log"; }
 	echo "--- package.json devDependencies: $(node -p 'JSON.stringify(require(process.argv[1]).devDependencies ?? {})' "$s/work/repo/package.json")"
 	docker run --rm --pull never --network none --user 0:0 -v "$s:/s" "$IMG" sh -c 'rm -rf /s/*' >/dev/null 2>&1
 	rmdir "$s"/* "$s" 2>/dev/null
 	return $rc
 }
 
-ctx() { # <file> <wpVersion> <php> <theme> <browser> [spec]
+ctx() { # <file> <wpVersion> <php> <theme> <browser> [spec]; $SLUG, $EXCLUDE, $EXTRA set those inputs
 	cat > "$1" <<EOF
 {
   "workspace": "/home/runner/_work/repo",
-  "inputs": { "plugin-slug": "sdrr-e2e-fixture", "working-directory": ".", "spec": "${6:-cypress/e2e/**/*.test.js}",
+  "inputs": { "plugin-slug": "${SLUG:-sdrr-e2e-fixture}", "working-directory": ".", "spec": "${6:-cypress/e2e/**/*.test.js}",
     "browser": "$5", "max-parallel": 3, "composer": false, "install-js": true, "build-command": "", "test-data": "none",
-    "matrix": "" },
+    "exclude-spec": "${EXCLUDE:-}", "extra-plugins": "${EXTRA:-}", "matrix": "" },
   "matrix": { "wpVersion": "$2", "php": $3, "theme": "$4" },
   "strategy": { "job-total": 5 }
 }
@@ -69,14 +73,19 @@ EOF
 }
 
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+# The baked plugin versions (images/wp-e2e/plugins.txt).
+NF_VERSION="$(awk '$1 == "ninja-forms" { print $2 }' "$ROOT/images/wp-e2e/plugins.txt")"
+MP_VERSION="$(awk '$1 == "mailpoet" { print $2 }' "$ROOT/images/wp-e2e/plugins.txt")"
 
 check_job() { # <name> <spec files that must run> <ctx args...>
 	local name="$1" nspecs="$2"; shift 2
 	ctx "$T/ctx.json" "$@"
 	local out t0; t0="$(date +%s)"
-	out="$(job "$T/ctx.json")"; local rc=$?
+	out="$(job "$T/ctx.json" "${EDIT:-}")"; local rc=$?
 	printf '%s\n' "$out" | sed "s/^/[$name] /"
 	echo "[$name] took $(( $(date +%s) - t0 )) s"
+	# Which baked plugins wp-e2e-setup put in the site ($BAKED; default: core, for any plugin but core).
+	out_contains "$out" "wp-e2e-setup: baked plugins active: ${BAKED:-ninja-forms $NF_VERSION}" && ok || bad "$name: not 'baked plugins active: ${BAKED:-ninja-forms $NF_VERSION}'"
 	[ "$rc" = 0 ] && ok || bad "$name: the job failed (rc $rc)"
 	local step
 	for step in "Check inputs: ok" "PHP from the image: ok" "composer install (no dev): skipped" \
@@ -100,6 +109,31 @@ check_job() { # <name> <spec files that must run> <ctx args...>
 # cypress-io/cypress#35195; images/flavors.Dockerfile).
 check_job "golden 6.9.7 php8.2 electron" 2 "WordPress/WordPress#6.9.7" 8.2 twentytwentythree electron
 check_job "current php8.4 chrome" 2 current 8.4 twentytwentyfive chrome-for-testing
+
+# Ninja Forms add-ons (fixtures/e2e-addon: `Requires Plugins: ninja-forms`,
+# core's EDD update client, a helper named util-*.js and a licence spec that
+# can't pass): the image's pinned core installed and activated first; the
+# google-sheets style spec glob (cypress/e2e/**/*.js) with the toolkit's own
+# excludes kept and exclude-spec keeping the licence spec out, so exactly
+# addon.test.js runs; its update check to ninjaforms.com leaves no PHP
+# warning in debug.log (the spec checks).
+export FIXTURE=e2e-addon SLUG=sdrr-e2e-addon EXCLUDE='cypress/**/*verify-licenses*'
+check_job "add-on golden 7.0.4 php8.3 electron" 1 "WordPress/WordPress#7.0.4" 8.3 twentytwentyfour electron 'cypress/e2e/**/*.js'
+check_job "add-on current php8.5 chrome" 1 current 8.5 twentytwentyfive chrome-for-testing 'cypress/e2e/**/*.js'
+# The mailpoet add-on's shape: extra-plugins mailpoet, MailPoet after core, before the add-on.
+EXTRA=mailpoet BAKED="ninja-forms $NF_VERSION, mailpoet $MP_VERSION" EDIT_SPEC=cypress/e2e/addon.test.js \
+	EDIT='describe( "extra-plugins: mailpoet", () => { it( "has MailPoet active too", () => { cy.exec( `${ Cypress.env( "precli" ) }wp plugin is-active mailpoet` ).its( "code" ).should( "eq", 0 ); } ); } );' \
+	check_job "add-on + mailpoet golden 6.9.7 php8.2 electron" 1 "WordPress/WordPress#6.9.7" 8.2 twentytwentythree electron 'cypress/e2e/**/*.js'
+# Without exclude-spec the licence spec runs, and fails the job (2 spec files: util-addon.js stays excluded).
+ctx "$T/ctx.json" current 8.3 twentytwentyfive electron 'cypress/e2e/**/*.js'
+sed -i 's/"exclude-spec": "[^"]*"/"exclude-spec": ""/' "$T/ctx.json"
+out="$(job "$T/ctx.json")"; rc=$?
+printf '%s\n' "$out" | grep -E '^==|verify-licenses|addon.test|of 2 failed|baked plugins' | sed "s/^/[add-on, no exclude-spec] /"
+[ "$rc" != 0 ] && ok || bad "add-on without exclude-spec: the job passed (the licence spec didn't run?)"
+out_contains "$out" "1 of 2 failed" && ok || bad "add-on without exclude-spec: not '1 of 2 failed' (util-addon.js run as a spec, or the licence spec skipped)"
+unset FIXTURE SLUG EXCLUDE
+# ninja-forms core's own repo: the checkout IS ninja-forms, nothing baked in beside it.
+SLUG=ninja-forms BAKED=none check_job "core's own repo (plugin-slug ninja-forms)" 2 current 8.3 twentytwentyfive electron
 
 # Refusals before anything is set up, and a failing spec failing the job.
 refused() { # <name> <want> <ctx args...>

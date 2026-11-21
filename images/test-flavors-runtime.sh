@@ -201,6 +201,14 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	check_exact "wp-e2e: toolkit cypress module matches the binary" "$img" 'node -p "require(process.env.SDRR_WP_E2E_TOOLKIT + \"/node_modules/cypress/package.json\").version"' "$cypress_version"
 	check_exact "wp-e2e: no peer node, dev tools, Playground runtime or workflow template" "$img" 'cd "$SDRR_WP_E2E_TOOLKIT"; ls -d node_modules/node node_modules/.bin/node node_modules/jest node_modules/eslint node_modules/@php-wasm node_modules/@wp-playground templates/github-workflow.yml 2>/dev/null | wc -l' '0'
 	check_exact "wp-e2e: test data snapshot" "$img" 'test -f "$SDRR_WP_E2E_DATA/README.md" && test -d "$SDRR_WP_E2E_DATA/ninja-forms" && echo present' 'present'
+	# The baked WordPress.org plugins: exactly the pin file's rows, read-only,
+	# and `--plugin` puts an active copy of one in the job's site.
+	baked_want="$(grep -vE '^[[:space:]]*(#|$)' "$HERE/wp-e2e/plugins.txt" | awk '{ print $1, $2 }')"
+	check_exact "wp-e2e: baked plugins are the pinned ones (images/wp-e2e/plugins.txt)" "$img" 'cat /opt/wp-e2e/plugins/versions' "$baked_want"
+	check_exact_rw "wp-e2e: baked plugins not writable by the job" "$img" 'touch /opt/wp-e2e/plugins/ninja-forms/x 2>/dev/null && echo WROTE || echo blocked' 'blocked'
+	nf_want="$(awk '$1 == "ninja-forms" { print $2 }' <<< "$baked_want")"
+	check_exact "wp-e2e: --plugin ninja-forms: core active in the job's site, a writable copy" "$img" 'set -e; eval "$(wp-e2e-setup latest 8.3 --plugin ninja-forms 2>/dev/null)"; wp plugin get ninja-forms --field=status; wp plugin get ninja-forms --field=version; p="${SDRR_WP_PLUGINS_DIR}ninja-forms"; test ! -L "$p" && test -O "$p/ninja-forms.php" && echo copy; wp-e2e-setup stop >/dev/null 2>&1' $'active\n'"$nf_want"$'\ncopy'
+	check_exact "wp-e2e: without --plugin no baked plugin is in the site" "$img" 'set -e; eval "$(wp-e2e-setup latest 8.3 2>/dev/null)"; ls "$SDRR_WP_PLUGINS_DIR" | grep -cE "^(ninja-forms|mailpoet)$" || true; wp-e2e-setup stop >/dev/null 2>&1' '0'
 	# wp-e2e-setup for real: the site answers on 127.0.0.1 only, served by the
 	# job user, and wp-cli (through the toolkit's prefix) runs on that PHP.
 	check_exact "wp-e2e: setup serves WordPress on 127.0.0.1 only, as the job user" "$img" 'set -e; eval "$(wp-e2e-setup latest 8.3 2>/dev/null)"; curl -fsS -o /dev/null -w "%{http_code}\n" "$SDRR_WP_E2E_URL/wp-login.php"; awk "\$4 == \"0A\" {print \$2}" /proc/net/tcp /proc/net/tcp6 2>/dev/null; stat -c %u "/proc/$(cat /tmp/sdrr-wp/server.pid)"; ${SDRR_WP_CLI_PREFIX}wp eval "echo PHP_MAJOR_VERSION, \".\", PHP_MINOR_VERSION, \" \", get_option(\"permalink_structure\"), \" \", get_stylesheet();"; echo; wp-e2e-setup stop >/dev/null 2>&1; echo stopped' $'200\n0100007F:22B8\n61000\n8.3 /%postname%/ twentytwentyfive\nstopped'

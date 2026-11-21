@@ -1,0 +1,21 @@
+# WordPress.org plugins baked into the wp-e2e image flavor, at
+# /opt/wp-e2e/plugins/<slug> (read-only), checked at build time by
+# `images/wp-e2e/plugin-pins.sh fetch` against OUR SHA-256 of
+# downloads.wordpress.org/plugin/<slug>.<version>.zip. Change rows only with
+# `bash images/wp-e2e/plugin-pins.sh pin images/wp-e2e/plugins.txt <slug> <version>`
+# (it cross-checks every unpacked file against wordpress.org's per-file
+# checksums first), in a reviewed PR (docs/E2E-ADDONS.md).
+#
+#   ninja-forms  Ninja Forms core, installed and activated by rack-e2e.yml
+#                before every add-on (never for ninja-forms core's own repo,
+#                which is the checkout). wordpress.org's newest on 2026-11-21
+#                (released 2026-11-09; needs WP 6.9+, PHP 7.4+). Hosted runs
+#                use the unpinned latest.
+#   mailpoet     MailPoet, only when a caller asks (extra-plugins: mailpoet),
+#                for the mailpoet add-on: the version its .wp-env.override.json
+#                pins, not wordpress.org's newest (5.45.2 on 2026-11-21).
+#
+# Pinned 2026-11-21; per-file cross-check: ninja-forms 1086 files, mailpoet 4791.
+# slug       version  zip_sha256
+ninja-forms  3.16.1   4e3e5ec50f7ed98f34e2bf6238043c48864bcaf971e3c31808d0452fecb23295
+mailpoet     5.17.2   7d34dc74f45d5db365ea75772d065ab21ebf4627f99641a7d2853490e2081eb0

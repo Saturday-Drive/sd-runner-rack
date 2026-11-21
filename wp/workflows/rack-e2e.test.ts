@@ -22,7 +22,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { callerProblems, E2E_BODY, E2E_STRATEGY, E2E_UPLOAD, EVENT_GUARD, JS_INSTALL_BODY, parseYaml, rackWorkflowProblems } from "./check-rack-workflow.ts";
+import { callerProblems, CHECK_BODY, E2E_BODY, E2E_EXTRA_PLUGINS, E2E_STRATEGY, E2E_UPLOAD, EVENT_GUARD, JS_INSTALL_BODY, parseYaml, rackWorkflowProblems, TOOLKIT_EXCLUDES } from "./check-rack-workflow.ts";
 import { type Ctx, driver, jobSteps } from "./rack-e2e-steps.ts";
 
 const DIR = dirname(fileURLToPath(import.meta.url));
@@ -73,7 +73,10 @@ test("the template: img-wp-e2e pick, rack-only job, the caller's matrix, Electro
   assert.deepEqual(Object.keys(d["on"]), ["workflow_call"]);
   assert.deepEqual(d["permissions"], {});
   const inputs = d["on"].workflow_call.inputs;
-  for (const k of ["matrix", "plugin-slug", "working-directory", "spec", "browser", "max-parallel", "composer", "install-js", "build-command", "test-data"]) assert.ok(inputs[k], k);
+  for (const k of ["matrix", "plugin-slug", "working-directory", "spec", "exclude-spec", "extra-plugins", "browser", "max-parallel", "composer", "install-js", "build-command", "test-data"]) assert.ok(inputs[k], k);
+  // The add-on inputs are opt-in: nothing excluded, no extra plugin, by default.
+  assert.equal(inputs["exclude-spec"].default, "");
+  assert.equal(inputs["extra-plugins"].default, "");
   assert.equal(inputs["matrix"].required, "true");
   assert.equal(inputs["browser"].default, "electron");
   assert.equal(inputs["max-parallel"].default, "3");
@@ -117,7 +120,8 @@ test("negative cases: each rule, as it applies to rack-e2e.yml, refuses a mutate
     ["secrets.* on the E2E step", mutate(TEMPLATE, BROWSER_ENV, "          LICENSE_KEY_X: ${{ secrets.licenseKey }}\n" + BROWSER_ENV), /references the secrets context/],
     ["a licence key input", mutate(TEMPLATE, "    inputs:\n      matrix:\n", "    inputs:\n      license-key:\n        type: string\n      matrix:\n"), /looks like a credential/],
     ["workflow_call secrets", mutate(TEMPLATE, "  workflow_call:\n", "  workflow_call:\n    secrets:\n      licenseKey:\n        required: false\n"), /workflow_call declares secrets/],
-    ["vars.*", mutate(TEMPLATE, "          SPEC: ${{ inputs.spec }}\n          BROWSER: ${{ inputs.browser }}\n          TEST_DATA: ${{ inputs.test-data }}\n        run: |\n          [[", "          SPEC: ${{ vars.SPEC }}\n          BROWSER: ${{ inputs.browser }}\n          TEST_DATA: ${{ inputs.test-data }}\n        run: |\n          [["), /references vars/],
+    ["vars.*", mutate(TEMPLATE, "          SPEC: ${{ inputs.spec }}\n          EXCLUDE_SPEC: ${{ inputs.exclude-spec }}\n          EXTRA_PLUGINS: ${{ inputs.extra-plugins }}\n          BROWSER: ${{ inputs.browser }}\n          TEST_DATA: ${{ inputs.test-data }}\n        run: |\n          [[", "          SPEC: ${{ vars.SPEC }}\n          EXCLUDE_SPEC: ${{ inputs.exclude-spec }}\n          EXTRA_PLUGINS: ${{ inputs.extra-plugins }}\n          BROWSER: ${{ inputs.browser }}\n          TEST_DATA: ${{ inputs.test-data }}\n        run: |\n          [["), /references vars/],
+    ["vars.* in extra-plugins", mutate(TEMPLATE, "          EXTRA_PLUGINS: ${{ inputs.extra-plugins }}\n          BROWSER: ${{ inputs.browser }}\n          TEST_DATA: ${{ inputs.test-data }}\n        run: |\n          [[", "          EXTRA_PLUGINS: ${{ vars.PLUGINS }}\n          BROWSER: ${{ inputs.browser }}\n          TEST_DATA: ${{ inputs.test-data }}\n        run: |\n          [["), /references vars/],
     ["the job token on the E2E step", mutate(TEMPLATE, BROWSER_ENV, "          GH_TOKEN: ${{ github.token }}\n" + BROWSER_ENV), /GitHub token outside/],
     ["a literal CYPRESS_GITHUB_TOKEN env", mutate(TEMPLATE, BROWSER_ENV, "          CYPRESS_GITHUB_TOKEN: x\n" + BROWSER_ENV), /env variable named like a credential \(CYPRESS_GITHUB_TOKEN\)/],
     ["a literal GITHUB_TOKEN env", mutate(TEMPLATE, BROWSER_ENV, "          GITHUB_TOKEN: x\n" + BROWSER_ENV), /env variable named like a credential \(GITHUB_TOKEN\)/],
@@ -177,6 +181,18 @@ test("negative cases: each rule, as it applies to rack-e2e.yml, refuses a mutate
     ["a second install step", mutate(TEMPLATE, "      - name: Build\n", "      - name: More deps\n        run: npm install left-pad\n      - name: Build\n"), /exactly one step may run yarn, npm, npx or pnpm \(the JS install\) \(found 2\)/],
     // Review bypasses (security review, 2026-11-21): the input check pinned, ordering enforced.
     ["the input check replaced", mutate(TEMPLATE, line('[[ "$BROWSER" =~ ^(chrome-for-testing|electron)$ ]]'), ""), /exactly the reviewed body \(CHECK_BODY\)/],
+    // The add-on inputs (2026-11-21): baked core, extra plugins, exclude-spec.
+    ["the extra-plugins allowlist widened", mutate(TEMPLATE, "              mailpoet) ;;\n", "              mailpoet|akismet) ;;\n"), /exactly the reviewed body \(CHECK_BODY\)/],
+    ["the extra-plugins allowlist dropped", mutate(TEMPLATE, "              *) echo \"::error::extra-plugins: '$p' is not a plugin this lane installs (allowed: mailpoet)\"; exit 1 ;;\n", "              *) ;;\n"), /exactly the reviewed body \(CHECK_BODY\)/],
+    ["the extra-plugins duplicate check dropped", mutate(TEMPLATE, line("::error::extra-plugins names a plugin twice"), ""), /exactly the reviewed body \(CHECK_BODY\)/],
+    ["the extra-plugins form check dropped", mutate(TEMPLATE, line("::error::extra-plugins must be plugin names"), ""), /exactly the reviewed body \(CHECK_BODY\)/],
+    ["the exclude-spec character check dropped", mutate(TEMPLATE, line("::error::exclude-spec has unexpected characters"), ""), /exactly the reviewed body \(CHECK_BODY\)/],
+    ["the exclude-spec .. check dropped", mutate(TEMPLATE, line("::error::exclude-spec must be relative"), ""), /exactly the reviewed body \(CHECK_BODY\)/],
+    ["baked core always installed (core's own repo too)", mutate(TEMPLATE, line('if [ "$PLUGIN_SLUG" != ninja-forms ]; then args+=(--plugin ninja-forms); fi'), "          args+=(--plugin ninja-forms)\n"), /exactly the reviewed body \(E2E_BODY\)/],
+    ["baked core never installed", mutate(TEMPLATE, line('if [ "$PLUGIN_SLUG" != ninja-forms ]; then args+=(--plugin ninja-forms); fi'), ""), /exactly the reviewed body \(E2E_BODY\)/],
+    ["extra plugins unchecked into wp-e2e-setup", mutate(TEMPLATE, line('for p in "${extra[@]}"; do args+=(--plugin "$p"); done'), "          args+=($EXTRA_PLUGINS)\n"), /exactly the reviewed body \(E2E_BODY\)/],
+    ["exclude-spec without the toolkit's excludes", mutate(TEMPLATE, '\\"cypress/**/util-*.js\\",\\"cypress/**/*-config.js\\",\\"cypress/support/**\\",', ""), /exactly the reviewed body \(E2E_BODY\)|must run in this step/],
+    ["the config unquoted", mutate(TEMPLATE, '--config "$config"', "--config $config"), /exactly the reviewed body \(E2E_BODY\)|must run in this step/],
     ["the input check gone", mutate(TEMPLATE, "        id: check\n", ""), /no step with id: check/],
     ["the input check skippable", mutate(TEMPLATE, "        id: check\n", "        id: check\n        if: inputs.composer\n"), /the Check inputs step has no if:/],
     ["a working-directory step before the check", mutate(TEMPLATE, "      - name: Check inputs\n", "      - name: Early\n        working-directory: ${{ inputs.working-directory }}\n        run: ls\n      - name: Check inputs\n"), /uses inputs\.working-directory before the Check inputs step validated it/],
@@ -191,6 +207,26 @@ test("negative cases: each rule, as it applies to rack-e2e.yml, refuses a mutate
   for (const [why, text, want] of cases) refused(text, want, why);
   // Comments and blank lines are not part of a pinned body.
   assert.deepEqual(rackWorkflowProblems(mutate(TEMPLATE, CYPRESS, "\n          # run them\n" + CYPRESS)), []);
+});
+
+test("the add-on inputs agree with the image and the toolkit: allowlist ⊆ baked plugins, core baked, the toolkit's excludes kept", () => {
+  const root = join(DIR, "..", "..");
+  const baked = readFileSync(join(root, "images", "wp-e2e", "plugins.txt"), "utf8").split("\n").filter((l) => l.trim() !== "" && !l.trimStart().startsWith("#")).map((l) => l.trim().split(/\s+/)[0]);
+  assert.ok(baked.includes("ninja-forms"), "Ninja Forms core is baked (the lane installs it for every add-on)");
+  for (const p of E2E_EXTRA_PLUGINS) assert.ok(baked.includes(p), `extra plugin ${p} is pinned in images/wp-e2e/plugins.txt`);
+  assert.ok(!E2E_EXTRA_PLUGINS.includes("ninja-forms"), "core is not an extra plugin");
+  // CHECK_BODY's allowlist is exactly E2E_EXTRA_PLUGINS, and the input's description names them.
+  assert.ok(CHECK_BODY.includes(`${E2E_EXTRA_PLUGINS.join("|")}) ;;`), "CHECK_BODY's case line is the allowlist");
+  assert.ok(CHECK_BODY.some((l) => l.includes(`(allowed: ${E2E_EXTRA_PLUGINS.join(", ")})`)));
+  const inputs = doc()["on"].workflow_call.inputs;
+  for (const p of E2E_EXTRA_PLUGINS) assert.match(inputs["extra-plugins"].description, new RegExp(`\\b${p}\\b`));
+  // The toolkit's own excludeSpecPattern, read from the snapshot's config.
+  const cfg = readFileSync(join(root, "wp", "e2e", "toolkit", "config", "cypress.config.js"), "utf8");
+  const m = /excludeSpecPattern:\s*\[([^\]]*)\]/.exec(cfg);
+  assert.ok(m, "the toolkit config has an excludeSpecPattern");
+  assert.deepEqual([...m[1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]), [...TOOLKIT_EXCLUDES]);
+  const exLine = E2E_BODY.find((l) => l.includes("excludeSpecPattern"))!;
+  assert.ok(exLine.includes(TOOLKIT_EXCLUDES.map((p) => `\\"${p}\\",`).join("") + `\\"$EXCLUDE_SPEC\\"`), exLine);
 });
 
 test("the shared rules new with this profile hold for rack-unit.yml and rack-integration.yml too", () => {
@@ -209,6 +245,21 @@ test("the shared rules new with this profile hold for rack-unit.yml and rack-int
     assert.notEqual(up, t, f);
     assert.ok(rackWorkflowProblems(up).some((x) => /uses actions\/upload-artifact: a rack job may use only/.test(x)), f);
   }
+});
+
+test("example-caller-e2e-addon.yml (an add-on: zapier) passes the caller check and uses only the template's inputs, with valid add-on values", () => {
+  const addon = readFileSync(join(DIR, "example-caller-e2e-addon.yml"), "utf8");
+  assert.deepEqual(callerProblems(addon), []);
+  const w = (parseYaml(addon) as Record<string, any>)["jobs"]["rack-e2e"]["with"] as Record<string, string>;
+  const inputs = doc()["on"].workflow_call.inputs;
+  for (const k of Object.keys(w)) assert.ok(inputs[k], `the caller passes ${k}, which rack-e2e.yml doesn't take`);
+  assert.equal(w["exclude-spec"], "cypress/**/*verify-licenses*");
+  assert.match(w["exclude-spec"]!, /^[A-Za-z0-9._/*{},-]*$/);
+  assert.notEqual(w["plugin-slug"], "ninja-forms", "an add-on, so the lane bakes core in");
+  assert.equal(w["install-js"], "false");
+  // The hosted lane keeps the licence key; the rack call never gets secrets.
+  assert.match(addon, /licenseKey: \$\{\{ secrets\.LICENSEKEY \}\}/);
+  assert.ok(callerProblems(mutate(addon, "      # secrets: never here\n", "    secrets: inherit\n")).some((p) => /passes secrets to the rack workflow/.test(p)));
 });
 
 test("caller check: example-caller-e2e.yml passes; refs, secrets and matrices are checked", () => {
@@ -242,7 +293,7 @@ test("caller check: example-caller-e2e.yml passes; refs, secrets and matrices ar
 
 const CTX = (over: Partial<Ctx["inputs"]> = {}, matrix: Ctx["matrix"] = { wpVersion: "WordPress/WordPress#6.9.7", php: 8.2, theme: "twentytwentythree" }, workspace = "/w"): Ctx => ({
   workspace,
-  inputs: { "plugin-slug": "ninja-forms", "working-directory": ".", spec: "cypress/e2e/**/*.test.js", browser: "electron", "max-parallel": 3, composer: true, "install-js": true, "build-command": "yarn build:all", "test-data": "auto", matrix: "", ...over },
+  inputs: { "plugin-slug": "ninja-forms", "working-directory": ".", spec: "cypress/e2e/**/*.test.js", browser: "electron", "max-parallel": 3, composer: true, "install-js": true, "build-command": "yarn build:all", "test-data": "auto", "exclude-spec": "", "extra-plugins": "", matrix: "", ...over },
   matrix,
   strategy: { "job-total": 5 },
 });
@@ -319,6 +370,18 @@ test("the Check inputs step: only baked versions, PHP and themes, safe paths and
     for (const v of ["a.js;id", "$(id).js", "a b.js"]) bad({ spec: v }, ok, /::error::spec has unexpected characters/, `spec ${v}`);
     for (const v of ["chrome", "firefox", "chromium", ""]) bad({ browser: v }, ok, /::error::browser must be chrome-for-testing or electron/, `browser ${v}`);
     for (const v of ["../x", "A", "x y"]) bad({ "test-data": v }, ok, /::error::test-data must be/, `test-data ${v}`);
+    // A named collection (paypal's is paypal-express, which auto never picks) passes the form check.
+    assert.equal(run({ "test-data": "paypal-express", "plugin-slug": "ninja-forms-paypal" }, ok).status, 0);
+    // extra-plugins: empty or the allowlist (mailpoet), single spaces, never the plugin under test.
+    for (const v of ["", "mailpoet"]) assert.equal(run({ "extra-plugins": v, "plugin-slug": "ninja-forms-mailpoet" }, ok).status, 0, `extra-plugins '${v}'`);
+    for (const v of ["akismet", "mailpoet akismet", "ninja-forms", "mail-poet"]) bad({ "extra-plugins": v }, ok, /::error::extra-plugins: '\S+' is not a plugin this lane installs \(allowed: mailpoet\)/, `extra-plugins ${v}`);
+    for (const v of ["MailPoet", "mailpoet;id", "$(id)", " mailpoet", "mailpoet ", "mailpoet  mailpoet", "mailpoet\tx", "mailpoet\nakismet", "../mailpoet", "mailpoet,akismet", "*"]) bad({ "extra-plugins": v }, ok, /::error::extra-plugins must be plugin names separated by single spaces/, `extra-plugins ${JSON.stringify(v)}`);
+    bad({ "extra-plugins": "mailpoet mailpoet", "plugin-slug": "ninja-forms-mailpoet" }, ok, /::error::extra-plugins names a plugin twice/, "a plugin twice");
+    bad({ "extra-plugins": "mailpoet", "plugin-slug": "mailpoet" }, ok, /::error::extra-plugins names the plugin under test \(mailpoet\)/, "extra plugin = the plugin under test");
+    // exclude-spec: empty, or one glob with spec's characters.
+    for (const v of ["", "cypress/**/*verify-licenses*", "cypress/e2e/{050-verify-licenses,100-api-settings}.test.js"]) assert.equal(run({ "exclude-spec": v }, ok).status, 0, `exclude-spec '${v}'`);
+    for (const v of ["/etc/passwd", "..", "../x.js", "cypress/../x.js", "a/.."]) bad({ "exclude-spec": v }, ok, /::error::exclude-spec must be relative, without \.\./, `exclude-spec ${v}`);
+    for (const v of ['a"]}', "a\\b", "a b", "$(id)", "a;b", "a'b", "a`id`", "a\nb", "x=1,video=true"]) bad({ "exclude-spec": v }, ok, /::error::exclude-spec has unexpected characters/, `exclude-spec ${JSON.stringify(v)}`);
     bad({}, ok, /::error::at most 10 matrix rows/, "11 rows", 11);
     // Not the wp-e2e flavor.
     rmSync(join(opt, "wp", "versions"));
@@ -409,6 +472,9 @@ case "$FAKE_MODE" in
   silent) exit 1 ;;
 esac
 url=http://127.0.0.1:8888; [ "$FAKE_MODE" = wrongurl ] && url=http://0.0.0.0:8888
+# Like the real one: each --plugin lands in the site's plugins dir (coretoo: core even when not asked).
+while [ "$#" -gt 0 ]; do if [ "$1" = --plugin ]; then mkdir -p "${plugins}$2"; shift; fi; shift; done
+[ "$FAKE_MODE" = coretoo ] && mkdir -p "${plugins}ninja-forms"
 echo "export WP_CORE_DIR='${core}'"
 echo "export WP_VERSION='6.9.7'"
 echo "export SDRR_WP_E2E_URL='$url'"
@@ -517,8 +583,32 @@ test("the E2E step: a failed or wrong setup stops it before Cypress; a good one 
     r = run({ "plugin-slug": "ninja-forms-stripe" });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(readFileSync(f.log, "utf8"), /^wp nf-e2e generate stripe$/m);
+    // An add-on gets the image's Ninja Forms core first (wp-e2e-setup installs and activates it before the add-on).
+    let calls2 = readFileSync(f.log, "utf8").trim().split("\n");
+    assert.deepEqual(calls2.slice(0, 2), ["wp-e2e-setup WordPress/WordPress#6.9.7 8.2 --theme twentytwentythree --plugin ninja-forms", "wp plugin activate ninja-forms-stripe"]);
+    assert.ok(existsSync(join(f.plugins, "ninja-forms")) && existsSync(join(f.plugins, "ninja-forms-stripe", "cypress.config.js")), "core and the add-on side by side");
     r = run({ "plugin-slug": "ninja-forms-zapier" });
     assert.match(readFileSync(f.log, "utf8"), /^wp nf-e2e generate ninja-forms$/m);
+    // The mailpoet add-on: core, then MailPoet, then the add-on.
+    r = run({ "plugin-slug": "ninja-forms-mailpoet", "extra-plugins": "mailpoet" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    calls2 = readFileSync(f.log, "utf8").trim().split("\n");
+    assert.deepEqual(calls2.slice(0, 2), ["wp-e2e-setup WordPress/WordPress#6.9.7 8.2 --theme twentytwentythree --plugin ninja-forms --plugin mailpoet", "wp plugin activate ninja-forms-mailpoet"]);
+    // Core's own repo with an extra plugin: the checkout is core, so only the extra one is baked in.
+    r = run({ "extra-plugins": "mailpoet" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(readFileSync(f.log, "utf8").split("\n")[0], "wp-e2e-setup WordPress/WordPress#6.9.7 8.2 --theme twentytwentythree --plugin mailpoet");
+    assert.ok(existsSync(join(f.plugins, "ninja-forms", "cypress.config.js")), "core's checkout is the ninja-forms plugin");
+    // exclude-spec: Cypress gets the toolkit's three excludes plus the caller's glob, as JSON; without it the old config.
+    const cypressArgs = () => readFileSync(f.log, "utf8").split("\n").find((l) => l.startsWith("cypress "))!.split(" ");
+    assert.equal(cypressArgs().at(-1), "video=false,screenshotOnRunFailure=true", "no exclude-spec: the plain config");
+    r = run({ "plugin-slug": "ninja-forms-stripe", "exclude-spec": "cypress/**/*verify-licenses*" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const a = cypressArgs();
+    assert.deepEqual(a.slice(0, 6), ["cypress", "run", "--browser", "electron", "--spec", "cypress/e2e/**/*.test.js"]);
+    assert.deepEqual(JSON.parse(a.at(-1)!), { video: false, screenshotOnRunFailure: true, excludeSpecPattern: [...TOOLKIT_EXCLUDES, "cypress/**/*verify-licenses*"] });
+    r = run({ "exclude-spec": "cypress/e2e/{050-verify-licenses,100-x}.test.js" });
+    assert.deepEqual(JSON.parse(cypressArgs().at(-1)!).excludeSpecPattern.at(-1), "cypress/e2e/{050-verify-licenses,100-x}.test.js", "a brace glob stays one pattern");
     r = run({ "test-data": "none" });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.doesNotMatch(readFileSync(f.log, "utf8"), /nf-e2e-data-generator|nf-e2e generate/);
@@ -539,6 +629,8 @@ test("the E2E step: a failed or wrong setup stops it before Cypress; a good one 
     failsBeforeCypress(run({}, { FAKE_CONFIG: "elsewhere" }), /::error::cypress\.config\.js does not point at http:\/\/127\.0\.0\.1:8888/, "config pointing elsewhere");
     failsBeforeCypress(run({ "test-data": "no-such" }), /::error::no test data collection 'no-such' in the image/, "unknown collection");
     failsBeforeCypress(run({}, {}, () => mkdirSync(join(f.plugins, "ninja-forms"))), /::error::the site already has a plugin named ninja-forms/, "slug taken");
+    // Never both cores: a setup that baked core in anyway for core's own repo is refused before the checkout is linked.
+    failsBeforeCypress(run({}, { FAKE_MODE: "coretoo" }), /::error::the site already has a plugin named ninja-forms/, "baked core and core's checkout");
     failsBeforeCypress(run({}, {}, () => { mkdirSync(join(repo, "node_modules", "cypress"), { recursive: true }); writeFileSync(join(repo, "node_modules", "cypress", "package.json"), JSON.stringify({ version: "15.0.0" })); }), /::error::the repo's own cypress package is not the image's version/, "another cypress");
     failsBeforeCypress(run({}, { SDRR_WP_E2E_TOOLKIT: join(d, "nope") }), /::error::no E2E toolkit with Cypress in the image/, "no toolkit");
     failsBeforeCypress(run({}, { PATH: process.env["PATH"]! }), /::error::wp-e2e-setup missing/, "no wp-e2e-setup");

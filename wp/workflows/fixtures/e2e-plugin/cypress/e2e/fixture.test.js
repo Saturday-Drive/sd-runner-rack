@@ -22,7 +22,9 @@ describe( "rack-e2e fixture", () => {
 	it( "has the checkout installed and active as the plugin", () => {
 		login();
 		cy.visit( "wp-admin/plugins.php" );
-		cy.get( `tr[data-slug="${ Cypress.env( "pluginSlug" ) }"]` ).should( "have.class", "active" );
+		// data-plugin is "<directory>/<main file>" (data-slug comes from the plugin's name,
+		// so it differs when the checkout is installed as another slug, e.g. ninja-forms).
+		cy.get( `tr[data-plugin^="${ Cypress.env( "pluginSlug" ) }/"]` ).should( "have.class", "active" );
 	} );
 
 	it( "sees no token in its environment or config", () => {

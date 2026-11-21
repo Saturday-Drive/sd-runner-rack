@@ -1,0 +1,88 @@
+# Example: a Ninja Forms add-on's .github/workflows/e2e.yml (here
+# ninja-forms-zapier, develop, 2026-11-21) with the advisory rack E2E lane
+# added (docs/E2E-ADDONS.md, docs/WP-TESTING.md 2.5). A TEMPLATE for review;
+# checked by
+#   node wp/workflows/check-rack-workflow.ts --caller wp/workflows/example-caller-e2e-addon.yml
+#
+#   load-matrix + Cypress: required, exactly as the add-on's e2e.yml has them
+#           today: the hosted lane through nf-workflows' cypress.yml, with the
+#           licence key, App key and PAT it needs. Unchanged.
+#   rack-e2e: advisory, secret-free. The image's pinned Ninja Forms core is
+#           installed and activated before the add-on; the licence spec,
+#           which needs a key and ninjaforms.com, is excluded. Rack only:
+#           with no idle img-wp-e2e runner (and always until the wp-e2e
+#           flavor's digest is pinned) its jobs are skipped, not moved to
+#           hosted. NEVER a required status check, and never given `secrets:`.
+#
+# Per add-on (docs/E2E-ADDONS.md "Caller notes"): install-js: false where
+# the repo has no lockfile; spec: cypress/e2e/**/*.js for google-sheets;
+# test-data: paypal-express for paypal; extra-plugins: mailpoet for mailpoet;
+# a wider exclude-spec for campaign-monitor, mailchimp and trello.
+
+name: e2e
+
+on:
+  pull_request:
+    types: [ready_for_review]
+    branches:
+      - main
+      - master
+      - develop
+
+jobs:
+  load-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.matrix.outputs.include }}
+    steps:
+      - uses: Saturday-Drive/nf-workflows/actions/e2e-matrix@main
+        id: matrix
+
+  Cypress:
+    needs: load-matrix
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include: ${{ fromJSON(needs.load-matrix.outputs.include) }}
+    uses: Saturday-Drive/nf-workflows/.github/workflows/cypress.yml@main
+    with:
+      repository: ${{ github.repository }}
+      branch: ${{ github.ref}}
+      token: ${{ github.token }}
+      pluginSlug: ${{ github.event.repository.name }}
+      wpVersion: ${{ matrix.wpVersion }}
+      php: ${{ matrix.php }}
+      nodeJS: ${{ matrix.nodeJS }}
+      browser: ${{ matrix.browser}}
+      theme: ${{ matrix.theme }}
+    secrets:
+      PAT: ${{ secrets.PAT }}
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      licenseKey: ${{ secrets.LICENSEKEY }}
+
+  rack-e2e:
+    name: rack E2E (advisory)
+    uses: Saturday-Drive/nf-workflows/.github/workflows/rack-e2e.yml@main
+    # A called workflow can only lower these: id-token for its hosted pick
+    # job (to ask the broker), contents: read for the rack job.
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      matrix: >-
+        [{"wpVersion":"current","php":"8.1","theme":"twentytwentyfive"},
+        {"wpVersion":"current","php":"8.4","theme":"twentytwentyfive"},
+        {"wpVersion":"WordPress/WordPress#6.9.7","php":"8.2","theme":"twentytwentythree"},
+        {"wpVersion":"WordPress/WordPress#7.0.4","php":"8.3","theme":"twentytwentyfour"},
+        {"wpVersion":"current","php":"8.5","theme":"twentytwentyfive"}]
+      plugin-slug: ninja-forms-zapier
+      composer: true
+      # Its only JS dependency on the rack is the E2E toolkit, which the image
+      # has: no install (zapier's lockfile also pulls @wordpress/scripts).
+      install-js: false
+      # The licence spec needs a key and ninjaforms.com: hosted only.
+      exclude-spec: "cypress/**/*verify-licenses*"
+      # test-data: auto (no zapier collection: the ninja-forms one); spec: the default
+      # secrets: never here
