@@ -5,7 +5,12 @@
  *   - its image by pinned digest only (refused otherwise: catalog.runnable);
  *   - the rack's sandbox runtime (gVisor or a micro-VM): plain runc is refused;
  *   - its non-root user, a read-only root filesystem, all capabilities dropped,
- *     no-new-privileges, pid/memory/cpu limits;
+ *     no-new-privileges, private IPC and cgroup namespaces, pid/memory/cpu
+ *     limits, container logs off (--log-driver none, C8);
+ *   - no restart policy (--restart no): Docker never starts it at boot, only
+ *     the agent does, after a preflight verified the rules (issue #40 S5);
+ *   - an allowlist check of the finished args (mirrorArgsProblems) before
+ *     every start: anything else is refused (fail closed);
  *   - exactly two writable places: its named data volume and a small /tmp;
  *   - its generated config mounted read-only;
  *   - the rack's pinned public resolvers (NETWORK.upstreamResolvers) as its
@@ -27,8 +32,13 @@ import { NETWORK } from "@sdrr/shared";
 import { runnable, type MirrorSpec } from "./catalog.ts";
 import { ipToInt } from "./network.ts";
 
-/** The sandbox runtimes the rack may use (docs/SANDBOX.md). Never "runc". */
-export const SANDBOX_RUNTIMES = ["runsc", "runsc-tuned", "kata-qemu", "kata-clh", "kata-fc"] as const;
+/**
+ * The Docker runtime names the rack engine registers (docs/SANDBOX.md;
+ * DOCKER_RUNTIME_NAME in @sdrr/isolation, which a mirrors test ties this to).
+ * Never "runc". `runsc-tuned` and `kata-fc` are bench-only names (issue #40
+ * S5): the rack engine never registers them, so they aren't listed.
+ */
+export const SANDBOX_RUNTIMES = ["runsc", "kata-qemu", "kata-clh"] as const;
 export type SandboxRuntime = (typeof SANDBOX_RUNTIMES)[number];
 
 export interface MirrorRunOptions {
@@ -92,10 +102,18 @@ export function mirrorRunArgs(m: MirrorSpec, o: MirrorRunOptions): string[] {
     "--ip", m.ip,
     "--hostname", containerName(m),
     ...(m.name === "dns" ? [] : o.resolvers.flatMap((r) => ["--dns", r])),
-    "--restart", "unless-stopped",
+    // Never restarted by Docker (issue #40 S5): with a restart policy the
+    // engine starts mirrors at boot, before the agent's first preflight has
+    // loaded and verified the isolation rules (C4, C6). The agent's ensure(),
+    // which every preflight runs AFTER the rules and the engine check out,
+    // (re)starts any mirror that isn't running on its current spec, the DNS
+    // cache first among them (CACHING "DNS cache").
+    "--restart", "no",
     "--read-only",
     "--cap-drop", "ALL",
     "--security-opt", "no-new-privileges",
+    // Private IPC and cgroup namespaces, as for jobs (C7).
+    "--ipc", "private", "--cgroupns", "private",
     "--user", m.user,
     "--pids-limit", "256",
     "--memory", m.memory, "--memory-swap", m.memory,
@@ -107,15 +125,131 @@ export function mirrorRunArgs(m: MirrorSpec, o: MirrorRunOptions): string[] {
     "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m",
     "--mount", `type=volume,src=${volumeName(m)},dst=${m.dataPath}`,
     "--mount", `type=bind,src=${o.configHostPath},dst=${m.configPath},readonly`,
-    "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
+    // No container logs on the host (C8: a mirror never stores or logs a
+    // token; the request lines it would print could carry one).
+    "--log-driver", "none",
   ];
   for (const [k, v] of Object.entries(m.sysctls)) args.push("--sysctl", `${k}=${v}`);
   for (const [k, v] of Object.entries(m.env)) args.push("-e", `${k}=${v}`);
-  // Repository without its tag (a registry host may carry a port, so only a
-  // colon after the last slash is a tag), then the pinned digest.
-  args.push(`${m.image.ref.replace(/:[^/]*$/, "")}@${m.image.digest}`);
+  args.push(mirrorImage(m));
   args.push(...commandFor(m));
+  // Fail closed (issue #40 S5): every start path (ensure, the quota
+  // watchdog's restart, cache purge) builds its args here, so the allowlist
+  // runs before every mirror start.
+  const problems = mirrorArgsProblems(args, m, o);
+  if (problems.length) throw new Error(`mirror ${m.name}: refusing weaker container args: ${problems.join("; ")}`);
   return args;
+}
+
+/** Repository without its tag (a registry host may carry a port, so only a colon after the last slash is a tag), then the pinned digest. */
+function mirrorImage(m: MirrorSpec): string {
+  return `${m.image.ref.replace(/:[^/]*$/, "")}@${m.image.digest}`;
+}
+
+/** Sysctls a mirror may set: namespaced, and only the one the DNS cache needs (bind :53 as non-root). */
+export const MIRROR_SYSCTLS: Readonly<Record<string, string>> = { "net.ipv4.ip_unprivileged_port_start": "53" };
+
+/** Env names a mirror may get: Verdaccio's port, proxpi's settings, and HOME=/tmp (gunicorn's temp files). */
+const MIRROR_ENV_KEY = /^(VERDACCIO_PORT|PROXPI_[A-Z_]+|HOME)$/;
+
+/** Every flag mirrorRunArgs emits, plus the agent's spec label; `true` = takes one value (the next argument). */
+const MIRROR_FLAGS: ReadonlyMap<string, boolean> = new Map([
+  ["-d", false], ["--read-only", false],
+  ["--name", true], ["--runtime", true], ["--network", true], ["--ip", true], ["--hostname", true], ["--dns", true], ["--restart", true],
+  ["--cap-drop", true], ["--security-opt", true], ["--ipc", true], ["--cgroupns", true], ["--user", true], ["--pids-limit", true],
+  ["--memory", true], ["--memory-swap", true], ["--oom-score-adj", true], ["--cpus", true], ["--tmpfs", true], ["--mount", true],
+  ["--log-driver", true], ["--sysctl", true], ["-e", true], ["--label", true],
+]);
+const MIRROR_REPEATABLE = new Set(["--dns", "--mount", "--sysctl", "-e"]);
+/** Flags that may be absent (everything else must appear exactly once, or as listed for the repeatable ones). */
+const MIRROR_OPTIONAL = new Set(["--dns", "--oom-score-adj", "--sysctl", "-e", "--label"]);
+
+/**
+ * Everything wrong with a mirror's `docker run` argument list ([] = it is
+ * hardened as C7 says). An ALLOWLIST, like containerArgsProblems for jobs:
+ * exactly the flags above, each single-value flag exactly once with its
+ * exact value, the two mounts exactly this mirror's volume and read-only
+ * config, its pinned image, its own command. `--label sdrr.spec=<hash>`
+ * (the agent's spec label, packages/agent/src/mirrors.ts) is the one
+ * optional extra, so the check also fits the args the agent finally runs.
+ */
+export function mirrorArgsProblems(args: readonly string[], m: MirrorSpec, o: MirrorRunOptions): string[] {
+  const p: string[] = [];
+  if (args[0] !== "run") return ["not a `docker run` argument list"];
+  const seen = new Map<string, string[]>();
+  let i = 1;
+  for (; i < args.length; i++) {
+    const a = args[i]!;
+    if (!a.startsWith("-")) break; // the image
+    const takesValue = MIRROR_FLAGS.get(a);
+    if (takesValue === undefined) { p.push(`flag ${a} is not allowed for a mirror (unknown flags are refused)`); continue; }
+    if (!takesValue) { seen.set(a, [...(seen.get(a) ?? []), ""]); continue; }
+    const v = args[i + 1];
+    if (v === undefined || v.startsWith("-") && a !== "--oom-score-adj") { p.push(`${a} needs a value, got ${v === undefined ? "nothing" : JSON.stringify(v)}`); continue; }
+    seen.set(a, [...(seen.get(a) ?? []), v]);
+    i++;
+  }
+  for (const [f] of MIRROR_FLAGS) {
+    const n = seen.get(f)?.length ?? 0;
+    if (MIRROR_REPEATABLE.has(f)) continue;
+    if (n > 1) p.push(`${f} given ${n} times (at most once)`);
+    else if (n === 0 && !MIRROR_OPTIONAL.has(f)) p.push(`missing ${f}`);
+  }
+  const one = (f: string, ok: (v: string) => boolean, what = f) => {
+    const vs = seen.get(f) ?? [];
+    if (vs.length === 1 && !ok(vs[0]!)) p.push(`${what}: bad value ${JSON.stringify(vs[0])}`);
+  };
+  one("--name", (v) => v === containerName(m));
+  one("--runtime", (v) => (SANDBOX_RUNTIMES as readonly string[]).includes(v), "--runtime (a rack sandbox runtime, never runc)");
+  one("--network", (v) => v === NETWORK.serviceBridge);
+  one("--ip", (v) => v === m.ip);
+  one("--hostname", (v) => v === containerName(m));
+  one("--restart", (v) => v === "no", "--restart (Docker must never start a mirror before the agent's preflight)");
+  one("--cap-drop", (v) => v === "ALL");
+  one("--security-opt", (v) => v === "no-new-privileges");
+  one("--ipc", (v) => v === "private");
+  one("--cgroupns", (v) => v === "private");
+  one("--user", (v) => /^(\d+):(\d+)$/.test(v) && v === m.user && !v.split(":").some((x) => Number(x) === 0));
+  one("--pids-limit", (v) => v === "256");
+  one("--memory", (v) => v === m.memory && /^\d+[mg]$/.test(v));
+  one("--memory-swap", (v) => v === seen.get("--memory")?.[0], "--memory-swap (must equal --memory: no swap)");
+  one("--cpus", (v) => /^\d+(\.\d+)?$/.test(v));
+  one("--tmpfs", (v) => v === "/tmp:rw,noexec,nosuid,nodev,size=64m");
+  one("--log-driver", (v) => v === "none");
+  one("--label", (v) => /^sdrr\.spec=[0-9a-f]{64}$/.test(v), "--label (only the agent's sdrr.spec label)");
+  // Only the DNS cache gets an OOM score, and exactly DNS_OOM_SCORE_ADJ (a mirror must never outrank the agent).
+  const oom = seen.get("--oom-score-adj") ?? [];
+  if (m.name === "dns" ? oom.length !== 1 || oom[0] !== String(DNS_OOM_SCORE_ADJ) : oom.length) p.push(`--oom-score-adj: only the DNS cache, exactly ${DNS_OOM_SCORE_ADJ}; got ${JSON.stringify(oom)}`);
+  // Resolvers: none for the DNS cache, exactly the pinned ones in order for the rest.
+  const dns = seen.get("--dns") ?? [];
+  const wantDns = m.name === "dns" ? [] : [...NETWORK.upstreamResolvers];
+  if (dns.join(",") !== wantDns.join(",")) p.push(`--dns must be ${JSON.stringify(wantDns)}, got ${JSON.stringify(dns)}`);
+  // Mounts: exactly its own data volume and its read-only config. Nothing else (no host path, no socket).
+  const mounts = [...(seen.get("--mount") ?? [])].sort();
+  const wantMounts = [`type=volume,src=${volumeName(m)},dst=${m.dataPath}`, `type=bind,src=${o.configHostPath},dst=${m.configPath},readonly`].sort();
+  if (mounts.join("\n") !== wantMounts.join("\n")) p.push(`mounts must be exactly ${JSON.stringify(wantMounts)}, got ${JSON.stringify(mounts)}`);
+  // Sysctls: exactly the catalog's, each one in MIRROR_SYSCTLS.
+  const sysctls = seen.get("--sysctl") ?? [];
+  for (const s of sysctls) {
+    const [k = "", v] = s.split("=", 2);
+    if (MIRROR_SYSCTLS[k] === undefined || MIRROR_SYSCTLS[k] !== v || m.sysctls[k] !== v) p.push(`--sysctl ${s} is not allowed`);
+  }
+  if (sysctls.length !== Object.keys(m.sysctls).length) p.push(`--sysctl: expected exactly ${JSON.stringify(m.sysctls)}`);
+  // Env: only the mirror software's own settings (never LD_PRELOAD,
+  // NODE_OPTIONS, a proxy, a secret), and exactly the catalog's (never by name only).
+  for (const e of seen.get("-e") ?? []) {
+    const k = e.includes("=") ? e.slice(0, e.indexOf("=")) : e;
+    if (!MIRROR_ENV_KEY.test(k) || (k === "HOME" && e !== "HOME=/tmp") || /[\r\n\0]/.test(e)) p.push(`env ${k} is not a mirror setting`);
+  }
+  const env = [...(seen.get("-e") ?? [])].sort();
+  const wantEnv = Object.entries(m.env).map(([k, v]) => `${k}=${v}`).sort();
+  if (env.join("\n") !== wantEnv.join("\n")) p.push(`env must be exactly ${JSON.stringify(wantEnv)}, got ${JSON.stringify(env)}`);
+  // The image by pinned digest, then exactly its own command.
+  if (i >= args.length) return [...p, "no image"];
+  if (!/@sha256:[0-9a-f]{64}$/.test(args[i]!) || args[i] !== mirrorImage(m)) p.push(`image ${args[i]} is not ${m.name}'s pinned image`);
+  const cmd = args.slice(i + 1);
+  if (cmd.join("\0") !== commandFor(m).join("\0")) p.push(`command ${JSON.stringify(cmd)} is not ${m.name}'s own`);
+  return p;
 }
 
 /** Per-mirror command line (after the image). Keeps each process on its generated config. */

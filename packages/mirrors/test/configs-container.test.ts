@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DNS_OOM_SCORE_ADJ } from "../src/container.ts";
+import { DOCKER_RUNTIME_NAME, specProblems } from "../../isolation/src/index.ts";
 import { BLOCKED_IPV4, NETWORK } from "@sdrr/shared";
 import {
   DEFAULT_NETWORK, ORG_NPM_SCOPE, PRIVATE_V6, SANDBOX_RUNTIMES, aptCacherNgConfig, cacheMirrorConfig, containerName,
-  dockerArgs, mirrorCatalog, mirrorRunArgs, proxpiEnv, purgePlan, renderConfig, runPurge, unboundConfig,
+  dockerArgs, mirrorArgsProblems, mirrorCatalog, mirrorEndpoints, mirrorRunArgs, proxpiEnv, purgePlan, renderConfig, runPurge, unboundConfig,
   verdaccioConfig, volumeName, type MirrorRunOptions, type MirrorSpec,
 } from "../src/index.ts";
 
@@ -102,7 +103,8 @@ test("container args: hardened per C7", () => {
   assert.ok(a.includes(`ghcr.io/saturday-drive/sdrr-verdaccio@${npm.image.digest}`));
   assert.deepEqual(a.flatMap((x, i) => (x === "--dns" ? [a[i + 1]] : [])), RESOLVERS, "resolves only through the pinned public resolvers");
   // Never: published ports, privileged, host namespaces, docker socket, devices, caps.
-  for (const bad of ["-p", "--publish", "--privileged", "--cap-add", "--device", "--pid", "--ipc", "--userns"]) assert.ok(!a.includes(bad), bad);
+  for (const bad of ["-p", "--publish", "--privileged", "--cap-add", "--device", "--pid", "--userns", "--log-opt"]) assert.ok(!a.includes(bad), bad);
+  assert.ok(has("--ipc", "private") && has("--cgroupns", "private") && has("--log-driver", "none") && has("--restart", "no"));
   assert.ok(!a.some((x) => /docker\.sock|=host\b/.test(x)));
   assert.equal(containerName(npm), "sdrr-mirror-npm");
 });
@@ -155,6 +157,99 @@ test("container args: every mirror but the DNS cache resolves only through the p
   }
   // The DNS cache itself doesn't need any.
   assert.doesNotThrow(() => mirrorRunArgs(published(byName().dns!), opts({ resolvers: undefined as unknown as string[] })));
+});
+
+// Issue #40 S5: an allowlist for mirror args, run before every start.
+test("S5: mirrorArgsProblems accepts exactly what mirrorRunArgs builds, for every mirror (and with the agent's spec label)", () => {
+  for (const m of mirrorCatalog().map(published)) {
+    const o = opts({ configHostPath: `/var/lib/sdrr/mirrors/${m.name}/conf` });
+    const a = mirrorRunArgs(m, o);
+    assert.deepEqual(mirrorArgsProblems(a, m, o), [], m.name);
+    // What the agent's startMirror finally runs (packages/agent/src/mirrors.ts): the spec label after `run -d`.
+    const labelled = ["run", "-d", "--label", `sdrr.spec=${"a".repeat(64)}`, ...a.slice(2)];
+    assert.deepEqual(mirrorArgsProblems(labelled, m, o), [], `${m.name} labelled`);
+    // Hardening that every mirror has (C7), and no boot-time restart.
+    for (const [f, v] of [["--ipc", "private"], ["--cgroupns", "private"], ["--log-driver", "none"], ["--restart", "no"]] as const) {
+      assert.equal(a[a.indexOf(f) + 1], v, `${m.name} ${f}`);
+    }
+    assert.ok(!a.includes("unless-stopped") && !a.includes("always") && !a.some((x) => x.startsWith("on-failure")), `${m.name}: Docker never starts it at boot`);
+  }
+});
+
+test("S5: mirrorArgsProblems refuses every weaker or foreign argument (negative cases)", () => {
+  const npm = published(byName().npm!);
+  const dns = published(byName().dns!);
+  const o = opts({ configHostPath: "/var/lib/sdrr/mirrors/npm/conf" });
+  const good = mirrorRunArgs(npm, o);
+  const img = good.findIndex((x) => x.includes("@sha256:"));
+  const set = (f: string, v: string) => good.map((x, i) => (good[i - 1] === f ? v : x));
+  const drop = (f: string, n = 2) => { const i = good.indexOf(f); return [...good.slice(0, i), ...good.slice(i + n)]; };
+  const insert = (...xs: string[]) => [...good.slice(0, 2), ...xs, ...good.slice(2)];
+  const cases: Array<[string, string[], RegExp]> = [
+    ["--privileged", insert("--privileged"), /--privileged is not allowed/],
+    ["restart at boot", set("--restart", "unless-stopped"), /--restart .*bad value "unless-stopped"/],
+    ["restart always", set("--restart", "always"), /--restart/],
+    ["no --ipc", drop("--ipc"), /missing --ipc/],
+    ["host ipc", set("--ipc", "host"), /--ipc: bad value "host"/],
+    ["host cgroupns", set("--cgroupns", "host"), /--cgroupns: bad value "host"/],
+    ["json logs", set("--log-driver", "json-file"), /--log-driver: bad value/],
+    ["log opts back", insert("--log-opt", "max-size=10m"), /--log-opt is not allowed/],
+    ["no --read-only", drop("--read-only", 1), /missing --read-only/],
+    ["caps kept", set("--cap-drop", "NET_RAW"), /--cap-drop: bad value/],
+    ["seccomp off", set("--security-opt", "seccomp=unconfined"), /--security-opt: bad value/],
+    ["runc", set("--runtime", "runc"), /never runc/],
+    ["bench-only runtime", set("--runtime", "runsc-tuned"), /never runc/],
+    ["host network", set("--network", "host"), /--network: bad value/],
+    ["another address", set("--ip", "10.213.21.99"), /--ip: bad value/],
+    ["root", set("--user", "0:0"), /--user: bad value/],
+    ["no pids limit", drop("--pids-limit"), /missing --pids-limit/],
+    ["swap", set("--memory-swap", "4g"), /memory-swap/],
+    ["tmpfs exec", set("--tmpfs", "/tmp:rw,size=64m"), /--tmpfs: bad value/],
+    ["host mount", insert("--mount", "type=bind,src=/,dst=/host"), /mounts must be exactly/],
+    ["docker socket", insert("-v", "/run/sdrr/docker.sock:/var/run/docker.sock"), /-v is not allowed/],
+    ["writable config", good.map((x) => x.replace(/,readonly$/, "")), /mounts must be exactly/],
+    ["published port", insert("-p", "4873:4873"), /-p is not allowed/],
+    ["a resolver of its own", insert("--dns", "192.168.1.1"), /--dns must be/],
+    ["an OOM score for a package mirror", insert("--oom-score-adj", "-1000"), /--oom-score-adj: only the DNS cache/],
+    ["a foreign label", insert("--label", "x=y"), /--label .*bad value/],
+    ["two spec labels", insert("--label", `sdrr.spec=${"a".repeat(64)}`, "--label", `sdrr.spec=${"b".repeat(64)}`), /--label given 2 times/],
+    ["a sysctl", insert("--sysctl", "net.ipv4.ip_forward=1"), /--sysctl net\.ipv4\.ip_forward=1 is not allowed/],
+    ["extra env", insert("-e", "NODE_OPTIONS=--inspect"), /env must be exactly/],
+    ["env by name", insert("-e", "GITHUB_TOKEN"), /env must be exactly/],
+    ["unpinned image", good.map((x, i) => (i === img ? "verdaccio/verdaccio:latest" : x)), /pinned image/],
+    ["another image", good.map((x, i) => (i === img ? `evil/image@sha256:${"0".repeat(64)}` : x)), /pinned image/],
+    ["another command", [...good, "--listen", "0.0.0.0:22"], /command .* is not npm's own/],
+    ["--flag=value spelling", good.map((x, i) => (x === "--ipc" ? "--ipc=private" : good[i - 1] === "--ipc" ? "--cgroupns" : x)), /--ipc=private is not allowed/],
+  ];
+  for (const [what, args, want] of cases) {
+    const p = mirrorArgsProblems(args, npm, o);
+    assert.ok(p.some((x) => want.test(x)), `${what}: ${JSON.stringify(p)}`);
+  }
+  // The DNS cache: its OOM score is required and exact; no resolver; its sysctl is the only one allowed.
+  const od = opts({ configHostPath: "/var/lib/sdrr/mirrors/dns/unbound.conf" });
+  const d = mirrorRunArgs(dns, od);
+  assert.deepEqual(mirrorArgsProblems(d, dns, od), []);
+  const di = d.indexOf("--oom-score-adj");
+  assert.ok(mirrorArgsProblems([...d.slice(0, di), ...d.slice(di + 2)], dns, od).some((x) => /only the DNS cache, exactly -500/.test(x)));
+  assert.ok(mirrorArgsProblems(d.map((x, i) => (i === di + 1 ? "-1000" : x)), dns, od).some((x) => /exactly -500/.test(x)));
+  assert.ok(mirrorArgsProblems(d.map((x) => (x === "net.ipv4.ip_unprivileged_port_start=53" ? "net.ipv4.ip_unprivileged_port_start=0" : x)), dns, od).some((x) => /--sysctl .* is not allowed/.test(x)));
+  // mirrorRunArgs itself refuses to hand out args the checker refuses (a catalog entry with a foreign sysctl).
+  assert.throws(() => mirrorRunArgs({ ...npm, sysctls: { "kernel.shm_rmid_forced": "1" } }, o), /refusing weaker container args: .*--sysctl/);
+  assert.throws(() => mirrorRunArgs({ ...npm, env: { ...npm.env, LD_PRELOAD: "/tmp/x.so" } }, o), /refusing weaker container args/);
+});
+
+test("S5: SANDBOX_RUNTIMES are exactly the runtimes the rack engine registers (no bench-only names)", () => {
+  assert.deepEqual([...SANDBOX_RUNTIMES].sort(), [...new Set(Object.values(DOCKER_RUNTIME_NAME))].sort());
+  for (const bench of ["runsc-tuned", "kata-fc", "runc"]) assert.ok(!(SANDBOX_RUNTIMES as readonly string[]).includes(bench), bench);
+});
+
+test("S5: the cache mirror's *.blob.core.windows.net upstream passes the ruleset's upstream check (both sides agree)", () => {
+  // What config/publish-rack.ts would write for the catalog's mirrors, every one enabled.
+  const mirrors = mirrorEndpoints().map((e) => ({ name: e.name, ip: e.ip, ports: e.ports, upstreams: [...new Set(e.upstreams.map((u) => u.host))], enabled: true }));
+  assert.ok(mirrors.find((m) => m.name === "cache")!.upstreams.includes("*.blob.core.windows.net"));
+  const spec = { jobSubnet: DEFAULT_NETWORK.jobSubnet, svcSubnet: DEFAULT_NETWORK.serviceSubnet, dnsCacheIp: DEFAULT_NETWORK.ips.dns, mirrors,
+    resolvers: [...NETWORK.upstreamResolvers], wan4: [], dropForeignForward: true };
+  assert.deepEqual(specProblems(spec), []);
 });
 
 test("container args: DNS gets the namespaced port sysctl and its own command", () => {

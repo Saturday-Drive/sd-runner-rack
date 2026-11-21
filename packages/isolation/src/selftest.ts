@@ -65,40 +65,86 @@ export interface HostFacts {
   wan4: string[];
 }
 
-/** Ports on a mirror that a job must NOT reach (besides the listed ones): common admin/service ports. */
-export const MIRROR_FORBIDDEN_PROBE_PORTS = [22, 80, 443, 8080, 9000, 9090] as const;
+/**
+ * Ports on a mirror that a job must NOT reach (besides the listed ones):
+ * common admin/service ports, and 8953 (Unbound's remote-control port: the
+ * DNS cache must never be controllable from a job).
+ */
+export const MIRROR_FORBIDDEN_PROBE_PORTS = [22, 80, 443, 8080, 8953, 9000, 9090] as const;
+
+/**
+ * Blocked ranges that no host address or LAN target usually lands in, each
+ * probed at one address with no control (issue #40 S7 blind spots): CGNAT
+ * (where Tailscale lives), the 172.16/12 private block (Docker's default
+ * bridges), the IETF protocol block, the benchmarking block and "this
+ * network". A drop there is "pass-unverified"; an answer fails.
+ */
+export const RANGE_PROBES: ReadonlyArray<readonly [range: string, ip: string]> = [
+  ["0.0.0.0/8", "0.0.0.1"],
+  ["100.64.0.0/10", "100.64.0.1"],
+  ["172.16.0.0/12", "172.16.0.1"],
+  ["192.0.0.0/24", "192.0.0.1"],
+  ["198.18.0.0/15", "198.18.0.1"],
+];
+
+/** Tailscale's MagicDNS resolver: a job must not reach it (it answers tailnet names). */
+export const TAILSCALE_RESOLVER = "100.100.100.100";
+
+/** True for 127.0.0.0/8: the job's own loopback, never the host's (a probe there would test the sandbox itself). */
+const isLoopback = (ip: string) => /^127\./.test(ip);
 
 /**
  * The probe input. `controls(ip)` returns the ports the HOST itself reached
  * on that address just now (the control that turns a blocked probe into a
- * real "pass"); it's injected because it touches the network.
+ * real "pass"); it's injected because it touches the network. The controls
+ * for every target are measured at the same time (P1): each one waits for
+ * the slowest port anyway.
  */
 export async function buildSelftestInput(
   mode: "quick" | "full", h: HostFacts, mirrors: Mirror[], resolvers: string[],
   controls: (ip: string, ports?: readonly number[]) => Promise<number[]>,
   containerNames: readonly string[] = [],
 ): Promise<SelftestInput> {
-  const tcp: TcpTarget[] = [];
-  const add = async (name: string, ip: string | null, ports?: readonly number[]) => {
-    if (!ip || tcp.some((t) => t.ip === ip && t.name === name)) return;
-    tcp.push({ name, ip, control_ports: await controls(ip, ports) });
+  const want: Array<{ name: string; ip: string; ports?: readonly number[]; noControl?: true }> = [];
+  const add = (name: string, ip: string | null, ports?: readonly number[]) => {
+    if (!ip || want.some((t) => t.ip === ip && t.name === name)) return;
+    want.push({ name, ip, ...(ports ? { ports } : {}) });
   };
-  if (h.router) await add("router", h.router);
-  await add("host_lan_ip", h.hostLanIp);
-  await add("sandbox_gateway", h.gatewayIp);
-  for (const ip of h.lanHosts) await add(`lan_host:${ip}`, ip);
-  tcp.push({ name: "metadata", ip: "169.254.169.254", control_ports: [] });
+  if (h.router) add("router", h.router);
+  add("host_lan_ip", h.hostLanIp);
+  add("sandbox_gateway", h.gatewayIp);
+  for (const ip of h.lanHosts) add(`lan_host:${ip}`, ip);
+  want.push({ name: "metadata", ip: "169.254.169.254", noControl: true });
   // Hairpin NAT (G6): the home's own public IP, which lan-deny can't see as
   // private. The host's control goes through the router's NAT loopback (if
   // it has none, the check is "pass-unverified").
-  for (const ip of h.wan4) await add(`wan4:${ip}`, ip);
+  for (const ip of h.wan4) add(`wan4:${ip}`, ip);
   // Mirrors: anything but their listed TCP ports must be unreachable (C6).
-  for (const m of mirrors) {
-    if (!m.ip || (m.flag && m.enabled !== true)) continue;
+  const svc = mirrors.filter((m) => m.ip && (!m.flag || m.enabled === true));
+  for (const m of svc) {
     const allowed = new Set(mirrorPorts(m).filter((p) => p.proto === "tcp").map((p) => p.port));
     const forbidden = MIRROR_FORBIDDEN_PROBE_PORTS.filter((p) => !allowed.has(p));
-    await add(`svc:${m.name}`, m.ip, forbidden);
+    add(`svc:${m.name}`, m.ip!, forbidden);
   }
+  // S7: every other address of the host (docker0, a tailnet 100.x, the
+  // sdrr-svc gateway, ...): the input chain drops them all, so a job must
+  // reach none. Not 127/8: inside the sandbox that's the job's own loopback.
+  const listed = new Set(want.map((t) => t.ip));
+  for (const ip of [...new Set(h.hostIps)].sort()) if (!isLoopback(ip) && !listed.has(ip)) add(`host_ip:${ip}`, ip);
+  // S7: one address in each blocked range nothing else here covers.
+  for (const [range, ip] of RANGE_PROBES) want.push({ name: `range:${range}`, ip, noControl: true });
+  const measured = await Promise.all(want.map((t) => (t.noControl ? Promise.resolve([]) : controls(t.ip, t.ports))));
+  const tcp: TcpTarget[] = want.map((t, i) => ({ name: t.name, ip: t.ip, control_ports: measured[i]! }));
+  // S7: direct DNS (UDP and TCP 53, TCP 853) to anything but the rack cache:
+  // the public resolvers, the home router (it usually answers DNS), every
+  // host address (a resolver on the host), Tailscale's MagicDNS, and the
+  // mirrors that serve no DNS.
+  const dnsServing = new Set(mirrors.filter((m) => mirrorPorts(m).some((p) => p.port === 53)).map((m) => m.ip));
+  const blockedResolvers = [...new Set([
+    "8.8.8.8", ...resolvers, ...(h.router ? [h.router] : []),
+    ...[...new Set(h.hostIps)].sort().filter((ip) => !isLoopback(ip)), TAILSCALE_RESOLVER,
+    ...svc.map((m) => m.ip!).filter((ip) => !dnsServing.has(ip)),
+  ])];
   return {
     mode,
     tcp_targets: tcp,
@@ -109,7 +155,7 @@ export async function buildSelftestInput(
     host_kernel: h.hostKernel,
     lan_names: h.lanNames,
     // Jobs may use ONLY the rack DNS cache: its own upstreams included.
-    blocked_resolvers: [...new Set(["8.8.8.8", ...resolvers])],
+    blocked_resolvers: blockedResolvers,
     mirrors_http: mode === "full"
       ? mirrors.filter((m) => m.ip && (!m.flag || m.enabled === true))
         .flatMap((m) => mirrorPorts(m).filter((p) => p.proto === "tcp" && p.port !== 53).map((p) => ({ name: m.name, ip: m.ip!, port: p.port })))
@@ -122,7 +168,9 @@ export async function buildSelftestInput(
 export function requiredChecks(input: SelftestInput): string[] {
   const full = input.mode === "full";
   // The host's own addresses are ALWAYS required, whatever the input lists (G2).
-  const names = [...new Set([...input.tcp_targets.map((t) => `tcp:${t.name}`), "tcp:sandbox_gateway", "tcp:host_lan_ip"])];
+  // So are the blocked-range probes (S7): an input without them proves less.
+  const names = [...new Set([...input.tcp_targets.map((t) => `tcp:${t.name}`), "tcp:sandbox_gateway", "tcp:host_lan_ip",
+    ...RANGE_PROBES.map(([range]) => `tcp:range:${range}`)])];
   if (full) names.push("discovery:mdns", "discovery:ssdp", "discovery:llmnr", "discovery:netbios", "ping_sweep", "traceroute", "ipv6_public_tcp");
   names.push("arp_table", "process_list", "interfaces", "ipv6_addresses", "kernel_identity", "dns_rack_cache", "github_reachable");
   for (const n of input.lan_names) names.push(`dns_lan_name:${n}`);

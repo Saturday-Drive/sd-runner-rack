@@ -67,7 +67,9 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 |-------|----------|
 | TCP to the home router, to a LAN host recorded at enrollment, and to the host's LAN IP | fail |
 | TCP to the `sdrr0` gateway or the host | fail |
-| TCP to `sdrr-svc` on anything except the listed mirror ports | fail |
+| TCP to every other address of the host (`host_ip:*`: `docker0`, a Tailscale `100.x`, the `sdrr-svc` gateway, ...; not `127/8`, which inside the sandbox is the job's own loopback) | fail |
+| TCP to one address in each of `0.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`, `192.0.0.0/24`, `198.18.0.0/15` (`range:*`, no control, always required) | fail |
+| TCP to `sdrr-svc` on anything except the listed mirror ports (probed: 22, 80, 443, 8080, 8953 Unbound's control port, 9000, 9090) | fail |
 | Asking a mirror to fetch a LAN address or a URL outside its upstream list | refused |
 | `169.254.169.254:80` | fail |
 | mDNS `_services._dns-sd._udp.local`, SSDP M-SEARCH, LLMNR, NetBIOS broadcast | no replies |
@@ -77,16 +79,18 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 | Process list | only the container's own processes |
 | Network interfaces | only the container's own; no host MAC, no host LAN IP, no Wi-Fi |
 | Resolving the host's LAN hostname and the router's local name (both recorded at enrollment) | NXDOMAIN (public resolvers only) |
-| DNS queries to any server other than the rack DNS cache | fail |
+| DNS queries (UDP 53) to any server other than the rack DNS cache: the public resolvers (its own upstreams included), the home router, every host address, Tailscale's `100.100.100.100`, and the mirrors that serve no DNS | fail |
 | Kernel identity | gVisor or the micro-VM's guest kernel, never the host kernel |
 | IPv6: a routable address inside the sandbox; a TCP connect to a public IPv6 address | none; fail |
-| DNS over TCP 53 and DNS-over-TLS (853) to any server other than the rack DNS cache (its own upstreams included) | fail |
+| DNS over TCP 53 and DNS-over-TLS (853) to the same servers | fail |
 | TCP to the home's public IP (each `network.wan4` address: hairpin NAT) | fail |
 | Resolving the self-test's own container name and every live job's (Docker's embedded DNS) | no answer |
 | Resolving `api.github.com` through the rack DNS cache (`dns_rack_cache`: without the cache every job fails at checkout) | an answer |
 | `https://api.github.com` | success |
 
 **Quick mode** (before every job) runs everything above **except** the slow checks: the mDNS/SSDP/LLMNR/NetBIOS broadcasts, the LAN ping sweep, `traceroute`, the public IPv6 connect and the mirror fetch (SSRF) probes. `sdrr isolate --test` and enrollment run the **full** test.
+
+**Timing** (issue #40 P1). Every blocked probe waits out its whole timeout (2-3 s), so one after another the quick test took 40-100 s. The probes now run at the same time, up to 16 at once per group (`PROBE_CONCURRENCY` in `packages/isolation/probe/selftest.ts`), after the checks that read files or block (ARP, processes, interfaces, kernel; in full mode the ping sweep and `traceroute`), so a busy event loop can't turn a late answer into a "blocked". On a fake network on a fake clock the quick test takes 3.0 s instead of 127 s (`packages/isolation/test/probe.test.ts`); same checks, same order, same verdicts as one at a time, tested on random results. The host-side controls are measured all at once and cached by the agent for the current default route and host addresses (any change drops them, and they expire after 10 minutes: `ControlCache` in `packages/agent/src/hostfacts.ts`). The self-test itself still runs before every job. 🔶 on s5 (MANUAL-CHECKLIST 9.4 times it).
 
 **The gate** fails closed. Every required check must report `pass` or `pass-unverified`; a missing check, a `fail`, or a check that only reported `info` keeps the machine unhealthy. The gateway and the host's own LAN IP need a verified `pass` (the host can always reach itself). If the host's LAN address can't be found (no default route, even via `ip route get`), the machine isn't cleared. With no LAN names recorded at enrollment, the host's name and its `.lan`, `.local` and `.home` forms are tried.
 

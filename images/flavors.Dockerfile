@@ -1,6 +1,6 @@
 # sd-runner-rack image flavors (docs/CACHING.md "Toolchains baked into images").
 #
-# One file, four build targets, all on GitHub's official runner image:
+# One file, five flavor targets (plus helper stages), all on GitHub's official runner image:
 #   base   (default, no label)  git, curl, jq, build-essential, Python 3, Node 24 LTS,
 #                               GitHub CLI; a read-only tool cache with Node 24
 #   node   (label img-node)     base + Node 22 (also in the tool cache), Corepack
@@ -11,18 +11,30 @@
 #                               previous, minimum and the golden E2E matrix's
 #                               pinned versions, with the test library and a
 #                               pre-installed test database each
+#   wp-e2e (label img-wp-e2e)   wp + Cypress, Chrome for Testing, the browser E2E
+#                               toolkit and the baked WordPress.org plugins
+#                               (Ninja Forms core, MailPoet); 8 GB RAM class only
 # Build:  docker build -f images/flavors.Dockerfile --target <flavor> -t sdrr/<flavor> images
 #
 # What every flavor guarantees (images/flavors.json is the machine-readable
 # version, and images/test/flavors.test.ts checks this file against it):
-#   - The job runs as uid/gid 61000, never a possible host account (CLAUDE.md).
+#   - Never a possible host account (CLAUDE.md): the image's `runner` user and
+#     its files are uid/gid 61000 (JOB_USER); the agent starts the runner with
+#     `--user 61001:61001` (RUNNER_USER, packages/isolation/src/container.ts).
 #   - No sudo and no setuid/setgid binaries. The upstream image gives `runner`
 #     passwordless sudo; jobs here have no way to become root, and run with
 #     --security-opt no-new-privileges anyway (SANDBOX.md).
 #   - No Docker tooling: v1 jobs can't use Docker (NETWORK-ISOLATION "Known gaps").
-#   - Works with a read-only root. The agent mounts a fresh scratch volume on
-#     each writable path: /home/runner/_work, /home/runner/_diag,
-#     /home/runner/_cfg and /tmp. HOME is /tmp/home.
+#   - Works with a read-only root. The agent mounts a fresh scratch directory
+#     on each writable path: /home/runner/_work, /home/runner/_diag and /tmp
+#     (SCRATCH_MOUNTS in packages/isolation/src/container.ts), and sets HOME
+#     to /home/runner/_work/_home, TMPDIR to /tmp and the runner's tool cache
+#     variable to /home/runner/_work/_tool (FIXED_ENV there). The ENV values
+#     below (HOME in /tmp/home, the read-only tool cache) are what a plain
+#     `docker run` of the image gets. The /home/runner/_cfg mount point and
+#     its links (base stage) are not mounted by container.ts: the agent
+#     passes the JIT config as --jitconfig inside the container (RUNNER_CMD
+#     in packages/agent/src/job.ts).
 #   - The runner can't replace itself: its files are root-owned and not
 #     writable by the job, always (no build switch turns this off).
 #   - Every download is pinned and verified before use: base images by digest,

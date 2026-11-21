@@ -40,6 +40,18 @@
  * it. The verifier below refuses any accept/jump/goto/return in the filter
  * chains, exactly like the bench's (reviewed) verifier.
  *
+ * Port-based exceptions need a readable L4 header (issue #40 S4): when a
+ * packet is too short for `th dport` / `th sport` to be read, nft doesn't
+ * match that rule at all, and the packet would fall through to
+ * `policy accept`. Only a raw socket (root inside a micro-VM guest) can
+ * send one. So every port-based exception is preceded by ADDRESS-ONLY
+ * drops, which need no L4 header:
+ *   - to/from a blocked address that is not a service address (svc_ips:
+ *     the DNS cache and the active mirrors): dropped, header or not;
+ *   - to/from a service address, any protocol but TCP/UDP: dropped.
+ * What's left for a short packet is a TCP/UDP packet to or from a listed
+ * service address, which that service's own kernel discards as malformed.
+ *
  * Limits, stated honestly:
  *   - Mirrors may reach any PUBLIC address on their ports; "only their fixed
  *     upstream hosts" (C3, C4) is enforced by each mirror's own config
@@ -56,7 +68,7 @@ export const NFT_TABLE = NETWORK.nftTable;
 export const JOB_BRIDGE = NETWORK.jobBridge;
 export const SVC_BRIDGE = NETWORK.serviceBridge;
 /** Table comment; bump when the rule shapes change, so an old table is never mistaken for the current one. */
-export const NFT_MARKER = "sdrr v1";
+export const NFT_MARKER = "sdrr v2";
 
 export type Proto = "tcp" | "udp";
 export interface ServicePort { proto: Proto; port: number }
@@ -158,6 +170,15 @@ export function serviceElements(spec: RulesetSpec): string[] {
   return [...out].sort();
 }
 
+/**
+ * The service ADDRESSES (no ports) behind svc_allow: the DNS cache plus every
+ * active mirror. The address-only drops (S4) use this set, so it holds
+ * exactly the addresses svc_allow names, never more.
+ */
+export function serviceIps(spec: RulesetSpec): string[] {
+  return [...new Set(serviceElements(spec).map((e) => e.split(" . ")[0]!))].sort();
+}
+
 export function dnsElements(spec: RulesetSpec): string[] {
   return [`${spec.dnsCacheIp} . tcp . 53`, `${spec.dnsCacheIp} . udp . 53`];
 }
@@ -188,8 +209,12 @@ export function specProblems(spec: RulesetSpec): string[] {
     }
     if (!m.upstreams.length) p.push(`mirror ${m.name}: no upstreams (C3 needs a fixed list)`);
     for (const u of m.upstreams) {
-      if (!/^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$/.test(u) && !(isIpv4(u) && !isBlockedAddress(u))) {
-        p.push(`mirror ${m.name}: upstream ${JSON.stringify(u)} must be a public host name or public IP (C3, C4)`);
+      // A host name, or a "*." suffix pattern with at least two labels after
+      // it (the cache mirror's "*.blob.core.windows.net": Azure storage
+      // account names vary, and the mirror's own code checks the suffix).
+      // Never a bare "*", "*.com", or a "*" anywhere else.
+      if (!/^(\*\.)?(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$/.test(u) && !(isIpv4(u) && !isBlockedAddress(u))) {
+        p.push(`mirror ${m.name}: upstream ${JSON.stringify(u)} must be a public host name, a *.suffix of one, or a public IP (C3, C4)`);
       }
     }
   }
@@ -220,9 +245,15 @@ export const CHAIN_LINES = {
     `iifname ${J} oifname ${J} counter drop`,
     `iifname ${J} meta nfproto ipv6 counter drop`,
     `oifname ${J} meta nfproto ipv6 counter drop`,
+    // Address-only first (S4): these hold even when th dport can't be read.
+    `iifname ${J} ip daddr @blocked4 ip daddr != @svc_ips counter drop`,
+    `iifname ${J} ip daddr @svc_ips meta l4proto != { tcp, udp } counter drop`,
     `iifname ${J} ip daddr @blocked4 ip daddr . meta l4proto . th dport != @svc_allow counter drop`,
     `iifname ${J} meta l4proto { tcp, udp } th dport { 53, 853 } ip daddr . meta l4proto . th dport != @svc_dns counter drop`,
     `iifname ${J} ip daddr @wan4 counter drop`,
+    // The way back, the same: address-only before the port-based exception (S4).
+    `oifname ${J} ip saddr @blocked4 ip saddr != @svc_ips counter drop`,
+    `oifname ${J} ip saddr @svc_ips meta l4proto != { tcp, udp } counter drop`,
     `oifname ${J} ip saddr @blocked4 ip saddr . meta l4proto . th sport != @svc_allow counter drop`,
     // mirrors
     `iifname ${S} oifname ${J} ct state != { established, related } counter drop`,
@@ -271,7 +302,7 @@ export function chainLines(spec: RulesetSpec, name: ChainName): readonly string[
 
 /** Every block `inet sdrr` holds: its sets and chains, nothing else. */
 export const INET_MEMBERS: readonly string[] = [
-  "set blocked4", "set resolvers4", "set svc_allow", "set svc_dns", "set wan4",
+  "set blocked4", "set resolvers4", "set svc_allow", "set svc_dns", "set svc_ips", "set wan4",
   "chain forward", "chain input", "chain postrouting",
 ];
 
@@ -327,6 +358,7 @@ export function generateInet(spec: RulesetSpec): string {
     setBlock("resolvers4", "ipv4_addr", false, spec.resolvers),
     setBlock("svc_allow", "ipv4_addr . inet_proto . inet_service", false, serviceElements(spec)),
     setBlock("svc_dns", "ipv4_addr . inet_proto . inet_service", false, dnsElements(spec)),
+    setBlock("svc_ips", "ipv4_addr", false, serviceIps(spec)),
     setBlock("wan4", "ipv4_addr", true, spec.wan4),
     chain("forward"),
     chain("input"),
@@ -466,7 +498,7 @@ export function verifyInet(listing: string, spec: RulesetSpec): string[] {
   const b = nftBlocks(listing);
   const sets: Array<[string, readonly string[]]> = [
     ["blocked4", BLOCKED_IPV4], ["resolvers4", spec.resolvers], ["svc_allow", serviceElements(spec)],
-    ["svc_dns", dnsElements(spec)], ["wan4", spec.wan4],
+    ["svc_dns", dnsElements(spec)], ["svc_ips", serviceIps(spec)], ["wan4", spec.wan4],
   ];
   for (const [name, want] of sets) {
     const block = b[`set ${name}`];

@@ -415,18 +415,22 @@ echo "exit $?"
 
 ### 7.7 The generated rules load and verify
 
+Twice: with the foreign-forward drop (`true`, enroll turned `ip_forward` on) and without it (`false`, the owner already forwarded).
+
 ```bash
-cd ~/sd-runner-rack && node -e '
+cd ~/sd-runner-rack && for drop in true false; do
+node -e '
 import("./packages/isolation/src/index.ts").then(({ generateRuleset }) => {
   const spec = { jobSubnet: "10.213.0.0/24", svcSubnet: "10.214.0.0/24", dnsCacheIp: "10.214.0.53",
-    mirrors: [], resolvers: ["9.9.9.9", "1.1.1.2"], wan4: [] };
+    mirrors: [], resolvers: ["9.9.9.9", "1.1.1.2"], wan4: [], dropForeignForward: process.argv[1] === "true" };
   process.stdout.write(generateRuleset(spec));
-})' > /tmp/sdrr.nft
-sudo nft -c -f /tmp/sdrr.nft && echo "syntax ok"
+})' "$drop" > "/tmp/sdrr-$drop.nft"
+sudo nft -c -f "/tmp/sdrr-$drop.nft" && echo "syntax ok ($drop)"
+done
 ```
 
-**Expect:** `syntax ok` (`-c` checks without loading).
-**Proves:** both tables, as generated, are accepted by s5's kernel and nft.
+**Expect:** `syntax ok (true)` and `syntax ok (false)` (`-c` checks without loading). If `node` prints `refusing to generate rules from a bad spec`, the snippet is out of date: `packages/isolation/test/checklist-spec.test.ts` runs it in CI and must fail too.
+**Proves:** both tables, as generated (with the address-only drops in front of the port-based exceptions, issue #40 S4), are accepted by s5's kernel and nft, both ways.
 
 ### 7.8 The clone test, before the rack is published
 
@@ -670,8 +674,9 @@ sudo nft list chain inet sdrr forward
 sudo nft -j list chains | head -c 2000   # the JSON the agent reads: look for "hook": "forward", "policy": "drop"
 ```
 
-- [ ] The two `ps` lists differ. If the system Docker's `FORWARD` policy drops rack traffic, rack egress fails: record it; it's a design issue to solve before M6.
-- [ ] **Forwarding was `1` before enroll** (s5 with its own Docker running): the manifest shows `"value": "1"`, and the forward chain has **no** `iifname != { "sdrr0", "sdrr-svc" } oifname != { "sdrr0", "sdrr-svc" } ... drop` rule. The system Docker's containers **keep** forwarded connectivity: `docker run --rm alpine wget -qO- https://example.com` works. The rack self-test still passes.
+- [ ] The two `ps` lists differ.
+- [ ] **Expected to fail while the system Docker runs** (issue #40 S3, a design issue for M6): with the system Docker's `FORWARD` chain at `policy drop`, rack egress is dropped there (an accept in our chain couldn't help: the other chain still drops). `sudo sdrr isolate --test` shows `github_reachable` **fail**, `npx sdrr status` stays `unhealthy` and no `/jit` follows. That is the safe outcome (nothing leaks), but the machine can't take jobs. Record the `iptables -S FORWARD` output and the self-test lines. M6 decides between refusing such hosts at `doctor`/enroll, a narrow `DOCKER-USER` accept for `sdrr0`/`sdrr-svc` egress (undone by `sdrr remove`), or moving the rack's bridges out of the host's forward path ([NETWORK-ISOLATION "Known gaps"](NETWORK-ISOLATION.md#known-gaps)). If `github_reachable` passes instead, record that too: the analysis is wrong for this Docker version.
+- [ ] **Forwarding was `1` before enroll** (s5 with its own Docker running): the manifest shows `"value": "1"`, and the forward chain has **no** `iifname != { "sdrr0", "sdrr-svc" } oifname != { "sdrr0", "sdrr-svc" } ... drop` rule. The system Docker's containers **keep** forwarded connectivity: `docker run --rm alpine wget -qO- https://example.com` works. Every isolation check of the rack self-test still passes; `github_reachable` fails as the item above expects.
 - [ ] **Forwarding was `0`** (stop the system Docker and `sudo sysctl -w net.ipv4.ip_forward=0` before enrolling, or use a machine without Docker): the manifest shows `"value": "0"`, and that rule is the forward chain's first statement. The host doesn't route for the LAN. On **another LAN device**:
   ```bash
   sudo ip route add 203.0.113.0/24 via <s5's LAN IP>
@@ -694,7 +699,9 @@ npx sdrr isolate --test
 
 (If it says it can't reach the rack engine, run it with `sudo`: the socket is root-only. Record which.)
 
-**Expect:** every check `pass` or `pass-unverified` (never `info` for a required check), none `fail`; `tcp:sandbox_gateway` and `tcp:host_lan_ip` must be `pass`.
+**Expect:** every check `pass` or `pass-unverified` (never `info` for a required check), none `fail`; `tcp:sandbox_gateway` and `tcp:host_lan_ip` must be `pass`. The new checks from issue #40 are there: `tcp:host_ip:*` for every other host address (`docker0`, a tailnet `100.x`, the `sdrr-svc` gateway), `tcp:range:*` for the five blocked ranges, and `dns_other_resolver*:` for the router and each host address.
+
+- [ ] **Time it** (issue #40 P1): `time npx sdrr isolate --test`, and from `journalctl -u sdrr-agent` the time between two preflight steps around the quick self-test. Record both. The quick self-test should take a few seconds (about the longest probe timeout, 3 s, plus the container start), not 40-100 s.
 
 - [ ] Repeat with Wi-Fi up and with a VPN on (WireGuard or Tailscale): `tcp:host_lan_ip` must still be there (the `ip route get` fallback), never missing.
 
@@ -736,7 +743,8 @@ ps -eo args | grep -E 'runsc|containerd-shim|docker' | grep -c -- jitconfig   # 
 - [ ] Straight after enroll (it starts the cache for its own self-test), **before any `sdrr cache purge`**: `$D ps --format '{{.Names}}'` lists `sdrr-mirror-dns`. `$D inspect -f '{{index .Config.Labels "sdrr.spec"}}' sdrr-mirror-dns` prints a 64-hex hash. `sudo ls -l /var/lib/sdrr/mirrors/dns/` shows only `unbound.conf`, mode `-rw-r--r--`, owned by root.
 - [ ] `$D inspect -f '{{.HostConfig.OomScoreAdj}}' sdrr-mirror-dns` prints `-500`. Then check what the kernel sees, which must print **at least one line, all `-500`**: `pid=$($D inspect -f '{{.State.Pid}}' sdrr-mirror-dns); for p in $pid $(pgrep -P "$pid"); do echo "$p $(cat /proc/$p/comm) $(cat /proc/$p/oom_score_adj)"; done`. Under gVisor, Unbound runs inside the Sentry, so these are `runsc` processes, not `unbound`.
 - [ ] Restart the agent (`sudo systemctl restart sdrr-agent`) and check that `sdrr-mirror-dns` keeps the same container id (`$D ps -q --filter name=^sdrr-mirror-dns$`): a running cache on the current spec is left alone.
-- [ ] `$D rm -f sdrr-mirror-dns`, then watch `npx sdrr status`. **Expect:** at the next preflight the agent logs `mirror dns: started` and the container is back. A job already running loses DNS until then, because `rm -f` defeats the restart policy. Expect it to fail if it resolves anything in between.
+- [ ] `$D rm -f sdrr-mirror-dns`, then watch `npx sdrr status`. **Expect:** at the next preflight the agent logs `mirror dns: started` and the container is back. A job already running loses DNS until then: mirrors have no restart policy (`--restart no`, issue #40 S5), only the agent starts them. Expect it to fail if it resolves anything in between.
+- [ ] **No mirror before the first preflight.** `$D inspect -f '{{.HostConfig.RestartPolicy.Name}} {{.HostConfig.IpcMode}} {{.HostConfig.CgroupnsMode}} {{.HostConfig.LogConfig.Type}}' sdrr-mirror-dns` prints `no private private none`. Then `sudo systemctl stop sdrr-agent && sudo systemctl restart sdrr-docker`: `$D ps --format '{{.Names}}'` lists **no** `sdrr-mirror-*` (the engine didn't start them). `sudo systemctl start sdrr-agent`: they come back at its first preflight, after the rules verified (`journalctl -u sdrr-agent` shows the rules check before `mirror dns: started`).
 - [ ] Make it unstartable: `sudo chattr +i /var/lib/sdrr/mirrors/dns/unbound.conf` after appending a line with `sudo sh -c 'echo "# x" >> /var/lib/sdrr/mirrors/dns/unbound.conf'` (the rewrite then fails), and `$D rm -f sdrr-mirror-dns`. **Expect:** `sdrr status` shows `unhealthy` with `mirrors: the rack DNS cache isn't running: couldn't write its config`, and `npx wrangler tail` on WSL shows no `/jit` from this machine. Undo with `sudo chattr -i` and wait for the next preflight.
 
 **Proves:** the DNS cache exists without anyone running a purge, the self-test's `dns_rack_cache` control works on a real host, and its OOM protection applies under the chosen runtime (CACHING "DNS cache" 🔶).
@@ -760,6 +768,8 @@ Hard to force on purpose. If `docker rm -f` ever fails on s5 (for example a hung
 
 - [ ] As a normal user: `npx sdrr status` works; `ls -ld /run/sdrr /run/sdrr-status` shows `drwx------ root` and `drwxr-xr-x root`; `cat /run/sdrr-status/status.json` holds no token.
 - [ ] Set `default-runtime` in `/etc/sd-runner-rack/docker/daemon.json` to `runc` and `sudo systemctl restart sdrr-docker`. **Expect:** the next preflight shows an `engine:` problem (never runc), and no `/jit` follows. Undo it and restart.
+- [ ] Add one key the checker never names, e.g. `sudo jq '."default-ulimits"={"nofile":{"Name":"nofile","Hard":1048576,"Soft":1048576}}' /etc/sd-runner-rack/docker/daemon.json` written back (keep a copy). **Expect:** the next preflight shows `daemon.json: daemon.json must be exactly what the rack writes; unexpected keys: default-ulimits` and no `/jit` follows (issue #40 S7). Put the copy back.
+- [ ] `$D network inspect -f '{{json .IPAM.Config}}' sdrr0 sdrr-svc` shows each subnet with `"Gateway"` set to its `.1` (the gateway check accepts a missing field, which Docker's default IPAM fills with the same `.1`: 🔶 until this shows the field).
 - [ ] `df -T /var/lib/sdrr/scratch` is the SSD's filesystem (ext4/xfs/btrfs), never tmpfs.
 
 ### 9.10 userns-remap (only once the runtime is chosen)
