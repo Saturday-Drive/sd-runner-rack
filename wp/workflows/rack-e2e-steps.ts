@@ -1,0 +1,144 @@
+/**
+ * Turns rack-e2e.yml's rack job into a bash driver that runs its run: steps
+ * the way a GitHub runner does, for the tests: wp/workflows/rack-e2e.test.ts
+ * (fakes, no Docker) and wp/workflows/test-rack-e2e-image.sh (inside the
+ * built wp-e2e image, against wp/workflows/fixtures/e2e-plugin).
+ *
+ * What it models, and only that: each run: step in order with GitHub's
+ * default shell (`bash --noprofile --norc -eo pipefail`), its env: and
+ * working-directory:, $GITHUB_ENV / $GITHUB_PATH / $GITHUB_OUTPUT carried to
+ * the later steps, a job that stops at the first failed step, and the step
+ * `if:` forms rack-e2e.yml uses. `${{ }}` values come from a test context
+ * (inputs, matrix, strategy) or, for steps.<id>.outputs.*, from the outputs
+ * the driver collected. uses: steps are not run (the test stands in for
+ * checkout; the upload step is reported, with its resolved `with:`).
+ * Anything else in an expression throws: a test never runs a guess.
+ *
+ *   node wp/workflows/rack-e2e-steps.ts <ctx.json>   prints the driver
+ */
+
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseYaml, type Yaml } from "./check-rack-workflow.ts";
+
+export type Ctx = {
+  inputs: Record<string, string | number | boolean>;
+  matrix: Record<string, string | number>;
+  strategy?: { "job-total"?: number };
+  /** Absolute path of the checkout (GITHUB_WORKSPACE). */
+  workspace: string;
+};
+
+const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** One `${{ }}` expression → its value (a string), or a driver placeholder for step outputs. */
+function value(expr: string, ctx: Ctx): string {
+  const e = expr.trim();
+  let m = /^inputs\.([\w-]+)$/.exec(e);
+  if (m) {
+    if (!(m[1]! in ctx.inputs)) throw new Error(`no input ${m[1]} in the test context`);
+    return String(ctx.inputs[m[1]!]);
+  }
+  m = /^matrix\.([\w-]+)$/.exec(e);
+  if (m) return m[1]! in ctx.matrix ? String(ctx.matrix[m[1]!]) : "";
+  if (e === "strategy.job-total") return String(ctx.strategy?.["job-total"] ?? 1);
+  m = /^steps\.([\w-]+)\.outputs\.([\w-]+)$/.exec(e);
+  if (m) return `@@OUT_${m[1]}_${m[2]!.replace(/-/g, "_")}@@`;
+  if (e === "github.token") return "ghs_FAKE_JOB_TOKEN_FOR_TESTS";
+  throw new Error(`expression not modelled: ${e}`);
+}
+
+/** A scalar with `${{ }}` parts resolved. */
+export function resolve(s: string, ctx: Ctx): string {
+  return s.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, e: string) => value(e, ctx));
+}
+
+/** A step if: → "run" | "skip" | "always" (the upload step's always() && check passed). */
+function decide(cond: string | undefined, ctx: Ctx): "run" | "skip" | "always-if-check" {
+  if (cond === undefined) return "run";
+  const c = cond.replace(/^\$\{\{|\}\}$/g, "").trim();
+  let m = /^inputs\.([\w-]+)$/.exec(c);
+  if (m) return ctx.inputs[m[1]!] === true || ctx.inputs[m[1]!] === "true" ? "run" : "skip";
+  m = /^inputs\.([\w-]+) != ''$/.exec(c);
+  if (m) return String(ctx.inputs[m[1]!] ?? "") !== "" ? "run" : "skip";
+  if (c === "always() && steps.check.outcome == 'success'") return "always-if-check";
+  throw new Error(`step if: not modelled: ${c}`);
+}
+
+export type Step = { name: string; id: string | null; run: string | null; uses: string | null; env: Record<string, string>; dir: string; when: "run" | "skip" | "always-if-check"; with: Record<string, string> };
+
+/** The rack job's steps, resolved against the context. */
+export function jobSteps(text: string, ctx: Ctx, job = "e2e"): Step[] {
+  const doc = parseYaml(text) as Record<string, any>;
+  const steps = doc["jobs"][job]["steps"] as Array<Record<string, Yaml>>;
+  return steps.map((s, i) => {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries((s["env"] as Record<string, string>) ?? {})) env[k] = resolve(String(v), ctx);
+    const w: Record<string, string> = {};
+    for (const [k, v] of Object.entries((s["with"] as Record<string, string>) ?? {})) w[k] = resolve(String(v), ctx);
+    const wd = typeof s["working-directory"] === "string" ? resolve(s["working-directory"], ctx) : ".";
+    return {
+      name: String(s["name"] ?? `step ${i + 1}`),
+      id: typeof s["id"] === "string" ? s["id"] : null,
+      run: typeof s["run"] === "string" ? s["run"] : null,
+      uses: typeof s["uses"] === "string" ? s["uses"] : null,
+      env,
+      dir: wd === "." ? ctx.workspace : join(ctx.workspace, wd),
+      when: decide(typeof s["if"] === "string" ? s["if"] : undefined, ctx),
+      with: w,
+    };
+  });
+}
+
+/**
+ * A bash driver for the job: runs every run: step as the runner would and
+ * prints `== step <n> <name>: <ok|failed rc|skipped>` lines. Exit status:
+ * the first failed step's, or 0. $SDRR_STEPS_DIR (a writable dir) holds the
+ * step scripts and the GITHUB_* files.
+ */
+export function driver(text: string, ctx: Ctx, job = "e2e"): string {
+  const steps = jobSteps(text, ctx, job);
+  const out: string[] = [
+    "#!/usr/bin/env bash",
+    "# Generated by wp/workflows/rack-e2e-steps.ts: rack-e2e.yml's run: steps as a runner runs them.",
+    "set -u",
+    `d="\${SDRR_STEPS_DIR:?}"; mkdir -p "$d"`,
+    `export GITHUB_ENV="$d/github_env" GITHUB_PATH="$d/github_path" GITHUB_WORKSPACE=${q(ctx.workspace)}`,
+    `: > "$GITHUB_ENV"; : > "$GITHUB_PATH"`,
+    "failed=0; check_ok=0",
+    // $GITHUB_PATH lines go first in PATH, $GITHUB_ENV KEY=VALUE lines are exported, for every later step.
+    `carry() { local l; while IFS= read -r l; do [ -n "$l" ] && PATH="$l:$PATH"; done < <(tac "$GITHUB_PATH"); : > "$GITHUB_PATH"; while IFS= read -r l; do [ -n "$l" ] && export "\${l%%=*}=\${l#*=}"; done < "$GITHUB_ENV"; : > "$GITHUB_ENV"; }`,
+    // Step outputs: @@OUT_<id>_<name>@@ in an env value becomes that output.
+    `sub() { local v="$1" k; for k in $(compgen -v OUT_); do v="\${v//@@$k@@/\${!k}}"; done; printf '%s' "$v"; }`,
+  ];
+  steps.forEach((s, i) => {
+    const n = i + 1;
+    const label = `step ${n} ${s.name}`;
+    if (s.uses !== null) {
+      if (s.when === "always-if-check") {
+        out.push(`if [ "$check_ok" = 1 ]; then echo ${q(`== ${label}: would upload`)}; ${Object.entries(s.with).map(([k, v]) => `printf '%s=%s\\n' ${q(k)} "$(sub ${q(v)})"`).join("; ")}; else echo ${q(`== ${label}: skipped`)}; fi`);
+      } else out.push(`echo ${q(`== ${label}: not run here (uses ${s.uses.split("@")[0]})`)}`);
+      return;
+    }
+    if (s.when === "skip") { out.push(`echo ${q(`== ${label}: skipped`)}`); return; }
+    out.push(`cat > "$d/step${n}.sh" <<'SDRR_STEP_EOF'\n${s.run!.replace(/\n$/, "")}\nSDRR_STEP_EOF`);
+    const envs = Object.entries(s.env).map(([k, v]) => `${k}="$(sub ${q(v)})"`).join(" ");
+    out.push(`if [ "$failed" = 0 ]; then`);
+    out.push(`  : > "$d/out${n}"`);
+    out.push(`  (cd ${q(s.dir)} && env ${envs} GITHUB_OUTPUT="$d/out${n}" bash --noprofile --norc -eo pipefail "$d/step${n}.sh"); rc=$?`);
+    out.push(`  if [ "$rc" = 0 ]; then echo ${q(`== ${label}: ok`)}; else echo "== ${label.replace(/"/g, "")}: failed $rc"; failed=$rc; fi`);
+    out.push(`  carry`);
+    if (s.id) out.push(`  while IFS= read -r l; do [ -n "$l" ] && printf -v "OUT_${s.id}_$(printf '%s' "\${l%%=*}" | tr - _)" '%s' "\${l#*=}"; done < "$d/out${n}"`);
+    if (s.id === "check") out.push(`  [ "$rc" = 0 ] && check_ok=1`);
+    out.push(`else echo ${q(`== ${label}: not run (an earlier step failed)`)}; fi`);
+  });
+  out.push(`exit "$failed"`);
+  return out.join("\n") + "\n";
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const ctx = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as Ctx;
+  const here = dirname(fileURLToPath(import.meta.url));
+  process.stdout.write(driver(readFileSync(join(here, "rack-e2e.yml"), "utf8"), ctx));
+}

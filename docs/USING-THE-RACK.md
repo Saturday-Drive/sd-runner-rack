@@ -22,7 +22,7 @@ A repo's workflows decide what runs on teammates' machines, so the repo must fol
   ```
 - [ ] **No `pull_request_target` or `workflow_run` workflow checks out PR code** on any runner.
 - [ ] The jobs meant for the rack follow section 3 below: no secrets, no `id-token: write`, no deploys.
-- [ ] A WordPress repo that calls nf-workflows' `rack-unit.yml` or `rack-integration.yml` passes it no `secrets:` (never `secrets: inherit`), calls it at `@main`, and keeps a hosted-only job as its required check: `node wp/workflows/check-rack-workflow.ts --caller <its workflow>` checks these (a guardrail; the review is still needed) ([`wp/workflows/`](../wp/workflows/README.md)).
+- [ ] A WordPress repo that calls nf-workflows' `rack-unit.yml`, `rack-integration.yml` or `rack-e2e.yml` passes it no `secrets:` (never `secrets: inherit`), calls it at `@main`, and keeps a hosted-only job as its required check: `node wp/workflows/check-rack-workflow.ts --caller <its workflow>` checks these (a guardrail; the review is still needed) ([`wp/workflows/`](../wp/workflows/README.md)).
 - [ ] Recommended: CodeQL (which includes Actions workflow checks) and OpenSSF Scorecard are enabled.
 
 ## 2. Target the rack
@@ -83,11 +83,24 @@ Available labels: `sd-rack` (or `sd-rack-small`, below), `linux`, `x64` / `arm64
   - run: |
       cp -R . "$SDRR_WP_PLUGINS_DIR/my-plugin"    # your plugin's built files
       wp plugin activate my-plugin                  # wp-cli finds the site (WP_CLI_CONFIG_PATH)
-  - run: npx cypress run --browser chrome-for-testing   # or electron; your cypress config's baseUrl: $SDRR_WP_E2E_URL
+  - run: npx cypress run --browser electron   # your cypress config's baseUrl: $SDRR_WP_E2E_URL
   ```
   **A golden E2E matrix row passes unchanged:** with `WP: ${{ matrix.wpVersion }}`, `PHPV: ${{ matrix.php }}` and `THEME: ${{ matrix.theme }}` in the step's `env:`, `wp-e2e-setup "$WP" "$PHPV" --theme "$THEME"` takes `current` and `WordPress/WordPress#7.0.4` as they are in nf-workflows' `templates/golden/e2e-matrix.json`. Every version the matrix pins is baked; when its bot moves one, the rack follows by a reviewed pin PR here, and until then a row asking for the new version fails at setup rather than downloading it.
 
-  Cypress lists the baked browser as `chrome-for-testing`, not `chrome`. A job's own `npm install` of `cypress` downloads nothing (`CYPRESS_INSTALL_BINARY=0`); it must be 14.5.4 to use the baked binary. The toolkit takes `--skip-wp-env --external-url "$SDRR_WP_E2E_URL" --wp-cli-prefix "$SDRR_WP_CLI_PREFIX" --plugins-path "$SDRR_WP_PLUGINS_DIR"` (`wp-e2e-setup` prints the whole line, run under `env -u GITHUB_TOKEN -u CYPRESS_GITHUB_TOKEN`): the toolkit's `setup` writes `GITHUB_TOKEN` into `cypress.config.js` and passes it on a command line, so never give that step the token (a later artifact upload of the workspace would carry it out). Specs that call `npx wp-env run cli` need changing first, and specs that need licence keys or SaaS secrets stay hosted (rule 3). Details: [WP-TESTING.md](WP-TESTING.md#25-e2e-and-wordpress-integration-tests).
+  Cypress lists the baked browser as `chrome-for-testing`, not `chrome`. ⚠️ Chrome for Testing 158 with Cypress 14.5.4 stops at the second spec file of a run (`* is not a valid URL`, dev box 2026-11-21), so use Electron, or Chrome for Testing on one spec file per run. A job's own `npm install` of `cypress` downloads nothing (`CYPRESS_INSTALL_BINARY=0`); it must be 14.5.4 to use the baked binary. The toolkit takes `--skip-wp-env --external-url "$SDRR_WP_E2E_URL" --wp-cli-prefix "$SDRR_WP_CLI_PREFIX" --plugins-path "$SDRR_WP_PLUGINS_DIR"` (`wp-e2e-setup` prints the whole line, run under `env -u GITHUB_TOKEN -u CYPRESS_GITHUB_TOKEN`): the toolkit's `setup` writes `GITHUB_TOKEN` into `cypress.config.js` and passes it on a command line, so never give that step the token (a later artifact upload of the workspace would carry it out). Specs that call `npx wp-env run cli` need changing first, and specs that need licence keys or SaaS secrets stay hosted (rule 3). Details: [WP-TESTING.md](WP-TESTING.md#25-e2e-and-wordpress-integration-tests).
+
+  **A WordPress repo in the org calls the reusable workflow instead** of writing these steps: nf-workflows' `rack-e2e.yml` (template [`wp/workflows/rack-e2e.yml`](../wp/workflows/rack-e2e.yml), *tested against fakes and its steps in the built image, not yet copied to nf-workflows*), at `@main`, with no `secrets:`, granting `contents: read` and `id-token: write`, with the golden matrix rows as a literal and the plugin's slug:
+  ```yaml
+  rack-e2e:
+    uses: Saturday-Drive/nf-workflows/.github/workflows/rack-e2e.yml@main
+    permissions: { contents: read, id-token: write }
+    with:
+      matrix: '[{"wpVersion":"WordPress/WordPress#6.9.7","php":"8.2","theme":"twentytwentythree"}]'
+      plugin-slug: my-plugin
+      composer: true
+      build-command: yarn build:all
+  ```
+  It installs your JS dependencies from your lockfile (public npm registry only, `--frozen-lockfile`, no install scripts), links your checkout in as the plugin, generates the baked test data, runs the toolkit's setup for the job's site with every credential-named variable unset, runs Cypress (Electron by default) and uploads the screenshots and the site's logs. It runs only on the rack: with no idle `img-wp-e2e` runner (and always until the wp-e2e flavor's digest is pinned) its jobs are skipped, so keep your hosted E2E lane as the required check. Details, and what ninja-forms core still needs: [`wp/workflows/README.md`](../wp/workflows/README.md#rack-e2eyml-what-a-caller-must-know).
 - **Caching works with no extra setup:** npm, Maven/Gradle, PyPI and apt use local mirrors automatically. `actions/cache`, `setup-node` and `setup-gradle` caches are served from local disk when GitHub authorizes them. Use **lockfile-based cache keys**, and **save caches only from `main`** (pattern below), so uploads over home internet stay rare. Details: [CACHING.md](CACHING.md).
 
 ### Cache pattern: restore everywhere, save only on main
