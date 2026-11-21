@@ -26,7 +26,7 @@ import type { Flavor, JitResponse } from "@sdrr/shared";
 import {
   containerArgsProblems, jobContainerArgs, printable, type HostFacts, type Mirror, type RackRuntime, type RulesetSpec,
 } from "@sdrr/isolation";
-import { JIT_CONFIG_ENV, RUNNER_USER, labelRamProblems } from "@sdrr/shared";
+import { JIT_CONFIG_ENV, RUNNER_USER, labelFlavor, labelRamProblems, richestFlavor } from "@sdrr/shared";
 import { checkEngine, checkRules, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
 import type { ForwardDecision } from "./forward.ts";
 import { BrokerError } from "./broker.ts";
@@ -159,15 +159,24 @@ const RUNNER = (() => { const [u, g] = RUNNER_USER.split(":").map(Number); retur
  */
 export const RUNNER_CMD = ["/bin/sh", "-c", `jit="$${JIT_CONFIG_ENV}"; unset ${JIT_CONFIG_ENV}; exec /home/runner/run.sh --jitconfig "$jit"`];
 
+/** The flavors a runner's img-* labels name (order kept, duplicates dropped). */
+export function labelledFlavors(labels: readonly string[]): string[] {
+  return [...new Set(labels.map(labelFlavor).filter((f): f is string => f !== null))];
+}
+
 /**
- * The image for a JIT runner: the flavor its labels advertise. More than one
- * img-* label can't be satisfied by one container, so it's refused (the
- * broker should hand out one flavor per runner: see the M4 contract gaps).
+ * The image flavor for a JIT runner. The broker labels a runner with one
+ * img-<flavor> per flavor the machine has ready (shared deriveLabels), and
+ * GitHub gives the runner any job whose runs-on labels it ALL carries, so the
+ * job may have asked for any of them (or for none: base). The flavors are one
+ * chain (shared FLAVOR_PARENT, from images/flavors.Dockerfile: each is built
+ * FROM the one below), so the richest labelled flavor contains every other
+ * one and serves them all. Labels off one chain path, or an unknown flavor:
+ * refused (fail closed, richestFlavor), never a guess.
  */
-export function flavorFor(labels: string[]): Flavor | { error: string } {
-  const imgs = labels.filter((l) => l.startsWith("img-")).map((l) => l.slice(4));
-  if (imgs.length > 1) return { error: `runner labels advertise several image flavors (${imgs.join(", ")}); one container can't provide all` };
-  return (imgs[0] ?? "base") as Flavor;
+export function flavorFor(labels: readonly string[]): Flavor | { error: string } {
+  const r = richestFlavor(labelledFlavors(labels));
+  return "error" in r ? { error: r.error } : r.flavor;
 }
 
 /** Everything that must hold before asking for a job. Fail closed on any problem. */
@@ -244,6 +253,11 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
   if (typeof flavor !== "string") return { kind: "refused", problems: [flavor.error] };
   const image = d.images.ready(flavor);
   if (!image) return { kind: "refused", problems: [`runner labels ask for img-${flavor}, but that image isn't ready here`] };
+  // Every labelled flavor must be ready too, not only the richest: a label
+  // for an image this machine doesn't have means the broker's view (the last
+  // heartbeat) and the machine disagree, so no runner starts on it.
+  const notReady = labelledFlavors(jit.labels).filter((f) => !d.images.ready(f as Flavor));
+  if (notReady.length) return { kind: "refused", problems: [`runner labels ask for ${notReady.map((f) => `img-${f}`).join(", ")}, but that image isn't ready here (the broker labels from the last heartbeat): no runner started`] };
 
   const id = `${slot}-${d.newId()}`;
   const name = `sdrr-job-${id}`;

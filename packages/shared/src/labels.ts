@@ -7,7 +7,7 @@
  * boundaries").
  */
 
-import { BASE_LABELS, FLAVORS, RACK_LABEL, RACK_LABEL_SMALL, RUNNER_NAME_PREFIX, type Flavor } from "./constants.ts";
+import { BASE_LABELS, FLAVOR_PARENT, FLAVORS, RACK_LABEL, RACK_LABEL_SMALL, RUNNER_NAME_PREFIX, type Flavor } from "./constants.ts";
 
 export type Arch = "x64" | "arm64";
 export type X64Level = "v2" | "v3";
@@ -131,6 +131,46 @@ export function labelRamProblems(labels: readonly string[], ramGib: number): str
 /** The labels without any `img-*` label this RAM may not carry (order kept). */
 export function labelsAllowedFor(labels: readonly string[], ramGib: number): string[] {
   return labels.filter((l) => { const f = labelFlavor(l); return f === null || flavorAllowed(f, ramGib); });
+}
+
+/**
+ * A flavor and everything it is built on, richest first, ending at base
+ * (constants.ts FLAVOR_PARENT), or null for a name that isn't a known
+ * flavor or whose chain is broken (a loop, an unknown parent): fail closed.
+ */
+export function flavorAncestry(flavor: string, parent: ReadonlyMap<string, string | null> = FLAVOR_PARENT): Flavor[] | null {
+  const out: Flavor[] = [];
+  let cur: string | null = flavor;
+  while (cur !== null) {
+    if (!parent.has(cur) || out.includes(cur as Flavor) || out.length > parent.size) return null;
+    out.push(cur as Flavor);
+    cur = parent.get(cur)!;
+  }
+  return out;
+}
+
+/**
+ * The one flavor that serves all of `flavors` (the img-* flavors on one
+ * runner): the richest, when every other one is in its ancestry, so its
+ * image contains all of them. An empty list is base (no img-* label). Refused
+ * (fail closed) when a name isn't a known flavor or the flavors don't lie on
+ * one path of the chain: one container can't provide both, and a runner must
+ * never serve a job with an image that lacks what it was labelled for.
+ * `parent` is only for tests (a chain with a branch); callers use the default.
+ */
+export function richestFlavor(flavors: readonly string[], parent: ReadonlyMap<string, string | null> = FLAVOR_PARENT): { flavor: Flavor } | { error: string } {
+  if (!flavors.length) return { flavor: "base" };
+  let best: Flavor[] | null = null;
+  for (const f of flavors) {
+    const a = flavorAncestry(f, parent);
+    if (!a) return { error: `img-${f} is not a rack image flavor` };
+    if (!best || a.length > best.length) best = a;
+  }
+  const off = flavors.filter((f) => !best!.includes(f as Flavor));
+  if (off.length) {
+    return { error: `runner labels advertise image flavors that are not on one chain (${flavors.join(", ")}): img-${best![0]} doesn't contain ${off.map((f) => `img-${f}`).join(", ")}, and one container can't provide both` };
+  }
+  return { flavor: best![0]! };
 }
 
 /** The full, ordered label set for a machine. */

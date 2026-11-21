@@ -66,6 +66,28 @@ export const FLAVORS = ["base", "node", "php", "wp", "wp-e2e"] as const;
 export type Flavor = (typeof FLAVORS)[number];
 
 /**
+ * The flavor chain (images/flavors.Dockerfile): each flavor is built FROM the
+ * one before it, so it contains everything below it:
+ *   base -> node -> php -> wp -> wp-e2e (wp-e2e via its wp-e2e-libs stage).
+ * A runner whose labels name several flavors on ONE path of this chain is
+ * served by the richest of them (labels.ts richestFlavor): any job that asked
+ * for a lower one gets a superset image. Labels naming flavors that are not
+ * on one path are refused (fail closed), so a future flavor that is not built
+ * on this chain (an android image, say) is never served by the wrong image:
+ * such a flavor needs per-flavor runners. packages/mirrors/test/flavors-chain.test.ts
+ * parses the Dockerfile and fails CI if a FROM line breaks this chain.
+ * A Map, not an object, so a label like `img-constructor` never finds an
+ * inherited property.
+ */
+export const FLAVOR_PARENT: ReadonlyMap<string, Flavor | null> = new Map<Flavor, Flavor | null>([
+  ["base", null],
+  ["node", "base"],
+  ["php", "node"],
+  ["wp", "php"],
+  ["wp-e2e", "wp"],
+]);
+
+/**
  * Labels every rack runner has. A low-memory machine (labels.ts memoryTier)
  * carries RACK_LABEL_SMALL in place of RACK_LABEL: GitHub gives a job any
  * runner that has ALL of its labels, so only swapping a label normal jobs

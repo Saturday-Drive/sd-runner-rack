@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
-  FLAVOR_MIN_RAM_CLASS_GB, MIN_RAM_GIB, RACK_LABEL, RACK_LABEL_SMALL, deriveLabels, flavorAllowed, flavorRamProblem, imagesFor, isRackRunnerName,
+  FLAVOR_MIN_RAM_CLASS_GB, FLAVOR_PARENT, MIN_RAM_GIB, flavorAncestry, richestFlavor, RACK_LABEL, RACK_LABEL_SMALL, deriveLabels, flavorAllowed, flavorRamProblem, imagesFor, isRackRunnerName,
   labelFlavor, labelRamProblems, labelsAllowedFor, memoryTier, parseRunnerName, ramTierGb, runnerName, type HardwareFacts,
 } from "../src/index.ts";
 
@@ -166,4 +166,38 @@ test("imagesFor / labelRamProblems / labelsAllowedFor drop exactly the below-flo
   assert.equal(labelRamProblems(labels, 6.6).length, 1);
   assert.match(labelRamProblems(labels, 6.6)[0]!, /img-wp-e2e.*8 GB RAM class.*6\.6 GiB.*4 GB class/);
   assert.deepEqual(labelRamProblems(labels, 7.1), []);
+});
+
+test("richestFlavor: several flavors on one chain path are served by the richest (it contains the rest)", () => {
+  assert.deepEqual(richestFlavor([]), { flavor: "base" }, "no img-* label: base");
+  assert.deepEqual(richestFlavor(["node", "php"]), { flavor: "php" });
+  assert.deepEqual(richestFlavor(["php", "node", "wp"]), { flavor: "wp" }, "order doesn't matter");
+  assert.deepEqual(richestFlavor(["node", "php", "wp", "wp-e2e"]), { flavor: "wp-e2e" });
+  assert.deepEqual(richestFlavor(["wp", "wp"]), { flavor: "wp" });
+  assert.deepEqual(richestFlavor(["base", "node"]), { flavor: "node" });
+  // What deriveLabels gives the same machine above and below the wp-e2e RAM floor.
+  const all = { ...s5, flavors: ["base", "node", "php", "wp", "wp-e2e"] } as HardwareFacts;
+  const flavorsOf = (l: string[]) => l.map(labelFlavor).filter((f): f is string => f !== null);
+  assert.deepEqual(richestFlavor(flavorsOf(deriveLabels(all))), { flavor: "wp-e2e" }, "8 GB class: wp-e2e");
+  assert.deepEqual(richestFlavor(flavorsOf(deriveLabels({ ...all, ram_gib: 6.6 }))), { flavor: "wp" }, "below the floor wp-e2e is never labelled: wp");
+});
+
+test("richestFlavor refuses flavors off one chain path, unknown flavors and a broken chain (fail closed)", () => {
+  // A future flavor built on base but not on node (say an android image): a branch.
+  const branched = new Map<string, string | null>([...FLAVOR_PARENT, ["android", "base"]]);
+  assert.deepEqual(richestFlavor(["android"], branched), { flavor: "android" });
+  assert.deepEqual(richestFlavor(["base", "android"], branched), { flavor: "android" });
+  for (const set of [["node", "android"], ["android", "wp"], ["php", "android", "node"]]) {
+    const r = richestFlavor(set, branched);
+    assert.ok("error" in r && /not on one chain/.test(r.error), `${set}: ${JSON.stringify(r)}`);
+  }
+  // Unknown names (also inherited-property lookalikes) are never a flavor.
+  for (const f of ["android", "constructor", "__proto__", "toString", "", "WP"]) {
+    const r = richestFlavor(["node", f]);
+    assert.ok("error" in r && /is not a rack image flavor/.test(r.error), `${f}: ${JSON.stringify(r)}`);
+  }
+  // A chain that loops or names an unknown parent has no ancestry.
+  assert.equal(flavorAncestry("node", new Map([["base", "node"], ["node", "base"]])), null);
+  assert.equal(flavorAncestry("node", new Map([["node", "gone"]])), null);
+  assert.ok("error" in richestFlavor(["node"], new Map([["base", "node"], ["node", "base"]])));
 });
