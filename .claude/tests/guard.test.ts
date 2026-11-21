@@ -320,6 +320,13 @@ test("local no-confirm policy: an agent can't create, change or remove it", () =
   assert.equal(checkBash("cp a.local.json b.json", "default"), null, "an unrelated *.local.json isn't matched");
   assert.equal(w({ file_path: `${REPO}/.claude/sdrr-guard.local.json`, content: '{"bash":"no-confirm"}' }), "deny");
   assert.equal(w({ file_path: ".claude/sdrr-guard.local.json", content: "{}" }), "deny");
+  // #40 S6: through a symlinked directory, before the file even exists.
+  const d = mkdtempSync(join(tmpdir(), "sdrr-wl-"));
+  try {
+    symlinkSync(join(REPO, ".claude"), join(d, "kit"));
+    assert.equal(w({ file_path: join(d, "kit", "sdrr-guard.local.json"), content: '{"bash":"no-confirm"}' }), "deny", "via a symlinked .claude");
+    assert.equal(w({ file_path: join(d, "kit", "other.json"), content: "{}" }), null, "a different file there is fine");
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
 test("writesThroughTo: a write that reaches the target through a symlink is caught (#40 S6)", () => {
