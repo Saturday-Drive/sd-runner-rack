@@ -19,7 +19,7 @@ import { readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { JOB_CONTAINER_PREFIX } from "@sdrr/isolation";
 import type { Docker } from "./docker.ts";
-import { removeScratch } from "./scratch.ts";
+import { TRASH_DIR, removeScratch, scratchTrashIdle, sweepTrash } from "./scratch.ts";
 
 export interface Registry {
   containers: Set<string>;
@@ -97,7 +97,10 @@ export async function sweepLeftovers(docker: Docker, scratchRoot: string, log: (
   const scratch: string[] = [];
   let entries: string[] = [];
   try { entries = readdirSync(scratchRoot); } catch { entries = []; }
+  // Scratch an earlier run had moved aside but not finished deleting (B5).
+  sweepTrash(scratchRoot, log);
   for (const e of entries) {
+    if (e === TRASH_DIR) continue;
     const p = join(scratchRoot, e);
     if (notGone.includes(ownerOf(p))) continue; // may be live: never delete under it
     if (removeScratch(p, log)) scratch.push(p);
@@ -107,11 +110,24 @@ export async function sweepLeftovers(docker: Docker, scratchRoot: string, log: (
   return { ok: problems.length === 0, problems, containers: containers.filter((n) => !notGone.includes(n)), scratch };
 }
 
-/** SIGINT / SIGTERM / SIGHUP: remove everything, then exit (130 / 143 / 129). */
-export function installSignalCleanup(reg: Registry, docker: Docker, log: (m: string) => void, exit: (code: number) => void = process.exit): () => void {
+/** How long a signal exit waits for background scratch deletion (systemd's default stop timeout is 90 s). */
+export const SIGNAL_TRASH_WAIT_MS = 60_000;
+
+/** SIGINT / SIGTERM / SIGHUP: remove everything, wait (bounded) for the scratch deletes, then exit (130 / 143 / 129). */
+export function installSignalCleanup(reg: Registry, docker: Docker, log: (m: string) => void, exit: (code: number) => void = process.exit, trashWaitMs = SIGNAL_TRASH_WAIT_MS): () => void {
   const handlers: Array<[NodeJS.Signals, number]> = [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]];
   const fns = handlers.map(([sig, code]) => {
-    const fn = () => { void cleanupAll(reg, docker, log).then((r) => { log(`${sig}: removed ${r.containers} container(s), ${r.scratch} scratch dir(s)`); exit(code); }); };
+    const fn = () => {
+      void cleanupAll(reg, docker, log).then(async (r) => {
+        // Scratch is deleted in the background (scratch.ts, #40 B5): wait for
+        // it before exiting, bounded, so a job's _work doesn't outlive the agent.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const done = await Promise.race([scratchTrashIdle().then(() => true), new Promise<boolean>((res) => { timer = setTimeout(() => res(false), trashWaitMs); })]);
+        clearTimeout(timer);
+        log(`${sig}: removed ${r.containers} container(s), ${r.scratch} scratch dir(s)${done ? "" : ` (still deleting after ${Math.round(trashWaitMs / 1000)} s: the next start-up sweep finishes it)`}`);
+        exit(code);
+      });
+    };
     process.on(sig, fn);
     return [sig, fn] as const;
   });

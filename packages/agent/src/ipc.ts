@@ -42,6 +42,8 @@ import { BrokerError } from "./broker.ts";
 export const HELLO_TIMEOUT_MS = 5_000;
 /** How long root waits for one answer (a /jit can wait on GitHub). */
 export const REQUEST_TIMEOUT_MS = 90_000;
+/** How many timed-out request ids root remembers, so their late answers are discarded instead of dropping the link (#40 B5). */
+export const LATE_MAX = 64;
 
 /** Splits a stream into lines, refusing any line over IPC_MAX_LINE bytes (then the connection is dropped). */
 export class LineReader {
@@ -93,6 +95,8 @@ export class NetLink {
   private active: Socket | null = null;
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
+  /** Requests that timed out on the active connection (id -> op), at most LATE_MAX, oldest dropped first. */
+  private readonly late = new Map<number, string>();
   /** Why the last connection was refused or dropped (for status and tests). */
   lastRefusal: string | null = null;
 
@@ -143,7 +147,9 @@ export class NetLink {
     if (!s) return;
     if (s === this.active) {
       this.active = null;
+      this.o.log(`agent socket: dropped the net side: ${why}`);
       for (const [id, p] of this.pending) { clearTimeout(p.timer); p.reject(new Error(`the net side (sdrr-agent-net) disconnected: ${why}`)); this.pending.delete(id); }
+      this.late.clear(); // asked on this connection: no other may answer them
     }
     s.destroy();
   }
@@ -193,7 +199,20 @@ export class NetLink {
     if (s !== this.active) { s.destroy(); return; }
     if (m.type !== "response") { this.drop(s, `unexpected ${m.type}`); return; }
     const p = this.pending.get(m.id);
-    if (!p) { this.drop(s, "an answer to no request"); return; }
+    if (!p) {
+      // #40 B5: the answer to a request that already timed out (a slow
+      // broker) is expected, not a protocol fault: discard it (a late JIT
+      // config is simply dropped from memory) and keep the link. Still
+      // checked: the op must be the one asked, and each id answers once.
+      const lateOp = this.late.get(m.id);
+      if (lateOp !== undefined && (!m.ok || m.op === lateOp)) {
+        this.late.delete(m.id);
+        this.o.log(`agent socket: a late answer to ${lateOp} request ${m.id} (it had timed out): discarded`);
+        return;
+      }
+      this.drop(s, lateOp !== undefined ? `answered ${m.ok ? m.op : "?"} to a timed-out ${lateOp} request` : "an answer to no request");
+      return;
+    }
     if (m.ok && m.op !== p.op) { this.drop(s, `answered ${m.op} to a ${p.op} request`); return; }
     this.pending.delete(m.id);
     clearTimeout(p.timer);
@@ -205,8 +224,15 @@ export class NetLink {
     if (!s || s.destroyed) return Promise.reject(new Error("the net side (sdrr-agent-net) isn't connected: no broker calls, so no jobs, until it is"));
     const id = this.nextId++;
     if (this.nextId > 2 ** 31 - 1) this.nextId = 1;
+    this.late.delete(id); // an id reused after wrap-around is a new request
     return new Promise<NetMessage>((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`the net side didn't answer ${op} in time`)); }, this.o.requestTimeoutMs ?? REQUEST_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        // Remembered (bounded) so its late answer is discarded, not taken as a protocol fault.
+        this.late.set(id, op);
+        if (this.late.size > LATE_MAX) this.late.delete(this.late.keys().next().value!);
+        reject(new Error(`the net side didn't answer ${op} in time`));
+      }, this.o.requestTimeoutMs ?? REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, timer, op });
       try { s.write(ipcLine(body(id))); } catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e as Error); }
     });

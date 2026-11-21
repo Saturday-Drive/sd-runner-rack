@@ -11,7 +11,7 @@ import { containerArgsProblems, jobContainerArgs, registryEnvProblem } from "@sd
 import { AGENT_ENFORCED_QUOTAS, DEFAULT_NETWORK, JOB_ENV, mirrorCatalog, mirrorRunArgs, notRunnable, purgePlan, renderConfig, volumeName, type MirrorSpec } from "@sdrr/mirrors";
 import { Agent, type AgentDeps } from "../src/agent.ts";
 import { Docker } from "../src/docker.ts";
-import { ENFORCED_BY_AGENT, MirrorManager, QUOTA_POLL_MS, SMALL_TIER_MIRRORS, checkQuota, measureVolume, mirrorOptions, mirrorSpecHash, realMirrorFiles, startMirror, type MirrorDeps, type MirrorFiles } from "../src/mirrors.ts";
+import { ENFORCED_BY_AGENT, MirrorManager, MirrorsBusy, QUOTA_POLL_MS, SMALL_TIER_MIRRORS, checkQuota, measureVolume, mirrorOptions, mirrorSpecHash, realMirrorFiles, startMirror, type MirrorDeps, type MirrorFiles } from "../src/mirrors.ts";
 import { TEST_VERSIONS, dockerCalls, fakeExec, memLockFs, quietLog, withTmp, type Call } from "./helpers.ts";
 import { MirrorLock } from "../src/mirror-lock.ts";
 import { readdirSync, statSync } from "node:fs";
@@ -699,4 +699,63 @@ test("#27 (review S3): a mirror whose wipe failed is stopped, NOT started again 
   assert.ok(runOf(busy.exec.calls, "dns"), "the others are started as usual");
   const noStart = fakeEngine({ fail: (c) => (c.cmd === "docker" && c.args.includes("run") && c.args.includes("sdrr-mirror-pypi") ? { code: 125, stderr: "boom" } : undefined) });
   assert.deepEqual(await new MirrorManager(noStart.d, mirrorCatalog()).purgeAll(), { purged: true, failed: ["pypi: start failed: couldn't start it: boom"] });
+});
+
+// ---------------------------------------------------------------- #40 B4: a quota round never stalls preflight unboundedly
+
+test("B4: ensure() waits at most lockWaitMs for a quota round in progress, then fails closed with MirrorsBusy and never acts late", async () => {
+  const eng = fakeEngine();
+  const busy = await settled({ ...eng.d, lockWaitMs: 50 }); // first quota round done
+  const raw = eng.exec.run.bind(eng.exec);
+  // The next round's `du` hangs (a slow disk, a huge cache volume) until released.
+  let release2!: () => void;
+  const gate2 = new Promise<void>((r) => { release2 = r; });
+  eng.exec.run = async (cmd, args, o) => { if (cmd === "du") await gate2; return raw(cmd, args, o); };
+  eng.running.clear(); // every mirror needs a start: an ensure that ran would `docker run`
+  const runsBefore = eng.exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run").length;
+  const round = busy.checkQuotas();
+  const t0 = Date.now();
+  const got = await Promise.race([busy.ensure().then(() => "resolved", (e: unknown) => e), new Promise((r) => setTimeout(() => r("hung"), 1500))]);
+  assert.ok(got instanceof MirrorsBusy, `ensure() must give up (got ${String(got)})`);
+  assert.match((got as Error).message, /quota round or a purge\) is still running after 0 s: retrying soon/);
+  assert.ok(Date.now() - t0 < 1000, "bounded by lockWaitMs, not by the du runs");
+  release2();
+  await round;
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(eng.exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run").length, runsBefore, "the ensure that gave up never ran after the round");
+  // The next ensure runs normally once the chain is free.
+  assert.deepEqual(await busy.ensure(), []);
+  assert.ok(eng.exec.calls.filter((c) => c.cmd === "docker" && c.args[2] === "run").length > runsBefore);
+});
+
+test("B4: an idle chain doesn't make ensure() busy (lockWaitMs 0 still runs it)", async () => {
+  const eng = fakeEngine();
+  const mm = await settled(eng.d); // lockWaitMs: 0
+  assert.deepEqual(await mm.ensure(), []);
+});
+
+test("B4: both du runs of one measurement share one time budget; past it the volume is unmeasurable and the mirror is stopped (fail closed)", async () => {
+  let clock = 1_000_000;
+  const timeouts: number[] = [];
+  const eng = fakeEngine();
+  const raw = eng.exec.run.bind(eng.exec);
+  eng.exec.run = async (cmd, args, o) => {
+    if (cmd === "du") { timeouts.push(o?.timeoutMs ?? -1); clock += 250_000; } // each run takes 250 s of the fake clock
+    return raw(cmd, args, o);
+  };
+  const d: MirrorDeps = { ...eng.d, now: () => clock, duBudgetMs: 300_000 };
+  // The first run gets the whole budget, the second only what is left (50 s).
+  await assert.doesNotReject(measureVolume(d, npm()));
+  assert.deepEqual(timeouts, [300_000, 50_000]);
+  // A first run that used it all: the second never runs, the measurement fails, the round stops the mirror.
+  timeouts.length = 0;
+  eng.exec.run = async (cmd, args, o) => {
+    if (cmd === "du") { timeouts.push(o?.timeoutMs ?? -1); clock += 300_000; }
+    return raw(cmd, args, o);
+  };
+  await assert.rejects(measureVolume(d, npm()), /no time left of the 300 s measurement budget/);
+  assert.deepEqual(timeouts, [300_000]);
+  const o = await checkQuota(d, npm(), restartWith(d));
+  assert.equal(o.kind, "stopped");
+  assert.match(o.kind === "stopped" ? o.reason : "", /can't measure its volume .*no time left/);
 });

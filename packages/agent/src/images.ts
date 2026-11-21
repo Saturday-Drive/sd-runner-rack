@@ -26,7 +26,8 @@ export function digestOf(ref: string): string | null {
   return DIGEST_REF_RE.exec(ref)?.[2] ?? null;
 }
 
-export interface ImageState { wanted: string; ready: string | null; pulling: boolean; lastError: string | null }
+/** lastCheckFailed: the last error came from the CHECK after a completed pull (digest mismatch, signature), not from the pull itself. */
+export interface ImageState { wanted: string; ready: string | null; pulling: boolean; lastError: string | null; lastCheckFailed?: boolean }
 
 export class ImageManager {
   private readonly docker: Docker;
@@ -62,26 +63,52 @@ export class ImageManager {
    * background). An image becomes `ready` only after its pull completed and
    * its digest checked out (and its signature, when a verifier is set).
    */
-  async refresh(): Promise<void> {
+  refresh(): Promise<void> {
+    // One round at a time: a caller that arrives while one runs (start-up
+    // awaiting its first round, #40 B3, next to the background loop) waits
+    // for THAT round instead of returning at once past flavors it is pulling.
+    if (!this.inflight) this.inflight = this.refreshNow().finally(() => { this.inflight = null; });
+    return this.inflight;
+  }
+
+  private inflight: Promise<void> | null = null;
+
+  private async refreshNow(): Promise<void> {
     for (const [flavor, s] of this.state) {
       if (s.ready === s.wanted || s.pulling) continue;
       s.pulling = true;
+      let checking = false;
       try {
         if (!(await this.present(s.wanted))) await this.docker.pull(s.wanted);
+        checking = true;
         if (!(await this.present(s.wanted))) throw new Error("digest mismatch after pull");
         if (this.verify && !(await this.verify(s.wanted))) throw new Error("signature verification failed");
         const old = s.ready;
         s.ready = s.wanted;
         s.lastError = null;
+        s.lastCheckFailed = false;
         this.log(`image ${flavor}: now ${s.wanted}`);
         if (old && old !== s.wanted) await this.docker.removeImage(old).catch(() => undefined);
       } catch (e) {
         s.lastError = String((e as Error).message ?? e);
+        s.lastCheckFailed = checking;
         this.log(`image ${flavor}: pull of ${s.wanted} failed: ${s.lastError}`);
       } finally {
         s.pulling = false;
       }
     }
+  }
+
+  /**
+   * Why this flavor isn't ready, when its last attempt failed and none is
+   * running now: `check` = the image arrived but failed its digest or
+   * signature check (a problem to report), else the pull itself failed (a
+   * network error: retried by the next round). null: ready, pulling, or not tried yet.
+   */
+  failure(flavor: Flavor): { error: string; check: boolean } | null {
+    const s = this.state.get(flavor);
+    if (!s || s.ready || s.pulling || s.lastError === null) return null;
+    return { error: s.lastError, check: s.lastCheckFailed === true };
   }
 
   /** The image a new job of this flavor uses now (null if none is ready yet). */

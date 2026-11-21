@@ -11,12 +11,18 @@
  * copies are made as new 0600 files (a setuid bit the job set never survives).
  * Race-free in practice: these reads happen after the job's container is
  * gone, so nothing is left that could swap a path between check and use.
+ * The one exception is jobStarted (#40 B1), which lists the names in a LIVE
+ * container's `diag` (its own bind-mount target, which the job can't
+ * replace): it opens nothing, and its answer is latched before any job code
+ * runs.
  */
 
+import { randomBytes } from "node:crypto";
 import {
-  chownSync, closeSync, constants as FS, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, rmSync, writeSync,
+  chownSync, closeSync, constants as FS, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, writeSync,
 } from "node:fs";
-import { join } from "node:path";
+import { rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { SCRATCH_MOUNTS, printable } from "@sdrr/isolation";
 
 /** Subdirectories of a job's scratch that the job writes (mounted rw). */
@@ -51,15 +57,80 @@ export function makeScratch(root: string, id: string, owner: ScratchOwner, deps:
   return base;
 }
 
-/** Remove a scratch dir. Never throws (it runs in finally blocks); returns whether it's gone. */
+/**
+ * Where removed scratch goes before it is deleted: `<scratch root>/.trash`.
+ * Same directory tree, so the same filesystem (on the SSD, never tmpfs:
+ * preflight checks the scratch root) and the rename is atomic. A job id can
+ * never be `.trash` (makeScratch's id must start with [a-z0-9]).
+ */
+export const TRASH_DIR = ".trash";
+
+/** Deletions still running (tests await them with scratchTrashIdle). */
+const deleting = new Set<Promise<void>>();
+
+/** Resolves once every background deletion started so far has finished. */
+export async function scratchTrashIdle(): Promise<void> {
+  while (deleting.size) await Promise.all([...deleting]);
+}
+
+/** Delete a path in the background (fs/promises: off the event loop's thread). Logged on failure, never throws. */
+function deleteInBackground(path: string, log: (m: string) => void): void {
+  const p: Promise<void> = rm(path, { recursive: true, force: true })
+    .catch((e: NodeJS.ErrnoException) => log(`WARNING: couldn't delete ${path} (${e.code ?? e}); the next start-up sweep retries`))
+    .finally(() => { deleting.delete(p); });
+  deleting.add(p);
+}
+
+/**
+ * Remove a scratch dir without blocking the root event loop (#40 B5): one
+ * rename into `<root>/.trash/` (instant, the job's tree leaves its place at
+ * once), then a background delete. A synchronous rmSync of a big _work tree
+ * would stall every slot, the heartbeat and the rules re-check for as long
+ * as it took. Never throws (it runs in finally blocks); returns whether the
+ * dir is gone from its place. Like before, it never follows a link: rename
+ * moves the entry itself, and rm removes links, never their targets.
+ */
 export function removeScratch(path: string, log: (m: string) => void): boolean {
+  const trash = join(dirname(path), TRASH_DIR);
   try {
-    rmSync(path, { recursive: true, force: true });
+    mkdirSync(trash, { recursive: true, mode: 0o700 });
+    const dest = join(trash, `${basename(path)}-${randomBytes(4).toString("hex")}`);
+    renameSync(path, dest);
+    deleteInBackground(dest, log);
     return true;
   } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT" && !existsSync(path)) return true; // already gone
     log(`WARNING: couldn't remove ${path} (${(e as NodeJS.ErrnoException).code ?? e})`);
     return false;
   }
+}
+
+/** Start-up: delete whatever an earlier run left in `<root>/.trash` (in the background). */
+export function sweepTrash(root: string, log: (m: string) => void): void {
+  const trash = join(root, TRASH_DIR);
+  let st;
+  try { st = lstatSync(trash); } catch { return; }
+  if (!st.isDirectory()) { deleteInBackground(trash, log); return; } // not ours as made: remove the entry itself
+  let names: string[] = [];
+  try { names = readdirSync(trash); } catch { return; }
+  for (const n of names) deleteInBackground(join(trash, n), log);
+}
+
+/**
+ * Has the runner in this (live) scratch started a job? (#40 B1) The runner
+ * starts Runner.Worker only when GitHub assigns it a job, and the worker
+ * opens its own `_diag/Worker_<date>-<time>-utc.log` (🔶 the runner's
+ * layout, checked on s5). Only names are read: `diag` is lstat'ed (a
+ * symlink is refused, as everywhere in scratch) and listed, nothing is
+ * opened. Before a job starts no job code runs in the sandbox, so nothing
+ * but the runner can have written there; afterwards the answer no longer
+ * matters (the agent latches the first "yes"). Any doubt is false: the
+ * runner then counts as idle and is recycled at the idle cap (fail safe).
+ */
+export function jobStarted(scratch: string, log: (m: string) => void): boolean {
+  const dir = scratchPath(scratch, "diag", "dir", log);
+  if (!dir) return false;
+  try { return readdirSync(dir).some((n) => n.startsWith("Worker_") && DIAG_NAME_RE.test(n)); } catch { return false; }
 }
 
 /**
