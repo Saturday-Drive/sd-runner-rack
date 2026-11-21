@@ -418,6 +418,10 @@ echo "export SDRR_WP_CLI_PREFIX='env '"
 `);
   exe(join(bin, "wp"), `#!/usr/bin/env bash\necho "wp $*" >> "${log}"\n`);
   const tk = join(d, "toolkit");
+  // Like the real snapshot (wp/e2e/toolkit/package.json, no "type"): its own package.json
+  // makes bin/cli.js CommonJS wherever TMPDIR is, never an ancestor package.json.
+  mkdirSync(tk, { recursive: true });
+  writeFileSync(join(tk, "package.json"), JSON.stringify({ name: "@ninja-forms/e2e-testing-toolkit", version: "1.1.0" }));
   exe(join(tk, "bin", "cli.js"), `#!/usr/bin/env node
 const fs = require("fs");
 fs.appendFileSync(${JSON.stringify(log)}, "toolkit " + process.argv.slice(2).join(" ") + "\\n");
