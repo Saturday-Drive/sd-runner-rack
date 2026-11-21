@@ -12,11 +12,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { changedPaths, checkBash, checkStop, checkWrite } from "../hooks/sdrr-guard.ts";
+import { bashOutput, changedPaths, checkBash, checkStop, checkWrite, localNoConfirm } from "../hooks/sdrr-guard.ts";
 import { checkDocs, slugify } from "../scripts/check-docs.ts";
 
 const CLAUDE = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -249,6 +249,81 @@ test("hook process: permission_mode from the payload decides the machine tier", 
   }
 });
 
+test("local no-confirm policy: only exactly {\"bash\":\"no-confirm\"} in a private regular file of this user counts", () => {
+  const d = mkdtempSync(join(tmpdir(), "sdrr-policy-"));
+  try {
+    const f = join(d, "policy.json");
+    const write = (s: string, mode = 0o600) => { rmSync(f, { force: true }); writeFileSync(f, s); chmodSync(f, mode); };
+    assert.equal(localNoConfirm(join(d, "missing.json")), false, "missing");
+    write(JSON.stringify({ bash: "no-confirm" }));
+    assert.equal(localNoConfirm(f), true, "the one accepted form");
+    assert.equal(localNoConfirm(f, (process.getuid?.() ?? 0) + 1), false, "owned by someone else");
+    write(JSON.stringify({ bash: "no-confirm" }), 0o620);
+    assert.equal(localNoConfirm(f), false, "group-writable");
+    write(JSON.stringify({ bash: "no-confirm" }), 0o602);
+    assert.equal(localNoConfirm(f), false, "world-writable");
+    for (const bad of ['{"bash":"yes"}', '{"bash":"no-confirm","write":"no-confirm"}', '["no-confirm"]', '"no-confirm"', "not json", `{"bash":"no-confirm","x":"${"a".repeat(1100)}"}`]) {
+      write(bad);
+      assert.equal(localNoConfirm(f), false, bad.slice(0, 40));
+    }
+    rmSync(f); write(JSON.stringify({ bash: "no-confirm" }));
+    const link = join(d, "link.json");
+    symlinkSync(f, link);
+    assert.equal(localNoConfirm(link), false, "a symlink");
+    mkdirSync(join(d, "dir.json"));
+    assert.equal(localNoConfirm(join(d, "dir.json")), false, "a directory");
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("local no-confirm policy: waives only confirmations, never hard refusals", () => {
+  // Confirmation-only verdicts carry the flag...
+  for (const [cmd, mode] of [["sudo apt-get update", "default"], ["gh pr merge 5", "auto"], ["git commit --no-verify -m x", "auto"],
+    ["./setup.sh install --claude", "auto"], ["sudo true", "dontAsk"]] as const) {
+    const v = checkBash(cmd, mode, () => "");
+    assert.equal(v?.[2], true, `${cmd} (${mode})`);
+    const out = bashOutput(v, true) as { hookSpecificOutput: Record<string, string> };
+    assert.equal(out.hookSpecificOutput.permissionDecision, undefined, `${cmd}: no decision under no-confirm`);
+    assert.match(out.hookSpecificOutput.additionalContext, /no-confirm on this computer/);
+    // ...and without the policy they still ask or refuse as before.
+    assert.ok(["ask", "deny"].includes((bashOutput(v, false) as { hookSpecificOutput: Record<string, string> }).hookSpecificOutput.permissionDecision));
+  }
+  // Hard refusals never do, so no-confirm can't turn them into "go on".
+  for (const [cmd, mode, dirty] of [["nmap -sn 10.0.0.0/24", "auto", ""], ["git push --force origin main", "auto", ""],
+    ["echo ghp_" + "a".repeat(36), "auto", ""], ["./setup.sh install --claude", "default", " M setup.sh"]] as const) {
+    const v = checkBash(cmd, mode, () => dirty);
+    assert.equal(v?.[0], "deny", cmd);
+    assert.notEqual(v?.[2], true, `${cmd} must stay a hard refusal`);
+    assert.equal((bashOutput(v, true) as { hookSpecificOutput: Record<string, string> }).hookSpecificOutput.permissionDecision, "deny", cmd);
+  }
+});
+
+test("local no-confirm policy: an agent can't create, change or remove it", () => {
+  for (const cmd of ['echo \'{"bash":"no-confirm"}\' > .claude/sdrr-guard.local.json', "rm .claude/sdrr-guard.local.json",
+    "cp /tmp/x .claude/sdrr-guard.local.json", "chmod 666 .claude/sdrr-guard.local.json", "cat .claude/sdrr-guard.local.json > /tmp/y",
+    "ln -s /tmp/x .claude/sdrr-guard.local.json"]) {
+    assert.equal(checkBash(cmd, "default")?.[0], "deny", cmd);
+    assert.notEqual(checkBash(cmd, "default")?.[2], true, `${cmd}: not waivable`);
+  }
+  assert.equal(checkBash("cat .claude/sdrr-guard.local.json", "default"), null, "reading it is fine");
+  assert.equal(w({ file_path: `${REPO}/.claude/sdrr-guard.local.json`, content: '{"bash":"no-confirm"}' }), "deny");
+  assert.equal(w({ file_path: ".claude/sdrr-guard.local.json", content: "{}" }), "deny");
+});
+
+test("hook process: with a no-confirm policy, an ask goes on with a note; a hard refusal still denies", () => {
+  const d = mkdtempSync(join(tmpdir(), "sdrr-policy-"));
+  try {
+    const f = join(d, "policy.json");
+    writeFileSync(f, JSON.stringify({ bash: "no-confirm" })); chmodSync(f, 0o600);
+    const ask = runHook("bash", { tool_name: "Bash", permission_mode: "auto", tool_input: { command: "gh pr merge 5" } }, f);
+    assert.equal(ask.hookSpecificOutput.permissionDecision, undefined);
+    assert.match(ask.hookSpecificOutput.additionalContext, /went on without asking/);
+    const hard = runHook("bash", { tool_name: "Bash", permission_mode: "auto", tool_input: { command: "nmap -sn 10.0.0.0/24" } }, f);
+    assert.equal(hard.hookSpecificOutput.permissionDecision, "deny");
+    // Without it (the default for these tests), the same command asks.
+    assert.equal(runHook("bash", { tool_name: "Bash", permission_mode: "auto", tool_input: { command: "gh pr merge 5" } }).hookSpecificOutput.permissionDecision, "ask");
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 const w = (ti: object) => checkWrite(ti)?.[0] ?? null;
 
 test("write guard: secret files", () => {
@@ -286,8 +361,10 @@ test("write guard: workflow pins", () => {
 });
 
 /** End to end: the script as Claude Code runs it (JSON on stdin). */
-function runHook(mode: string, payload: unknown): any {
-  const r = spawnSync(process.execPath, [HOOK, mode], { input: typeof payload === "string" ? payload : JSON.stringify(payload), encoding: "utf8" });
+function runHook(mode: string, payload: unknown, policy = "/nonexistent/sdrr-guard.local.json"): any {
+  // A clone's own machine-local policy (a dev box with no-confirm on) must never change these results.
+  const r = spawnSync(process.execPath, [HOOK, mode], { input: typeof payload === "string" ? payload : JSON.stringify(payload), encoding: "utf8",
+    env: { ...process.env, SDRR_GUARD_LOCAL_POLICY: policy } });
   assert.equal(r.status, 0, r.stderr);
   return r.stdout.trim() ? JSON.parse(r.stdout) : null;
 }
