@@ -27,8 +27,8 @@ test("happy path: enroll, approve, watchdog, JIT, heartbeat, revoke", async () =
   if (!jit.ok) return;
   assert.equal(jit.value.runner_name, `sdrr-${m.id}-0-1`);
   assert.deepEqual(jit.value.labels, ["self-hosted", "sd-rack", "linux", "x64", "cpus-4", "ram-8gb", "x64-v3", "ssd", "img-node"]);
-  // The installation token was scoped down to self-hosted runners.
-  assert.deepEqual(w.gh.lastTokenPermissions, { organization_self_hosted_runners: "write", metadata: "read" });
+  // The installation token was scoped down to self-hosted runners, metadata and members (read; #40 S1).
+  assert.deepEqual(w.gh.lastTokenPermissions, { organization_self_hosted_runners: "write", metadata: "read", members: "read" });
 
   const hb = await w.signed(m, "POST", "/heartbeat", w.hb({ flavors: ["base", "node", "php"] }));
   assert.equal(hb.status, 200);

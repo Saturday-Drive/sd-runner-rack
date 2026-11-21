@@ -39,11 +39,12 @@ import {
 import { BodyTooLarge, bearer, clientKey, decoder, fail, json, readBody } from "./http.ts";
 import type { R2Bucket } from "./env.ts";
 import type { Store, MachineRow } from "./store.ts";
-import type { GitHubApp, GitHubUsers, Runner } from "./github.ts";
+import { GitHubError, type GitHubApp, type GitHubUsers, type Membership, type Runner } from "./github.ts";
 import type { Alerter } from "./alerts.ts";
 import { verifyActionsToken, type JwksCache } from "./oidc.ts";
 import { checkGroup, mintingAllowed, type Verdict } from "./watchdog.ts";
 import { LOG_RETENTION_DAYS, LogRejected, LogTooLarge, processLog } from "./logs.ts";
+import type { IsolateCache } from "./cache.ts";
 
 // ---------------------------------------------------------------- limits
 
@@ -58,6 +59,16 @@ export const LIMITS = {
   enrollFinishPerIpPerHour: 30,
   openEnrollmentsMax: 50,
   userCallsPerIpPerHour: 300,
+  /**
+   * Every /jit an approved machine sends (outdated and slot_busy answers
+   * included): bounds the D1 and GitHub work one machine can cause.
+   */
+  jitRequestsPerMachinePerHour: 240,
+  /**
+   * JIT configs actually attempted (the slot was free and is being
+   * reserved). A slot_busy retry never counts here (#40 B5), so a slot
+   * waiting for its previous runner can't use up the mint budget.
+   */
   jitPerMachinePerHour: 60,
   heartbeatsPerMachinePerHour: 240,
   logsPerMachinePerHour: 240,
@@ -72,6 +83,25 @@ export const LIMITS = {
   ownerRecheckMs: DAY,
   /** Pending machines and enrollment records older than this are purged. */
   staleAfterMs: 7 * DAY,
+  /**
+   * A log reservation (complete = 0) older than this is abandoned (the
+   * Worker died between the reservation and the R2 write) and is dropped,
+   * so the upload can be retried (#40 B5). An R2 write of an 8 MiB object
+   * takes seconds; a Worker request can't run anywhere near this long.
+   */
+  logReservationStaleMs: 10 * 60 * 1000,
+  /** Closed JIT rows older than this are pruned (longer than log retention: /logs checks the row). */
+  jitRetentionMs: 30 * DAY,
+  /** How often the same owner whose membership is unknown is alerted about (#40 S1). */
+  ownerUnknownAlertMs: DAY,
+  /** After an "unknown" owner answer, GitHub isn't asked again for this machine for this long (fail closed meanwhile). */
+  ownerUnknownRetryMs: 5 * 60 * 1000,
+  /**
+   * /jit requests that reach the GitHub-backed checks (the owner recheck and
+   * the slot's previous runner): slot_busy retries count here, so they stay
+   * bounded in GitHub calls, but not against jitPerMachinePerHour (review of #40).
+   */
+  jitGithubChecksPerMachinePerHour: 120,
 } as const;
 
 /** Sandbox runtimes a machine may enroll with (SANDBOX.md: never plain runc). */
@@ -103,6 +133,8 @@ export interface Deps {
   jwks: JwksCache;
   settings: Settings;
   now: () => Date;
+  /** Per-isolate caches (cache.ts): the heartbeat's verdict hint and /capacity's runner list. Never the /jit gate. */
+  cache: IsolateCache;
 }
 
 // ---------------------------------------------------------------- small helpers
@@ -238,15 +270,25 @@ export class Broker {
 
   /** A signed machine request → that machine (never a revoked one). */
   private async machineAuth(req: Request, url: URL, raw: Bytes): Promise<MachineRow> {
+    // One SELECT for the key AND the row (#40 P2): the row read to find the
+    // key is the row returned, so there is no second read to race with.
+    let row: MachineRow | null = null;
     const v = await verifyRequest({
       method: req.method, path: url.pathname + url.search, body: raw,
-      header: (n) => req.headers.get(n), publicKeyFor: (id) => this.d.store.publicKeyFor(id),
+      header: (n) => req.headers.get(n),
+      publicKeyFor: async (id) => {
+        row = await this.d.store.getMachine(id);
+        // Same rule as Store.publicKeyFor: a revoked machine has no key.
+        return row && row.status !== "revoked" ? row.public_key : null;
+      },
       nonces: this.d.store, now: this.d.now(),
     });
     // One answer for every failure: no oracle telling which part was wrong.
     if (!v.ok) stop(401, "unauthorized", "bad or missing machine signature");
-    const machine = await this.d.store.getMachine((v as { ok: true; machineId: string }).machineId);
-    if (!machine || machine.status === "revoked") stop(401, "unauthorized", "bad or missing machine signature");
+    const machine = row as MachineRow | null;
+    if (!machine || machine.id !== (v as { ok: true; machineId: string }).machineId || machine.status === "revoked") {
+      stop(401, "unauthorized", "bad or missing machine signature");
+    }
     return machine as MachineRow;
   }
 
@@ -257,9 +299,21 @@ export class Broker {
     if (!token) stop(401, "unauthorized", "a GitHub user token is required");
     const login = await this.d.users.login(token!);
     if (!login) stop(401, "unauthorized", "GitHub didn't accept the token");
-    if (!(await this.d.users.isOrgMember(login!))) stop(403, "forbidden", `not an active member of ${ORG}`);
-    if (needAdmin && !(await this.d.users.isAdmin(login!))) stop(403, "forbidden", "rack admins only");
+    if (!(await this.membership(() => this.d.users.isOrgMember(login!)))) stop(403, "forbidden", `not an active member of ${ORG}`);
+    if (needAdmin && !(await this.membership(() => this.d.users.isAdmin(login!)))) stop(403, "forbidden", "rack admins only");
     return login!;
+  }
+
+  /**
+   * A membership lookup for a person's request. GitHub refusing the lookup
+   * itself (a 403 for a token without Members, a 5xx) is a GitHub error
+   * (502), not "you're not a member" and not an opaque 500 (#40 S1).
+   */
+  private async membership(f: () => Promise<boolean>): Promise<boolean> {
+    try { return await f(); } catch (e) {
+      if (e instanceof GitHubError) return stop(502, "github_error", "GitHub refused the membership lookup");
+      throw e;
+    }
   }
 
   private async rate(key: string, limit: number): Promise<void> {
@@ -268,24 +322,52 @@ export class Broker {
 
   /**
    * Is the machine's owner still in the org? Checked at most daily with the
-   * installation token (the owner isn't present to lend a token). A machine
-   * whose owner left is flagged for good: unhealthy, no JIT configs, alert.
-   * Returns false if the owner is gone. GitHub errors throw (the caller decides).
+   * installation token (the owner isn't present to lend a token).
+   *
+   *   "member"   checked (or checked within the day)
+   *   "left"     GitHub's DEFINITIVE answer is "not a member"
+   *              (GitHubClient.ownerMembership): flagged for good, unhealthy,
+   *              no JIT configs, alert. Only this answer may ever call
+   *              markOwnerLeft (#40 S1)
+   *   "unknown"  anything else: a 403 or 404 that isn't definitive (a token
+   *              without Members), a contradiction, a GitHub error or a
+   *              redirect. Never a lockout: owner_checked_at is not moved,
+   *              so the next request asks again; it is audited and alerted
+   *              (at most daily per machine). The caller fails closed for
+   *              that request (/jit: github_error).
    */
-  private async ownerStillMember(machine: MachineRow): Promise<boolean> {
-    if (machine.owner_left_at) return false;
+  private async ownerStillMember(machine: MachineRow): Promise<"member" | "left" | "unknown"> {
+    if (machine.owner_left_at) return "left";
     const now = this.d.now();
-    if (machine.owner_checked_at && now.getTime() - Date.parse(machine.owner_checked_at) < LIMITS.ownerRecheckMs) return true;
-    const member = await this.d.github.isOrgMemberLogin(machine.owner);
-    if (member) {
+    if (machine.owner_checked_at && now.getTime() - Date.parse(machine.owner_checked_at) < LIMITS.ownerRecheckMs) return "member";
+    // An "unknown" answer is remembered for ownerUnknownRetryMs: while GitHub
+    // can't answer (e.g. the App lacks Members), every /jit and heartbeat
+    // doesn't spend 1-3 more GitHub calls on the same question.
+    const unknownAt = await this.d.store.getState(`owner_unknown_at:${machine.id}`);
+    const unknownMs = unknownAt ? Date.parse(unknownAt) : Number.NaN;
+    if (!Number.isNaN(unknownMs) && now.getTime() >= unknownMs && now.getTime() - unknownMs < LIMITS.ownerUnknownRetryMs) return "unknown";
+    let answer: Membership;
+    try { answer = await this.d.github.ownerMembership(machine.owner); } catch { answer = "unknown"; }
+    if (answer === "unknown") await this.d.store.setState(`owner_unknown_at:${machine.id}`, iso(now));
+    if (answer === "member") {
       await this.d.store.markOwnerChecked(machine.id, iso(now));
-      return true;
+      return "member";
+    }
+    if (answer === "unknown") {
+      const key = `owner_unknown_alerted:${machine.id}`;
+      const last = await this.d.store.getState(key);
+      if (!last || now.getTime() - Date.parse(last) >= LIMITS.ownerUnknownAlertMs || Number.isNaN(Date.parse(last))) {
+        await this.d.store.setState(key, iso(now));
+        await this.audit(iso(now), "machine.owner_unknown", "system", machine.id, { owner: machine.owner });
+        await this.alert(`machine ${machine.id}: couldn't confirm that its owner ${machine.owner} is still in ${ORG} (check the App's Members: read permission); no jobs until GitHub answers`);
+      }
+      return "unknown";
     }
     await this.d.store.markOwnerLeft(machine.id, iso(now));
     await this.d.store.transition(machine.id, ["approved"], "unhealthy", iso(now));
     await this.audit(iso(now), "machine.owner_left", "system", machine.id, { owner: machine.owner });
     await this.alert(`machine ${machine.id}: its owner ${machine.owner} is no longer in ${ORG}; it gets no more jobs (revoke it)`);
-    return false;
+    return "left";
   }
 
   // ---------------------------------------------------------------- enrollment
@@ -332,7 +414,7 @@ export class Broker {
     if (!token) stop(401, "unauthorized", "a GitHub user token is required");
     const login = await this.d.users.login(token!);
     if (!login) stop(401, "unauthorized", "GitHub didn't accept the token");
-    if (!(await this.d.users.isOrgMember(login!))) stop(403, "forbidden", `not an active member of ${ORG}`);
+    if (!(await this.membership(() => this.d.users.isOrgMember(login!)))) stop(403, "forbidden", `not an active member of ${ORG}`);
     // The token is not used again and is not stored.
     if (!(await this.d.store.consumeEnrollment(enr.id))) stop(404, "not_found", "unknown or expired enrollment");
     await this.d.store.insertMachine({
@@ -390,7 +472,11 @@ export class Broker {
     const now = this.d.now();
     await this.d.store.touch(machine.id, iso(now));
     if (!mayRequestJit(machine.status)) stop(403, "forbidden", `machine is ${machine.status}; only approved machines get JIT configs`);
-    if (r.slot >= slotsFor(machine.facts)) stop(400, "bad_request", `slot ${r.slot} is beyond this machine's ${slotsFor(machine.facts)} slot(s)`);
+    // Its own code (#40 B2), not forbidden or bad_request: the machine is fine,
+    // this slot isn't one of its slots by the RAM recorded at enrollment
+    // (the agent counts from live RAM, which may have grown). The agent stops
+    // asking for this slot (sticky) instead of flapping its health.
+    if (r.slot >= slotsFor(machine.facts)) stop(409, "slot_out_of_range", `slot ${r.slot} is beyond this machine's ${slotsFor(machine.facts)} slot(s) (from the RAM recorded at enrollment)`);
     const cfg = this.d.config;
     if (!runnerGroupConfigured(cfg)) stop(503, "rack_paused", "the runner group isn't configured yet");
     const gate = mintingAllowed(await this.watchdogVerdict(), now.getTime());
@@ -399,7 +485,7 @@ export class Broker {
     // outdated (or keeps asking) can never call /jit more often than the limit.
     // A pending/revoked machine is answered above without counting, as before:
     // its agent polls every PAUSED_POLL_MS and must see `forbidden`, not 429.
-    await this.rate(`jit:${machine.id}`, LIMITS.jitPerMachinePerHour);
+    await this.rate(`jit-req:${machine.id}`, LIMITS.jitRequestsPerMachinePerHour);
     // One rack configuration (rack-config.ts): no published config/rack.json,
     // or an invalid one, means no JIT configs at all; a machine on another
     // config hash or an older agent gets none until it updates. Decided from
@@ -410,16 +496,25 @@ export class Broker {
     if (!rack.value) return stop(503, "rack_paused", "config/rack.json isn't published yet (rack_config_version 0)");
     const standing = rackStanding(machine, rack.value);
     if (standing.standing === "outdated") stop(409, "outdated", `this machine is outdated: ${standing.reason}; ${OUTDATED_FIX}`);
-    let ownerOk: boolean;
-    try { ownerOk = await this.ownerStillMember(machine); } catch { return stop(502, "github_error", "couldn't confirm the owner's org membership"); }
-    if (!ownerOk) stop(403, "forbidden", "the machine's owner is no longer in the org");
+    // GitHub-backed checks from here (owner recheck, the slot's previous
+    // runner): bounded per machine, slot_busy retries included.
+    await this.rate(`jit-gh:${machine.id}`, LIMITS.jitGithubChecksPerMachinePerHour);
+    const owner = await this.ownerStillMember(machine);
+    if (owner === "unknown") stop(502, "github_error", "couldn't confirm the owner's org membership");
+    if (owner === "left") stop(403, "forbidden", "the machine's owner is no longer in the org");
 
     await this.freeSlot(machine.id, r.slot, now);
-    if ((await this.d.store.countOpenJit()) >= this.d.settings.maxRackRunners) stop(503, "rack_full", "the rack is at its runner ceiling");
+    // Counted only now (#40 B5): a slot_busy answer above never uses up the
+    // mint budget; jitRequestsPerMachinePerHour above bounds every request.
+    await this.rate(`jit:${machine.id}`, LIMITS.jitPerMachinePerHour);
 
     const n = await this.d.store.nextRunnerN(machine.id);
     const name = runnerName(machine.id, r.slot, n);
-    if (!(await this.d.store.reserveSlot(name, machine.id, r.slot, iso(now)))) stop(409, "slot_busy", "another JIT request for this slot won");
+    // The ceiling and the slot reservation in one statement (#40 B5): never a
+    // check-then-insert two concurrent requests could both pass.
+    const reserved = await this.d.store.reserveSlotUnderCeiling(name, machine.id, r.slot, iso(now), this.d.settings.maxRackRunners);
+    if (reserved === "full") stop(503, "rack_full", "the rack is at its runner ceiling");
+    if (reserved === "busy") stop(409, "slot_busy", "another JIT request for this slot won");
     // The flavor RAM floor (shared labels.ts FLAVOR_MIN_RAM_CLASS_GB), applied
     // again to what is minted: deriveLabels already leaves img-wp-e2e out below
     // the 8 GB class, but a row stored by an older broker could still carry it.
@@ -458,29 +553,55 @@ export class Broker {
     const r = parse(raw, heartbeatRequest);
     const now = this.d.now();
     await this.rate(`hb:${machine.id}`, LIMITS.heartbeatsPerMachinePerHour);
+    // The flavors re-derive the img-* labels (accepted risk, THREAT-MODEL
+    // "Remaining risks"; #40 S7). Written only when they changed (#40 P2).
     const facts: HardwareFacts = { ...machine.facts, flavors: r.flavors };
-    // An agent from before the version check sends none of these: recorded as null, so it stays outdated.
-    await this.d.store.recordHeartbeat(machine.id, iso(now), r.detail, r.runner_version, facts, deriveLabels(facts), {
-      agent_version: r.agent_version ?? null, agent_commit: r.agent_commit ?? null, rack_config_hash: r.rack_config_hash ?? null,
-    });
-    // Owner check: a GitHub error here doesn't fail the heartbeat (the JIT path fails closed on it).
+    const labels = deriveLabels(facts);
+    const changed = JSON.stringify(facts) !== JSON.stringify(machine.facts) || JSON.stringify(labels) !== JSON.stringify(machine.labels);
+    // Owner check first (it may flag the machine itself). "unknown" (a GitHub
+    // error, an ambiguous answer) doesn't fail the heartbeat or the machine's
+    // health: the /jit path fails closed on it.
     let ownerOk = !machine.owner_left_at;
+    let before = machine.status;
     if (ownerOk && machine.status !== "pending") {
-      try { ownerOk = await this.ownerStillMember(machine); } catch { /* re-checked on /jit */ }
+      const owner = await this.ownerStillMember(machine);
+      if (owner === "left") {
+        ownerOk = false;
+        // ownerStillMember already flipped approved → unhealthy, audited and alerted.
+        if (before === "approved") before = "unhealthy";
+      }
     }
     const healthy = r.healthy && r.isolation === "ok" && ownerOk;
-    let status = (await this.d.store.getMachine(machine.id))?.status ?? machine.status;
-    if (healthy && status === "unhealthy" && (await this.d.store.transition(machine.id, ["unhealthy"], "approved", iso(now)))) {
-      status = "approved";
+    // One UPDATE … RETURNING for the report, the changed facts and the
+    // approved ↔ unhealthy flip. An agent from before the version check
+    // sends none of the versions: recorded as null, so it stays outdated.
+    const status = (await this.d.store.heartbeatUpdate(machine.id, iso(now), r.detail, r.runner_version, changed ? { facts, labels } : null, {
+      agent_version: r.agent_version ?? null, agent_commit: r.agent_commit ?? null, rack_config_hash: r.rack_config_hash ?? null,
+    }, healthy)) ?? machine.status;
+    if (before === "unhealthy" && status === "approved") {
       await this.audit(iso(now), "machine.healthy", `machine:${machine.id}`, machine.id);
-    } else if (!healthy && status === "approved" && (await this.d.store.transition(machine.id, ["approved"], "unhealthy", iso(now)))) {
-      status = "unhealthy";
+    } else if (before === "approved" && status === "unhealthy") {
       await this.audit(iso(now), "machine.unhealthy", `machine:${machine.id}`, machine.id, { isolation: r.isolation, owner_ok: ownerOk });
       await this.alert(`machine ${machine.id} is unhealthy (isolation: ${r.isolation}${ownerOk ? "" : ", owner left the org"})`);
     }
-    const verdict = await this.watchdogVerdict();
+    const verdict = await this.cachedVerdict(now.getTime());
     const out: HeartbeatResponse = { status, paused_by_watchdog: !mintingAllowed(verdict, now.getTime()).allowed };
     return json(200, out);
+  }
+
+  /**
+   * The watchdog verdict for the heartbeat's `paused_by_watchdog` hint,
+   * cached per isolate for VERDICT_TTL_MS (#40 P2). Fail closed: a D1 error
+   * on a miss is "no verdict" (paused), never an error and never a pass.
+   * /jit never uses this: it reads the verdict fresh every time.
+   */
+  private async cachedVerdict(nowMs: number): Promise<Verdict | null> {
+    const hit = this.d.cache.getVerdict(nowMs);
+    if (hit !== undefined) return hit;
+    let v: Verdict | null;
+    try { v = await this.watchdogVerdict(); } catch { return null; }
+    this.d.cache.setVerdict(v, nowMs);
+    return v;
   }
 
   // ---------------------------------------------------------------- revoke
@@ -580,8 +701,16 @@ export class Broker {
     let idle = 0;
     if (runnerGroupConfigured(this.d.config) && mintingAllowed(await this.watchdogVerdict(), now.getTime()).allowed) {
       const want = labels!.map((l) => l.toLowerCase());
-      const matching = (await this.d.github.listRunners()).filter((r) => isRackRunnerName(r.name) && r.status === "online" && !r.busy
+      // The runner list, cached per isolate for RUNNERS_TTL_MS (#40 P3): one
+      // paginated listRunners() per 15 s instead of one per call, so
+      // /capacity can't use up the App's GitHub budget and starve /jit.
+      // Conservative: a runner counted by an earlier answer from this entry
+      // is claimed (that job is likely on its way to it) and not counted again.
+      const nowMs = now.getTime();
+      const entry = this.d.cache.getRunners(nowMs) ?? this.d.cache.setRunners(await this.d.github.listRunners(), nowMs);
+      const matching = entry.list.filter((r) => !entry.claimed.has(r.id) && isRackRunnerName(r.name) && r.status === "online" && !r.busy
         && want.every((l) => r.labels.map((x) => x.toLowerCase()).includes(l)));
+      const counted: Runner[] = [];
       // A flavor with a RAM floor (img-wp-e2e: the 8 GB class): a runner counts
       // only if its machine, by the RAM recorded at enrollment, meets the floor.
       // A runner minted with the label before the floor existed, on a machine
@@ -593,11 +722,14 @@ export class Broker {
         for (const r of matching) {
           const id = parseRunnerName(r.name)!.machineId;
           if (!ram.has(id)) ram.set(id, (await this.d.store.getMachine(id))?.facts.ram_gib ?? Number.NaN);
-          if (floored.every((f) => flavorAllowed(f, ram.get(id)!))) idle++;
+          if (floored.every((f) => flavorAllowed(f, ram.get(id)!))) counted.push(r);
         }
       } else {
-        idle = matching.length;
+        counted.push(...matching);
       }
+      idle = counted.length;
+      // One answer with capacity routes (at most) one job: claim one runner.
+      if (counted[0]) entry.claimed.add(counted[0].id);
     }
     const out: CapacityResponse = { labels: labels!, idle };
     return json(200, out);
@@ -614,6 +746,10 @@ export class Broker {
     await this.rate(`logs:${machine.id}`, LIMITS.logsPerMachinePerHour);
     if (parseRunnerName(r.runner_name)?.machineId !== machine.id) stop(403, "forbidden", "a machine may upload logs only for its own runners");
     if (!(await this.d.store.jitExists(machine.id, r.runner_name))) stop(403, "forbidden", "the broker never minted this runner for this machine");
+    // A reservation that never completed (#40 B5: the Worker died between the
+    // reservation and the R2 write) is abandoned after logReservationStaleMs,
+    // so this upload may take it over instead of a 409 for 14 days.
+    await this.d.store.releaseStaleLogs(iso(new Date(now.getTime() - LIMITS.logReservationStaleMs)), r.runner_name);
     if (await this.d.store.logExists(r.runner_name)) stop(409, "conflict", "logs for this runner are already stored");
     let gz: Bytes;
     let redactions: number;
@@ -624,7 +760,10 @@ export class Broker {
       if (e instanceof LogRejected) return stop(400, "bad_request", e.message);
       throw e;
     }
-    const key = `logs/${machine.id}/${r.runner_name}.tar.gz`;
+    // A key of its own per reservation: if a stale reservation is taken over
+    // (#40 B5), the old upload's late write lands on its own key, never on
+    // the new one's object, and its completion is refused below.
+    const key = `logs/${machine.id}/${r.runner_name}-${randomBase64Url(9)}.tar.gz`;
     const expires = after(now, LOG_RETENTION_DAYS * DAY);
     // Reserve first, write second: only the upload that wins the row writes the object.
     if (!(await this.d.store.reserveLog({ runner_name: r.runner_name, machine_id: machine.id, r2_key: key, bytes: gz.byteLength, stored_at: iso(now), expires_at: iso(expires) }))) {
@@ -633,10 +772,14 @@ export class Broker {
     try {
       await this.d.logs.put(key, gz, { httpMetadata: { contentType: "application/gzip" }, customMetadata: { machine: machine.id, runner: r.runner_name } });
     } catch {
-      await this.d.store.releaseLog(r.runner_name);
+      await this.d.store.releaseLog(r.runner_name, key);
       return stop(502, "storage_error", "couldn't store the logs");
     }
-    await this.d.store.completeLog(r.runner_name);
+    if (!(await this.d.store.completeLog(r.runner_name, key))) {
+      // Our reservation was taken over while we wrote: the other upload owns the row.
+      try { await this.d.logs.delete(key); } catch { /* an orphan object; nothing references it */ }
+      return stop(409, "conflict", "logs for this runner are already stored");
+    }
     await this.audit(iso(now), "logs.store", `machine:${machine.id}`, machine.id, { runner: r.runner_name, bytes: gz.byteLength, redactions });
     const out: LogsResponse = { stored: true, expires_at: iso(expires) };
     return json(201, out);
@@ -673,8 +816,9 @@ export class Broker {
 
     // 1. Watchdog.
     const previous = await this.watchdogVerdict();
-    const verdict = await checkGroup(this.d.config, this.d.github, at, this.d.config.restricted_workflows ?? null);
+    const verdict = await checkGroup(this.d.config, this.d.github, at);
     await s.setState("watchdog", JSON.stringify(verdict));
+    this.d.cache.setVerdict(verdict, now.getTime());
     await s.audit(at, verdict.ok ? "watchdog.ok" : "watchdog.drift", "watchdog", null, { problems: verdict.problems });
     if (!verdict.ok && (previous === null || previous.ok || previous.problems.join("|") !== verdict.problems.join("|"))) {
       await this.alert(`watchdog: JIT minting STOPPED: ${verdict.problems.join("; ")}`);
@@ -724,6 +868,8 @@ export class Broker {
         if (await s.transition(id, ["pending"], "revoked", at)) await s.audit(at, "machine.expired", "system", id, { why: "pending for 7 days without approval" });
       }
     });
+    await task("jit-retention", async () => { await s.pruneClosedJit(iso(new Date(now.getTime() - LIMITS.jitRetentionMs))); });
+    await task("log-reservations", async () => { await s.releaseStaleLogs(iso(new Date(now.getTime() - LIMITS.logReservationStaleMs))); });
     await task("log-retention", async () => {
       const old = await s.expiredLogs(at);
       if (old.length) {

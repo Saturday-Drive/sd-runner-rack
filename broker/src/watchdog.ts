@@ -5,7 +5,8 @@
  * config/runner-group.json (bundled at deploy from `main`, which only
  * reviewed PRs change). On ANY difference — visibility, public repos
  * allowed, the repository list, a repository that isn't private, the group
- * name, a workflow-only repository (workflow_repositories) that is gone,
+ * name, the workflow restriction (restricted_workflows), a workflow-only
+ * repository (workflow_repositories) that is gone,
  * public or outside the org — the broker stops minting JIT configs and alerts. It never fixes the
  * group itself (it has no code path that could).
  *
@@ -29,15 +30,23 @@ export interface Verdict {
 /**
  * Compare the live group with the expected config. Pure; exhaustive on purpose.
  *
- * `workflows`: when set (config/runner-group.json restricted_workflows,
- * until the shared runner-group schema grows the field), the group must be
- * restricted to exactly those workflow refs (ADMIN-SETUP / THREAT-MODEL
- * rule 3: `restricted_to_workflows`). When null, workflow restriction isn't
- * compared.
+ * Workflow restriction (THREAT-MODEL rule 3, #40 S2), from
+ * config/runner-group.json `restricted_workflows`, always compared:
+ *   - a list: the group must be restricted (`restricted_to_workflows`) to
+ *     exactly those refs;
+ *   - false (the accepted risk in `workflow_restriction_risk`): the group
+ *     must NOT be restricted, so the file still describes it;
+ *   - absent (only an unvalidated config can get here with a group id): a
+ *     problem. Fail closed, never "not checked".
  */
-export function compareGroup(cfg: RunnerGroupConfig, group: RunnerGroup, repos: GroupRepo[], workflows: string[] | null = null): string[] {
+export function compareGroup(cfg: RunnerGroupConfig, group: RunnerGroup, repos: GroupRepo[]): string[] {
   const problems: string[] = [];
-  if (workflows !== null) {
+  const workflows = cfg.restricted_workflows;
+  if (workflows === undefined) {
+    problems.push("config/runner-group.json doesn't state restricted_workflows");
+  } else if (workflows === false) {
+    if (group.restricted_to_workflows) problems.push("the group is restricted to workflows, but config/runner-group.json says restricted_workflows: false");
+  } else {
     if (!group.restricted_to_workflows) problems.push("the group is not restricted to workflows");
     const want = new Set(workflows);
     const have = new Set(group.selected_workflows);
@@ -73,29 +82,56 @@ export function compareWorkflowRepo(expected: string, live: OrgRepo | null): str
   return problems;
 }
 
-/** Run one check. Any error (GitHub down, bad config) is a failed verdict, never a pass. */
-export async function checkGroup(cfg: RunnerGroupConfig, gh: {
+/** How many times one check reads GitHub before an error becomes a failed verdict (#40 B5: one retry). */
+export const CHECK_ATTEMPTS = 2;
+
+type GroupReader = {
   getRunnerGroup(id: number): Promise<RunnerGroup>;
   listRunnerGroupRepos(id: number): Promise<GroupRepo[]>;
   getOrgRepo?(name: string): Promise<OrgRepo | null>;
-}, nowIso: string, workflows: string[] | null = null): Promise<Verdict> {
-  if (!runnerGroupConfigured(cfg)) return { ok: false, problems: ["runner group id not configured (config/runner-group.json group_id is null)"], checked_at: nowIso };
-  try {
-    const group = await gh.getRunnerGroup(cfg.group_id);
-    if (group.id !== cfg.group_id) return { ok: false, problems: ["GitHub returned a different group id"], checked_at: nowIso };
-    const repos = await gh.listRunnerGroupRepos(cfg.group_id);
-    const problems = compareGroup(cfg, group, repos, workflows);
-    // Workflow-only repos are checked live on every run, never trusted from
-    // the config alone. No way to look them up: a failed verdict.
-    for (const full of cfg.workflow_repositories ?? []) {
-      if (!gh.getOrgRepo) { problems.push("workflow repositories can't be checked (no repository lookup)"); break; }
-      const name = full.slice(full.indexOf("/") + 1);
-      problems.push(...compareWorkflowRepo(full, await gh.getOrgRepo(name)));
-    }
-    return { ok: problems.length === 0, problems, checked_at: nowIso };
-  } catch (e) {
-    return { ok: false, problems: [`could not read the runner group (${e instanceof Error ? e.message : "error"})`], checked_at: nowIso };
+};
+
+/**
+ * One read of everything the verdict needs, appending to `problems` as it
+ * goes (so a drift found before an error is kept). Throws on any GitHub error.
+ */
+async function readAndCompare(cfg: RunnerGroupConfig & { group_id: number }, gh: GroupReader, problems: string[]): Promise<string[]> {
+  const group = await gh.getRunnerGroup(cfg.group_id);
+  if (group.id !== cfg.group_id) { problems.push("GitHub returned a different group id"); return problems; }
+  const repos = await gh.listRunnerGroupRepos(cfg.group_id);
+  problems.push(...compareGroup(cfg, group, repos));
+  // Workflow-only repos are checked live on every run, never trusted from
+  // the config alone. No way to look them up: a failed verdict.
+  for (const full of cfg.workflow_repositories ?? []) {
+    if (!gh.getOrgRepo) { problems.push("workflow repositories can't be checked (no repository lookup)"); break; }
+    const name = full.slice(full.indexOf("/") + 1);
+    problems.push(...compareWorkflowRepo(full, await gh.getOrgRepo(name)));
   }
+  return problems;
+}
+
+/**
+ * Run one check. Any error (GitHub down, bad config) is a failed verdict,
+ * never a pass. A GitHub error is retried once, straight away, so a single
+ * transient 5xx doesn't pause the rack for a whole 5-minute cron period
+ * (#40 B5). Only errors are retried: a drift found on the first read is
+ * the verdict (a retry must never be a second chance to pass).
+ */
+export async function checkGroup(cfg: RunnerGroupConfig, gh: GroupReader, nowIso: string): Promise<Verdict> {
+  if (!runnerGroupConfigured(cfg)) return { ok: false, problems: ["runner group id not configured (config/runner-group.json group_id is null)"], checked_at: nowIso };
+  let last: unknown = null;
+  for (let attempt = 1; attempt <= CHECK_ATTEMPTS; attempt++) {
+    const problems: string[] = [];
+    try {
+      await readAndCompare(cfg, gh, problems);
+      return { ok: problems.length === 0, problems, checked_at: nowIso };
+    } catch (e) {
+      last = e;
+      // A drift seen before the error is the verdict: never retried into a pass.
+      if (problems.length) return { ok: false, problems: [...problems, `could not finish reading the runner group (${e instanceof Error ? e.message : "error"})`], checked_at: nowIso };
+    }
+  }
+  return { ok: false, problems: [`could not read the runner group (${last instanceof Error ? last.message : "error"})`], checked_at: nowIso };
 }
 
 /** Is minting allowed right now, given the stored verdict? No verdict, a bad one or a stale one: no. */

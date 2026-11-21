@@ -330,11 +330,15 @@ test("notes: the watchdog compares workflow restrictions when config/runner-grou
   const wf = ["Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main"];
   const g = { id: 7, name: "sd-runner-rack", visibility: "selected", allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: wf };
   const repos = [{ full_name: "Saturday-Drive/nf-four", private: true }, { full_name: "Saturday-Drive/ninja-forms", private: true }];
-  assert.deepEqual(compareGroup(CONFIG, g, repos, wf), []);
-  assert.ok(compareGroup(CONFIG, { ...g, restricted_to_workflows: false }, repos, wf).some((p) => /not restricted/.test(p)));
-  assert.ok(compareGroup(CONFIG, { ...g, selected_workflows: [...wf, "Saturday-Drive/nf-four/.github/workflows/deploy.yml@refs/heads/main"] }, repos, wf).some((p) => /unexpected selected workflow/.test(p)));
-  assert.ok(compareGroup(CONFIG, { ...g, selected_workflows: [] }, repos, wf).some((p) => /missing/.test(p)));
-  assert.deepEqual(compareGroup(CONFIG, { ...g, restricted_to_workflows: false, selected_workflows: [] }, repos, null), [], "not compared when unset");
+  const { workflow_restriction_risk: _risk, ...unrestricted } = CONFIG;
+  const WFC = { ...unrestricted, restricted_workflows: wf };
+  assert.deepEqual(compareGroup(WFC, g, repos), []);
+  assert.ok(compareGroup(WFC, { ...g, restricted_to_workflows: false }, repos).some((p) => /not restricted/.test(p)));
+  assert.ok(compareGroup(WFC, { ...g, selected_workflows: [...wf, "Saturday-Drive/nf-four/.github/workflows/deploy.yml@refs/heads/main"] }, repos).some((p) => /unexpected selected workflow/.test(p)));
+  assert.ok(compareGroup(WFC, { ...g, selected_workflows: [] }, repos).some((p) => /missing/.test(p)));
+  // restricted_workflows: false (the accepted risk): an unrestricted group matches, a restricted one is drift (#40 S2).
+  assert.deepEqual(compareGroup(CONFIG, { ...g, restricted_to_workflows: false, selected_workflows: [] }, repos), [], "false: an unrestricted group matches");
+  assert.ok(compareGroup(CONFIG, g, repos).some((p) => /says restricted_workflows: false/.test(p)), "false: a restricted group is drift");
 
   const w = await World.create();
   w.deps.config = { ...w.deps.config, restricted_workflows: wf };

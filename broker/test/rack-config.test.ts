@@ -124,7 +124,7 @@ test("outdated: the per-machine /jit rate limit counts outdated answers too (an 
   const m = await w.approved();
   assert.equal((await w.signed(m, "POST", "/heartbeat", w.hb({ agent_version: "0.9.9" }))).status, 200);
   const codes: number[] = [];
-  for (let i = 0; i <= LIMITS.jitPerMachinePerHour; i++) codes.push((await jit(w, m)).status);
+  for (let i = 0; i <= LIMITS.jitRequestsPerMachinePerHour; i++) codes.push((await jit(w, m)).status);
   assert.ok(codes.slice(0, -1).every((c) => c === ERROR_HTTP_STATUS.outdated), `outdated until the limit: ${codes.join(",")}`);
   assert.equal(codes.at(-1), 429, "then rate-limited");
 });

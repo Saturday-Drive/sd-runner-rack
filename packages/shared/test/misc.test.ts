@@ -40,7 +40,7 @@ test("runner group config: good, and every unsafe variant refused", () => {
 
 test("runnerGroupConfigured is false until the id is recorded", () => {
   const a = validateRunnerGroupConfig(groupGood);
-  const b = validateRunnerGroupConfig({ ...groupGood, group_id: 7 });
+  const b = validateRunnerGroupConfig({ ...groupGood, group_id: 7, restricted_workflows: ["Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main"] });
   assert.ok(a.ok && b.ok);
   assert.equal(runnerGroupConfigured(a.value), false);
   assert.equal(runnerGroupConfigured(b.value), true);

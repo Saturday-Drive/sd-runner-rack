@@ -103,7 +103,8 @@ gh api "/orgs/Saturday-Drive/actions/runner-groups/<id>/repositories" --jq '.rep
 **Expect:** `visibility: "selected"`, `allows_public_repositories: false`, and exactly the two repos, both `private: true`.
 
 - [ ] Put the `id` in `config/runner-group.json` (`group_id`) **by PR**. Until the file and the group match, the watchdog keeps the rack paused: that's the design.
-- [ ] Optional: if the group is restricted to specific workflows (`restricted_to_workflows`), list the exact refs in `config/runner-group.json` as `restricted_workflows` (full refs like `Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main`) in the same PR. The watchdog then pauses the rack when the group's workflow list differs (m3 §3). A reusable workflow from a repo outside the group (nf-workflows' `rack-unit.yml`) also needs that repo in `workflow_repositories` and the App installed on it ([ADMIN-SETUP.md](ADMIN-SETUP.md#3-create-the-runner-group)); first check that the group's page offers workflow access on our plan ([WP-TESTING.md](WP-TESTING.md#22-no-secrets-on-the-rack-rule-3)).
+- [ ] In the same PR, set `restricted_workflows`: the exact workflow refs the group is restricted to, or `false` plus `workflow_restriction_risk` (why the group isn't restricted: the accepted risk). With `group_id` set and neither, the broker refuses to start ([ADMIN-SETUP.md](ADMIN-SETUP.md#3-create-the-runner-group)).
+- [ ] If the group is restricted to specific workflows (`restricted_to_workflows`), list the exact refs in `config/runner-group.json` as `restricted_workflows` (full refs like `Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main`) in the same PR. The watchdog then pauses the rack when the group's workflow list differs (m3 §3). A reusable workflow from a repo outside the group (nf-workflows' `rack-unit.yml`) also needs that repo in `workflow_repositories` and the App installed on it ([ADMIN-SETUP.md](ADMIN-SETUP.md#3-create-the-runner-group)); first check that the group's page offers workflow access on our plan ([WP-TESTING.md](WP-TESTING.md#22-no-secrets-on-the-rack-rule-3)).
 
 ### 3.2 Org Actions settings
 
@@ -142,7 +143,7 @@ npx wrangler r2 bucket create sdrr-broker-logs
   ```bash
   npx wrangler d1 migrations apply sdrr-broker --remote
   ```
-  **Expect:** `0001_init.sql` applied, no errors.
+  **Expect:** every file in `broker/migrations/` applied in order (`0001_init.sql`, `0002_versions.sql`, `0003_jit_indexes.sql`), no errors. Apply new migrations **before** deploying a broker that needs them; `wrangler d1 migrations list sdrr-broker --remote` shows none pending.
 
 ### 4.2 The App key, as PKCS#8
 

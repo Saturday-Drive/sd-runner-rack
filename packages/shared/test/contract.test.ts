@@ -43,6 +43,10 @@ test("error codes: known codes validate, anything else is refused; statuses as d
   assert.equal(ERROR_HTTP_STATUS.rack_paused, 503);
   assert.equal(ERROR_HTTP_STATUS.rack_full, 503);
   assert.equal(ERROR_HTTP_STATUS.rate_limited, 429);
+  // #40 B2: a slot beyond the enrolled RAM has its own code, distinct from forbidden/bad_request, and is not retried.
+  assert.equal(ERROR_HTTP_STATUS.slot_out_of_range, 409);
+  assert.ok(errorResponse({ error: "slot_out_of_range", message: "x" }).ok);
+  assert.equal(isRetryableBrokerError("slot_out_of_range"), false);
   for (const c of BROKER_ERROR_CODES) assert.match(c, /^[a-z][a-z0-9_]*$/);
 });
 
@@ -77,8 +81,9 @@ test("/health: the documented shape validates; missing or extra fields are refus
 const group = { name: "sd-runner-rack", group_id: 7, visibility: "selected", allows_public_repositories: false,
   repositories: ["Saturday-Drive/nf-four", "Saturday-Drive/ninja-forms"] };
 
-test("runner group: optional restricted_workflows, only full refs in listed repos", () => {
-  assert.ok(validateRunnerGroupConfig(group).ok, "absent is fine");
+test("runner group: restricted_workflows required once group_id is set, only full refs in listed repos", () => {
+  assert.equal(validateRunnerGroupConfig(group).ok, false, "absent with a group_id is refused (#40 S2)");
+  assert.ok(validateRunnerGroupConfig({ ...group, group_id: null }).ok, "absent is fine while the group isn't recorded");
   assert.ok(validateRunnerGroupConfig({ ...group, restricted_workflows: ["Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/main"] }).ok);
   assert.ok(validateRunnerGroupConfig({ ...group, restricted_workflows: ["saturday-drive/NF-four/.github/workflows/ci.yaml@main"].map((w) => w.replace("saturday-drive", "Saturday-Drive")) }).ok);
   for (const bad of [

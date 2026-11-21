@@ -55,21 +55,21 @@ test("checkGroup: every workflow repository is looked up live; any failure pause
     getRunnerGroup: async () => GROUP, listRunnerGroupRepos: async () => REPOS,
     getOrgRepo: async (n: string) => { asked.push(n); return LIVE; },
   };
-  const ok = await checkGroup(WF_CONFIG, gh, "t", WF_CONFIG.restricted_workflows!);
+  const ok = await checkGroup(WF_CONFIG, gh, "t");
   assert.equal(ok.ok, true, JSON.stringify(ok.problems));
   assert.deepEqual(asked, ["nf-workflows"]);
   for (const [why, live] of [["gone", null], ["public", { ...LIVE, private: false, visibility: "public" }], ["other org", { ...LIVE, owner_login: "Other" }]] as const) {
-    const v = await checkGroup(WF_CONFIG, { ...gh, getOrgRepo: async () => live }, "t", WF_CONFIG.restricted_workflows!);
+    const v = await checkGroup(WF_CONFIG, { ...gh, getOrgRepo: async () => live }, "t");
     assert.equal(v.ok, false, why);
   }
   // GitHub fails on the lookup: failed verdict, never a pass.
-  const down = await checkGroup(WF_CONFIG, { ...gh, getOrgRepo: async () => { throw new Error("HTTP 502"); } }, "t", WF_CONFIG.restricted_workflows!);
+  const down = await checkGroup(WF_CONFIG, { ...gh, getOrgRepo: async () => { throw new Error("HTTP 502"); } }, "t");
   assert.equal(down.ok, false);
   // No lookup available at all: failed verdict.
   const { getOrgRepo: _g, ...noLookup } = gh;
-  assert.equal((await checkGroup(WF_CONFIG, noLookup, "t", WF_CONFIG.restricted_workflows!)).ok, false);
+  assert.equal((await checkGroup(WF_CONFIG, noLookup, "t")).ok, false);
   // The workflow repo added to the GROUP's repositories is drift too (it isn't in `repositories`).
-  const added = await checkGroup(WF_CONFIG, { ...gh, listRunnerGroupRepos: async () => [...REPOS, { full_name: "Saturday-Drive/nf-workflows", private: true }] }, "t", WF_CONFIG.restricted_workflows!);
+  const added = await checkGroup(WF_CONFIG, { ...gh, listRunnerGroupRepos: async () => [...REPOS, { full_name: "Saturday-Drive/nf-workflows", private: true }] }, "t");
   assert.ok(added.problems.some((p) => /unexpected repository in group: saturday-drive\/nf-workflows/.test(p)), JSON.stringify(added.problems));
   // A config without workflow_repositories never looks anything up.
   asked.length = 0;
