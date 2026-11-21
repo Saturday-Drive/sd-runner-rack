@@ -138,6 +138,17 @@ grep -qxF "export SDRR_WP_E2E_URL='http://127.0.0.1:9123'" "$T/out" && grep -qxF
 [ "$salts1" != "$(grep -E '_(KEY|SALT)' "$T/w2/core/wp-config.php")" ] && ok || bad "salts are the same in two setups"
 SDRR_WP_DIR="$T/w2" bash "$SETUP" stop > /dev/null 2>&1
 
+# --- a golden E2E matrix row's values, passed unchanged (wpVersion, php, theme) ----------
+for name in current 'WordPress/WordPress#9.9.9'; do
+	d="$(mktemp -d -p "$T")/w"
+	if SDRR_WP_DIR="$d" bash "$SETUP" "$name" 8.2 --theme twentytwentyfour > "$T/out" 2> "$T/err"; then ok; else bad "setup '$name': $(cat "$T/err")"; fi
+	grep -qxF "export WP_VERSION='9.9.9'" "$T/out" && ok || bad "setup '$name': $(cat "$T/out")"
+	SDRR_WP_DIR="$d" bash "$SETUP" stop > /dev/null 2>&1
+done
+expect_refused "golden form, not baked" "isn't baked into this image" SDRR_WP_DIR="$T/w-golden" -- 'WordPress/WordPress#9.0.1' 8.3
+expect_refused "golden form, not a release" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w-golden" -- 'WordPress/WordPress#trunk' 8.3
+[ ! -e "$T/w-golden/core" ] && ok || bad "golden form refused after copying core"
+
 # --- refusals: before anything is created, and `false` left for eval --------------------
 for h in 0.0.0.0 192.168.1.10 10.0.0.5 localhost ::1 :: 127.0.0.2 "" "127.0.0.1 "; do
 	expect_refused "host '$h'" "refusing to listen on '$h'" SDRR_WP_DIR="$T/w3" -- latest 8.3 --host "$h"

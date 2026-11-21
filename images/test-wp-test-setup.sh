@@ -28,15 +28,21 @@ export SDRR_WP_DB="$HERE/wp/wp-db" SDRR_WP_ROOT="$T/opt/wp"
 
 # A fake image tree: two versions, laid out like the build makes it.
 mkdir -p "$T/seed"; echo seed > "$T/seed/ibdata1"; tar -C "$T/seed" -cf "$T/seed.tar" .
-for v in 9.9.9 9.8.1; do
+for v in 9.9.9 9.8.1 9.7.5 9.6; do
 	r="$T/opt/wp/$v"
 	mkdir -p "$r/core/wp-includes" "$r/core/wp-content" "$r/tests/includes" "$r/tests/data"
 	printf "<?php\n\$wp_version = '%s';\n" "$v" > "$r/core/wp-includes/version.php"
 	echo '<?php' > "$r/tests/includes/bootstrap.php"; echo '<?php' > "$r/tests/wp-tests-config.php"
 	cp "$T/seed.tar" "$r/db.tar.zst"
-	chmod -R a-w "$r/core"   # read-only in the image
+	# Identical files are hard links across versions in the image (wp-pins.sh link_identical).
+	# Within a version too (WordPress ships many identical "Silence is golden" index.php files).
+	if [ "$v" = 9.9.9 ]; then echo '<?php // Silence is golden.' > "$r/core/wp-content/index.php"
+	else ln "$T/opt/wp/9.9.9/core/wp-content/index.php" "$r/core/wp-content/index.php"; fi
+	ln "$r/core/wp-content/index.php" "$r/core/wp-includes/index.php"
 done
-printf 'latest 9.9.9 %s\nprevious 9.8.1 %s\n' "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" > "$T/opt/wp/versions"
+chmod -R a-w "$T"/opt/wp/*/core   # read-only in the image
+# Two roles and two golden rows (versions the golden E2E matrix pins).
+printf 'latest 9.9.9 %s\nprevious 9.8.1 %s\ngolden 9.7.5 %s\ngolden 9.6 %s\n' "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" "$(printf 'c%.0s' {1..40})" "$(printf 'd%.0s' {1..40})" > "$T/opt/wp/versions"
 
 # --- setup by role ---------------------------------------------------------------
 W1="$T/w1"; GH="$T/github_env"; : > "$GH"
@@ -50,6 +56,11 @@ export WP_TESTS_SKIP_INSTALL='1'"
 [ "$(cat "$GH")" = "$(printf 'WP_TESTS_DIR=%s\nWP_CORE_DIR=%s\nSDRR_WP_DB_SOCKET=%s\nWP_VERSION=9.9.9\nWP_TESTS_SKIP_INSTALL=1' "$T/opt/wp/9.9.9/tests" "$W1/core" "$W1/db/mysqld.sock")" ] && ok || bad "setup: GITHUB_ENV: $(cat "$GH")"
 [ -f "$W1/core/wp-includes/version.php" ] && ok || bad "setup: core not copied"
 touch "$W1/core/wp-content/upload-test" 2>/dev/null && ok || bad "setup: the core copy isn't writable"
+# The copy is the job's own: no hard link back to the image's shared files.
+[ "$(stat -c %h "$W1/core/wp-content/index.php")" = 1 ] && [ "$(stat -c %h "$W1/core/wp-includes/index.php")" = 1 ] && ok || bad "setup: the copy keeps the image's hard links"
+echo changed > "$W1/core/wp-content/index.php" 2>/dev/null
+grep -qF 'Silence is golden' "$T/opt/wp/9.8.1/core/wp-content/index.php" && ok || bad "setup: writing the copy changed another version in the image"
+grep -qF 'Silence is golden' "$W1/core/wp-includes/index.php" && ok || bad "setup: writing one copied file changed another"
 [ "$(cat "$W1/version")" = 9.9.9 ] && ok || bad "setup: version record"
 [ "$(cat "$W1/db/data/ibdata1" 2>/dev/null)" = seed ] && ok || bad "setup: database not restored from the image's archive"
 grep -qF "mariadb-install-db" "$FAKE_LOG" && bad "setup: ran the installer instead of restoring" || ok
@@ -70,7 +81,20 @@ grep -qF -- "--innodb-use-native-aio=0" "$FAKE_LOG" && ok || bad "--no-native-ai
 SDRR_WP_DIR="$T/w2" bash "$SETUP" stop >/dev/null 2>&1
 
 # --- versions ------------------------------------------------------------------------
-[ "$(bash "$SETUP" versions)" = "$(printf 'latest 9.9.9\nprevious 9.8.1')" ] && ok || bad "versions: $(bash "$SETUP" versions)"
+[ "$(bash "$SETUP" versions)" = "$(printf 'latest 9.9.9\nprevious 9.8.1\ngolden 9.7.5\ngolden 9.6')" ] && ok || bad "versions: $(bash "$SETUP" versions)"
+
+# --- the golden E2E matrix's own values, passed unchanged --------------------------
+by_name() { # <name> <wanted version>: set up by that name in a fresh dir, then stop
+	local d; d="$(mktemp -d -p "$T")/w"
+	if SDRR_WP_DIR="$d" bash "$SETUP" "$1" > "$T/out" 2>"$T/err"; then ok; else bad "setup '$1': $(cat "$T/err")"; fi
+	grep -qx "export WP_VERSION='$2'" "$T/out" && ok || bad "setup '$1': want WordPress $2, got: $(cat "$T/out")"
+	SDRR_WP_DIR="$d" bash "$SETUP" stop >/dev/null 2>&1
+}
+by_name current 9.9.9
+by_name 'WordPress/WordPress#9.7.5' 9.7.5
+by_name 'WordPress/WordPress#9.6' 9.6
+by_name 'WordPress/WordPress#9.8.1' 9.8.1
+by_name 9.7.5 9.7.5
 
 # --- refusals: each one leaves `false` on stdout, so `eval` fails too ----------------
 refused() { # <name> <wanted error> <env...> -- setup args
@@ -78,8 +102,19 @@ refused() { # <name> <wanted error> <env...> -- setup args
 	expect_fail "$name" "$want" env "$@"
 	[ "$(tail -n 1 "$T/out")" = false ] && ok || bad "$name: stdout doesn't end with false: $(cat "$T/out")"
 }
-refused "unknown version" "isn't baked into this image (it has: 9.9.9 (latest), 9.8.1 (previous))" SDRR_WP_DIR="$T/w3" bash "$SETUP" 9.0.0
+refused "unknown version" "isn't baked into this image (it has: 9.9.9 (latest), 9.8.1 (previous), 9.7.5 (golden), 9.6 (golden))" SDRR_WP_DIR="$T/w3" bash "$SETUP" 9.0.0
 refused "unknown role" "isn't baked" SDRR_WP_DIR="$T/w3" bash "$SETUP" minimum
+# Anything not baked still fails, in the matrix's form too; no other form.
+refused "golden form, not baked" "WordPress 'WordPress/WordPress#9.5.1' isn't baked" SDRR_WP_DIR="$T/w3" bash "$SETUP" 'WordPress/WordPress#9.5.1'
+refused "golden is no role name" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w3" bash "$SETUP" golden
+refused "golden form with a role" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w3" bash "$SETUP" 'WordPress/WordPress#latest'
+refused "golden form, a branch" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w3" bash "$SETUP" 'WordPress/WordPress#master'
+refused "golden form, empty" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w3" bash "$SETUP" 'WordPress/WordPress#'
+refused "another repo" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w3" bash "$SETUP" 'Other/WordPress#9.7.5'
+refused "shell in the name" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w3" bash "$SETUP" 'WordPress/WordPress#9.7.5;id'
+refused "a path" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w3" bash "$SETUP" '../9.7.5'
+refused "trunk" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w3" bash "$SETUP" trunk
+refused "Current, wrong case" "isn't latest, previous, minimum, current" SDRR_WP_DIR="$T/w3" bash "$SETUP" Current
 [ ! -e "$T/w3" ] && ok || bad "unknown version: created the work dir"
 ( set -e; eval "$(SDRR_WP_DIR="$T/w3" bash "$SETUP" 9.0.0 2>/dev/null)"; echo "carried on" ) > "$T/evalout" 2>&1
 grep -q "carried on" "$T/evalout" && bad "eval of a failed setup carried on under set -e" || ok

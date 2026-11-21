@@ -19,7 +19,14 @@ const read = (p: string) => readFileSync(join(REPO, p), "utf8");
 
 export interface WpPin { role: string; version: string; coreSha256: string; coreSha1: string; commit: string; developSha256: string }
 
-/** The rows of images/wp/versions.txt, or the problems with it. */
+/** Golden rows allowed after the three roles (MAX_GOLDEN in images/wp-pins.sh). */
+export const MAX_GOLDEN = 4;
+
+/**
+ * The rows of images/wp/versions.txt, or the problems with it: latest,
+ * previous, minimum (newest first), then up to MAX_GOLDEN golden rows (the
+ * golden E2E matrix's exact versions, newest first); no version twice.
+ */
 export function parseWpPins(text: string): { pins: WpPin[]; problems: string[] } {
   const pins: WpPin[] = [], problems: string[] = [];
   const rows = text.split("\n").filter((l) => l.trim() && !/^\s*#/.test(l));
@@ -28,7 +35,8 @@ export function parseWpPins(text: string): { pins: WpPin[]; problems: string[] }
     const c = l.trim().split(/\s+/);
     if (c.length !== 6) { problems.push(`row ${n + 1}: ${c.length} columns, want 6`); return; }
     const [role, version, coreSha256, coreSha1, commit, developSha256] = c as [string, string, string, string, string, string];
-    if (role !== roles[n]) problems.push(`row ${n + 1}: role ${role}, want ${roles[n]}`);
+    const want = n < roles.length ? roles[n] : "golden";
+    if (role !== want) problems.push(`row ${n + 1}: role ${role}, want ${want}`);
     if (!/^\d+\.\d+(\.\d+)?$/.test(version)) problems.push(`${role}: version ${version}`);
     if (!/^[0-9a-f]{64}$/.test(coreSha256)) problems.push(`${role}: core_sha256`);
     if (!/^[0-9a-f]{40}$/.test(coreSha1)) problems.push(`${role}: core_sha1`);
@@ -36,15 +44,27 @@ export function parseWpPins(text: string): { pins: WpPin[]; problems: string[] }
     if (!/^[0-9a-f]{64}$/.test(developSha256)) problems.push(`${role}: develop_sha256`);
     pins.push({ role, version, coreSha256, coreSha1, commit, developSha256 });
   });
-  if (rows.length !== roles.length) problems.push(`${rows.length} rows, want ${roles.length}`);
+  if (rows.length < roles.length) problems.push(`${rows.length} rows, want ${roles.length} before any golden row`);
+  const golden = pins.filter((x) => x.role === "golden");
+  if (golden.length > MAX_GOLDEN) problems.push(`${golden.length} golden rows, at most ${MAX_GOLDEN}`);
+  const seen = new Set<string>();
+  for (const x of pins) {
+    if (seen.has(x.version)) problems.push(`version ${x.version} pinned twice`);
+    seen.add(x.version);
+  }
   const cmp = (a: string, b: string) => {
     const x = a.split(".").map(Number), y = b.split(".").map(Number);
     for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0);
     return 0;
   };
-  for (let i = 1; i < pins.length; i++) {
-    if (cmp(pins[i - 1]!.version, pins[i]!.version) <= 0) problems.push(`${pins[i - 1]!.role} ${pins[i - 1]!.version} must be newer than ${pins[i]!.role} ${pins[i]!.version}`);
-  }
+  // The roles newest first, and the golden rows newest first among themselves.
+  const ordered = (list: WpPin[]) => {
+    for (let i = 1; i < list.length; i++) {
+      if (cmp(list[i - 1]!.version, list[i]!.version) <= 0) problems.push(`${list[i - 1]!.role} ${list[i - 1]!.version} must be newer than ${list[i]!.role} ${list[i]!.version}`);
+    }
+  };
+  ordered(pins.filter((x) => x.role !== "golden"));
+  ordered(golden);
   return { pins, problems };
 }
 
@@ -75,22 +95,39 @@ export function mariadbCnfProblems(text: string): string[] {
   return p;
 }
 
-test("images/wp/versions.txt: latest, previous and minimum, each fully pinned, newest first", () => {
+test("images/wp/versions.txt: latest, previous and minimum, then golden rows, each fully pinned, newest first", () => {
   const { pins, problems } = parseWpPins(read("images/wp/versions.txt"));
   assert.deepEqual(problems, []);
-  assert.deepEqual(pins.map((x) => x.role), ["latest", "previous", "minimum"]);
+  assert.deepEqual(pins.slice(0, 3).map((x) => x.role), ["latest", "previous", "minimum"]);
+  assert.ok(pins.slice(3).every((x) => x.role === "golden"));
+});
+
+test("the golden E2E matrix's exact versions are baked (WP-TESTING 2.5; nf-workflows e2e-matrix.json 1.5.0)", () => {
+  // Written out by hand from the matrix a person read. When its bot moves
+  // them, `wp-pins.sh suggest --golden` proposes the new rows, and this list
+  // moves in the same reviewed PR.
+  const { pins } = parseWpPins(read("images/wp/versions.txt"));
+  assert.deepEqual(pins.filter((x) => x.role === "golden").map((x) => x.version), ["7.0.4", "6.9.7"]);
 });
 
 test("versions.txt checker catches each problem (negative cases)", () => {
   const good = read("images/wp/versions.txt");
+  const golden = (row: string, v: string) => row.replace(/^latest\s+\S+/, `golden ${v}`);
   const rows = good.split("\n").filter((l) => l.trim() && !/^\s*#/.test(l));
   const cases: Array<[string, RegExp]> = [
     [good.replace(rows[0]!, rows[0]!.replace(/^latest/, "newest")), /role newest/],
-    [good.replace(rows[1]!, ""), /2 rows/],
+    [good.replace(rows[1]!, ""), /role minimum, want previous/],
+    [`${rows[0]}\n${rows[1]}\n`, /2 rows, want 3/],
     [good.replace(rows[0]!, rows[0]!.replace(/ [0-9a-f]{40} ([0-9a-f]{64})$/, " abc123 $1")), /full commit SHA/],
     [good.replace(rows[0]!, rows[0]!.replace(/ [0-9a-f]{64} /, " abc ")), /core_sha256/],
     [good.replace(rows[0]!, `${rows[0]} extra`), /7 columns/],
     [good.replace(rows[2]!, rows[2]!.replace(/^minimum\s+\S+/, "minimum 99.0")), /must be newer than minimum 99\.0/],
+    // Golden rows: newest first, never a version twice, only `golden` after the roles, capped.
+    [`${good}${golden(rows[0]!, "1.0.1")}\n${golden(rows[0]!, "1.0.2")}\n`, /golden 1\.0\.1 must be newer than golden 1\.0\.2/],
+    [`${good}${rows[2]!.replace(/^minimum/, "golden")}\n`, /pinned twice/],
+    [`${good}${rows[0]!.replace(/^latest\s+\S+/, "extra 1.0.1")}\n`, /role extra, want golden/],
+    [`${good}${[9, 8, 7, 6, 5].map((i) => golden(rows[0]!, `1.0.${i}`)).join("\n")}\n`, /golden rows, at most 4/],
+    [good.replace(rows[2]!, rows[2]!.replace(/^minimum/, "golden")), /role golden, want minimum/],
   ];
   for (const [text, want] of cases) assert.ok(parseWpPins(text).problems.some((x) => want.test(x)), String(want));
 });

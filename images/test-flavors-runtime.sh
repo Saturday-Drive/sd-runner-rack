@@ -152,14 +152,14 @@ img="${PREFIX}wp:dev"
 if docker image inspect "$img" >/dev/null 2>&1; then
 	# Written out by hand (images/wp/versions.txt is the pin file;
 	# packages/mirrors/test/wp-flavor.test.ts keeps the two equal).
-	wp_versions=$'latest 7.1.5\nprevious 7.0.9\nminimum 6.9.12'
+	wp_versions=$'latest 7.1.5\nprevious 7.0.9\nminimum 6.9.12\ngolden 7.0.4\ngolden 6.9.7'
 	check_exact "wp: baked versions" "$img" 'wp-test-setup versions' "$wp_versions"
 	check_exact "wp: php flavor underneath" "$img" 'tr "\n" " " < /opt/php/versions' "${php_versions:-php-not-built} "
 	check_exact "wp: MariaDB is Ubuntu 24.04's" "$img" 'dpkg-query -W -f="\${Version}" mariadb-server-core | grep -cE "^1:10\.11\.[0-9]+-0ubuntu0\.24\.04\.[0-9]+$"' '1'
 	check_exact "wp: nothing under /opt/wp the job can change" "$img" 'find /opt/wp \( ! -user 0 -o -perm /022 \) -print | wc -l' '0'
 	check_exact_rw "wp: baked core not writable by the job" "$img" 'touch /opt/wp/7.1.5/core/x 2>/dev/null && echo WROTE || echo blocked' 'blocked'
 	check_exact "wp: no install-wp-tests.sh anywhere" "$img" 'find / -xdev -name "install-wp-tests.sh" 2>/dev/null | wc -l' '0'
-	for v in 7.1.5 7.0.9 6.9.12; do
+	for v in 7.1.5 7.0.9 6.9.12 7.0.4 6.9.7; do
 		# Setup, then the pre-installed site answers on the socket.
 		check_exact "wp $v: setup, restored site on the socket" "$img" "set -e; eval \"\$(wp-test-setup $v 2>/dev/null)\"; mariadb --no-defaults --socket=\"\$SDRR_WP_DB_SOCKET\" -N -B -e \"SELECT option_value FROM wordpress_test.wptests_options WHERE option_name = 'siteurl'\"; php -r 'require getenv(\"WP_CORE_DIR\") . \"/wp-includes/version.php\"; echo \$wp_version;'; echo; wp-test-setup stop 2>/dev/null; echo stopped" $'http://example.org\n'"$v"$'\nstopped'
 	done
@@ -169,6 +169,11 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	check_exact "wp: database runs as the job user" "$img" 'eval "$(wp-test-setup latest 2>/dev/null)"; stat -c %u "$(dirname "$SDRR_WP_DB_SOCKET")/data/ibdata1"; ps -o uid= -C mariadbd | tr -d " "' $'61000\n61000'
 	check_exact "wp: datadir on tmpfs refused" "$img" 'SDRR_WP_DIR=/dev/shm/wp wp-test-setup latest >/dev/null 2>&1 && echo STARTED || echo refused' 'refused'
 	check_exact "wp: unknown version refused, no download" "$img" 'wp-test-setup 5.0.0 >/dev/null 2>&1 && echo STARTED || echo refused' 'refused'
+	# The golden E2E matrix's values, unchanged: current = latest, WordPress/WordPress#x.y.z = x.y.z.
+	check_exact "wp: golden matrix names resolve" "$img" 'for n in current "WordPress/WordPress#7.0.4" "WordPress/WordPress#6.9.7"; do d="$(mktemp -d -p /tmp)/w"; eval "$(SDRR_WP_DIR="$d" wp-test-setup "$n" 2>/dev/null)"; echo "$WP_VERSION"; SDRR_WP_DIR="$d" wp-test-setup stop >/dev/null 2>&1; done' $'7.1.5\n7.0.4\n6.9.7'
+	# Identical files are stored once across versions (hard links), and a job's copy has none.
+	check_exact "wp: shared files linked in the image, never in the job's copy" "$img" 'test -n "$(find /opt/wp -type f -links +1 -print -quit)" && echo linked; eval "$(wp-test-setup "WordPress/WordPress#7.0.4" 2>/dev/null)"; find "$WP_CORE_DIR" -type f -links +1 | wc -l' $'linked\n0'
+	check_exact "wp: golden form not baked refused" "$img" 'wp-test-setup "WordPress/WordPress#6.9.6" >/dev/null 2>&1 && echo STARTED || echo refused' 'refused'
 	check_exact "wp: native AIO off on request" "$img" 'eval "$(wp-test-setup latest --no-native-aio 2>/dev/null)"; mariadb --no-defaults --socket="$SDRR_WP_DB_SOCKET" -N -B -e "SELECT @@innodb_use_native_aio"' '0'
 	label="$(docker image inspect "$img" --format '{{index .Config.Labels "org.saturdaydrive.sdrr.php-versions"}}')"
 	[ "$label" = "${php_versions:-php-not-built}" ] && ok || bad "wp: php-versions label '$label' (inherited from php)"
@@ -180,7 +185,7 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	# them equal to the Dockerfile's pins).
 	cypress_version='14.5.4'
 	chrome_version='158.0.8127.36'
-	check_exact "wp-e2e: wp flavor underneath" "$img" 'wp-test-setup versions | wc -l; tr "\n" " " < /opt/php/versions' $'3\n'"${php_versions:-php-not-built} "
+	check_exact "wp-e2e: wp flavor underneath" "$img" 'wp-test-setup versions | wc -l; tr "\n" " " < /opt/php/versions' $'5\n'"${php_versions:-php-not-built} "
 	check_exact "wp-e2e: Chrome for Testing" "$img" 'chrome --version | sed "s/ *$//"' "Google Chrome for Testing $chrome_version"
 	check_exact "wp-e2e: Cypress binary, verified at build" "$img" 'cd /tmp && $SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress version --component binary; cat "$CYPRESS_CACHE_FOLDER/'"$cypress_version"'/binary_state.json" | tr -d " \n"' "$cypress_version"$'\n{"verified":true}'
 	check_exact "wp-e2e: Cypress env" "$img" 'echo "$CYPRESS_CACHE_FOLDER|$CYPRESS_INSTALL_BINARY|$CYPRESS_CRASH_REPORTS|$CYPRESS_COMMERCIAL_RECOMMENDATIONS"' '/opt/cypress-cache|0|0|0'
@@ -205,6 +210,17 @@ if docker image inspect "$img" >/dev/null 2>&1; then
 	for v in previous minimum; do
 		check_exact "wp-e2e: WordPress $v serves" "$img" "set -e; eval \"\$(wp-e2e-setup $v 8.3 --theme twentytwentyfour 2>/dev/null)\"; curl -fsS \"\$SDRR_WP_E2E_URL/\" | grep -o 'wp-theme-twentytwentyfour' | head -1" 'wp-theme-twentytwentyfour'
 	done
+	# Every row of the golden E2E matrix (nf-workflows templates/golden/e2e-matrix.json
+	# 1.5.0: wpVersion, php, theme), its values passed unchanged.
+	while read -r gwp gphp gtheme gwant; do
+		check_exact "wp-e2e: golden row $gwp php$gphp $gtheme" "$img" "set -e; eval \"\$(wp-e2e-setup '$gwp' $gphp --theme $gtheme 2>/dev/null)\"; echo \"\$WP_VERSION\"; curl -fsS \"\$SDRR_WP_E2E_URL/\" | grep -o 'wp-theme-$gtheme' | head -1" "$gwant"$'\n'"wp-theme-$gtheme"
+	done <<-'ROWS'
+		current 8.1 twentytwentyfive 7.1.5
+		current 8.4 twentytwentyfive 7.1.5
+		WordPress/WordPress#6.9.7 8.2 twentytwentythree 6.9.7
+		WordPress/WordPress#7.0.4 8.3 twentytwentyfour 7.0.4
+		current 8.5 twentytwentyfive 7.1.5
+	ROWS
 	check_exact "wp-e2e: refuses a non-loopback listen address" "$img" 'for h in 0.0.0.0 localhost 172.17.0.2; do wp-e2e-setup latest 8.3 --host $h >/dev/null 2>&1 && echo "LISTENED $h"; done; test ! -e /tmp/sdrr-wp && echo refused' 'refused'
 	check_exact "wp-e2e: refuses tmpfs" "$img" 'SDRR_WP_DIR=/dev/shm/wp wp-e2e-setup latest 8.3 >/dev/null 2>&1 && echo STARTED || echo refused' 'refused'
 	label="$(docker image inspect "$img" --format '{{index .Config.Labels "org.saturdaydrive.sdrr.php-versions"}}')"

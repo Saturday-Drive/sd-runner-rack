@@ -1,11 +1,15 @@
 # WordPress versions baked into the wp image flavor (docs/WP-TESTING.md 2.5).
 # Read by images/wp-pins.sh: `fetch` at build time (refuses any mismatch),
 # `pin` when a person bumps a version (it rewrites one row), `check` offline.
-# Change only by reviewed PR, through `bash images/wp-pins.sh pin ...`.
+# Change only by reviewed PR, through `bash images/wp-pins.sh pin ...` (and
+# `unpin` for a golden row); `suggest` proposes what to pin.
 #
-# Columns (one row per role, exactly these three roles):
+# Columns (one row per role, these three roles in this order, then golden rows):
 #   role            latest | previous (latest release of the branch before) |
-#                   minimum (the oldest WordPress the pilot repos support)
+#                   minimum (the oldest WordPress the pilot repos support) |
+#                   golden: an exact version the Ninja Forms golden E2E matrix
+#                   pins (nf-workflows templates/golden/e2e-matrix.json) that no
+#                   role covers; newest first, at most 4 (MAX_GOLDEN)
 #   version         the release, as wordpress.org names its archive
 #   core_sha256     OUR SHA-256 of https://wordpress.org/wordpress-<version>.tar.gz
 #   core_sha1       wordpress.org's published SHA-1 for that archive
@@ -21,6 +25,15 @@
 # 7.0.9 and 6.9.12 "outdated", the newest of their branches). minimum = 6.9:
 # ninja-forms develop's readme.txt says "Requires at least: 6.9" that day.
 # Published SHA-1 and MD5 both matched for all three.
+#
+# Golden rows pinned 2026-11-21 from e2e-matrix.json 1.5.0 (nf-workflows
+# commit 694d32063edc): "WordPress/WordPress#6.9.7" and "#7.0.4"; its other
+# rows ask for "current" (= latest). Published SHA-1 and MD5 matched for
+# both; each develop_commit is what `gh api repos/WordPress/wordpress-develop/
+# git/ref/tags/<version>` names. stable-check calls both "insecure": test
+# targets only, never served beyond the job's own loopback (WP-TESTING 2.5).
 latest   7.1.5  053857d980eaee8702c617c685948becb9be2523ba0dcbc98e4dbb2300367c79 f79cd80a8f8152edd88ef9be859ae765f2ec6c36 984163c92ef66b6186538ecf01bacb97fc097541 01bfeaa8834717f23d1f0867255f40173c357da7568a4d1e8344c964370163f5
 previous 7.0.9  786bf2fc7b2dfa0e2cc5d7833b1e360bfec304d56bae841626b5bb9863e5ac8c c4a877ac1fe1c831d98516854ad17909388581b4 940b56303257196f968f1465ff20293967e348f2 1ae77772f1bccd88006c74f2e4ab440ec7947262d23e7a6c9de5c6231a8a34d0
 minimum  6.9.12 9a3c0b04cb05186f6b2cad955bd6b0d709ea21985476c8ace425ffd336fcb513 5498af0d9e2fa55351602f28c50b8d2507640ac8 366dcd662cd5645f698081dc243a5aca9c4503d9 acdc58b313bc90ad345552cd8d8991317f5f8ee3ae403b39a9e4e3709f0da24c
+golden   7.0.4  26b99abfc65427fbab52b24315539b944dcef1467899a5256b6c1de2c4ae7e46 02de22cbd115098eafab301de6f3b6b6bb883f4a 25cd8eb08f74eb0f401cb4f01d4b4b9e2fac60b4 1fab816647103b1cb6c0f2b076d999ed8a800b0e171c80d9ccc0b78ffbc8c7c2
+golden   6.9.7  11fd65eccbf4dd5de5ecb3724b55f92c56d6c1ea967497fe9374bcdd7a6fbda6 7aa1f71bcc9f47925fa04d742b411b3088a36512 c95518deed644083e33c4ca1c087216dd2498c5f b319957b4c2bf96bddad977285079eabd23ab31a424cda95f71366cef3f3d1ba

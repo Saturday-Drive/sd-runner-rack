@@ -4,7 +4,10 @@
 # (docs/WP-TESTING.md 2.5, docs/USING-THE-RACK.md). Installed in the wp
 # flavor as /usr/local/bin/wp-test-setup; tested by images/test-wp-test-setup.sh.
 #
-#   wp-test-setup <version | latest | previous | minimum> [--multisite] [--no-native-aio]
+#   wp-test-setup <WordPress> [--multisite] [--no-native-aio]
+#       <WordPress>: latest | previous | minimum | current (= latest) |
+#       x.y[.z] | WordPress/WordPress#x.y[.z] (the golden E2E matrix's form);
+#       always a version this image bakes
 #   wp-test-setup versions      the baked versions, "<role> <version>" per line
 #   wp-test-setup stop          stop the database (wp-db stop)
 #
@@ -37,10 +40,22 @@ DIR="${SDRR_WP_DIR:-/tmp/sdrr-wp}"
 die() { printf 'wp-test-setup: %s\n' "$*" >&2; exit 1; }
 
 resolve() { # <name> -> the baked version
-	local want="$1" role v
+	local want="$1" name role v
 	[ -f "$ROOT/versions" ] || die "no $ROOT/versions: this isn't the wp image flavor"
+	# The golden E2E matrix's own values work unchanged: `current` is latest,
+	# `WordPress/WordPress#x.y.z` (wp-env's form) is x.y.z. Nothing else:
+	# a role name, or a version, exactly (never `WordPress/WordPress#latest`).
+	local vre='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+	case "$want" in
+		current | latest | previous | minimum) name="${want/current/latest}" ;;
+		WordPress/WordPress#*) name="${want#WordPress/WordPress#}"; [[ "$name" =~ $vre ]] || name="" ;;
+		*) name="$want"; [[ "$name" =~ $vre ]] || name="" ;;
+	esac
+	[ -n "$name" ] || die "WordPress '${want:0:80}' isn't latest, previous, minimum, current, x.y[.z] or WordPress/WordPress#x.y[.z]"
 	while read -r role v _; do
-		if [ "$want" = "$role" ] || [ "$want" = "$v" ]; then echo "$v"; return 0; fi
+		# A role matches by name (golden rows only by version: there are
+		# several, and the matrix names them by version).
+		if { [ "$role" != golden ] && [ "$name" = "$role" ]; } || [ "$name" = "$v" ]; then echo "$v"; return 0; fi
 	done < "$ROOT/versions"
 	die "WordPress '$want' isn't baked into this image (it has: $(awk '{printf "%s%s (%s)", sep, $2, $1; sep=", "}' "$ROOT/versions"))"
 }
@@ -80,7 +95,7 @@ setup() {
 main() {
 	local cmd="${1:-}"; shift || true
 	case "$cmd" in
-		"" | -h | --help) die "usage: wp-test-setup <version|latest|previous|minimum> [--multisite] [--no-native-aio] | versions | stop" ;;
+		"" | -h | --help) die "usage: wp-test-setup <latest|previous|minimum|current|x.y.z|WordPress/WordPress#x.y.z> [--multisite] [--no-native-aio] | versions | stop" ;;
 		versions) [ "$#" = 0 ] || die "usage: versions"; awk '{print $1, $2}' "$ROOT/versions" ;;
 		stop) [ "$#" = 0 ] || die "usage: stop"; "$WP_DB" stop --dir "$DIR/db" ;;
 		*)
