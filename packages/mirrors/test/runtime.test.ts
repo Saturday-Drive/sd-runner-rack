@@ -3,10 +3,13 @@
  * produces, on a throwaway `--internal` Docker network: no route anywhere, so
  * nothing reaches the internet or the LAN, and "upstream unreachable" is real.
  *
- * Two local substitutions, and only these: the sandbox runtime flag is dropped
+ * Three local substitutions, and only these: the sandbox runtime flag is dropped
  * (gVisor/Kata aren't installed on dev boxes or CI; 🔶 the same args under
- * the rack runtime are checked in M2/M4), and the network/name/image point at
- * this test's own copies. Skips when Docker or the images aren't present
+ * the rack runtime are checked in M2/M4), the network/name/image point at
+ * this test's own copies, and `--log-driver none` becomes `json-file` so the
+ * tests can read what a mirror WOULD log (C8: no request lines, no tokens;
+ * on the rack nothing is logged at all, issue #40 S5). The restart policy is
+ * dropped too (it is "no" anyway). Skips when Docker or the images aren't present
  * (`--pull never`; images.yml builds them before this runs).
  *
  * Negative checks assert the exact refusal, each with a positive control, so
@@ -78,6 +81,7 @@ function startMirror(m: MirrorSpec, configText: string, localImage: string, opts
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--runtime" || a === "--restart") { i++; continue; } // documented local substitutions
+    if (a === "--log-driver") { out.push(a, "json-file"); i++; continue; } // so the tests can read what it would log
     if (a === "--network") { out.push(a, opts.net ?? NET_NAME); i++; continue; }
     if (a === "--name") { out.push(a, name); i++; continue; }
     if (a.startsWith("type=volume,src=")) { out.push(a.replace(/src=[^,]+/, `src=${name}-data`)); continue; }

@@ -91,7 +91,7 @@ export function lanNamesFor(recorded: readonly string[], hostname: string): stri
  * self-test gate refuses the machine (G2: fail closed, never a smaller test).
  */
 export async function collectHostFacts(exec: Exec, gatewayIp: string, lan: { hosts: string[]; names: string[] },
-  o: { wan4?: readonly string[]; hostname?: string } = {}): Promise<HostFacts> {
+  o: { wan4?: readonly string[]; hostname?: string; controlCache?: ControlCache } = {}): Promise<HostFacts> {
   const ip = async (args: string[]) => {
     const r = await exec.run("ip", ["-j", "-4", ...args], { timeoutMs: 10_000 });
     return r.code === 0 ? r.stdout : "";
@@ -104,6 +104,10 @@ export async function collectHostFacts(exec: Exec, gatewayIp: string, lan: { hos
   };
   let [dev, gw, src] = await resolve(await ip(["route", "show", "default"]));
   if (!dev || !src) [dev, gw, src] = await resolve(await ip(["route", "get", "1.1.1.1"]));
+  const hostIps = parseHostIps(await ip(["addr"]));
+  // P1: the host-side controls are cached for exactly this route and these
+  // addresses; any change (another network, a VPN, a new bridge) drops them.
+  (o.controlCache ?? HOST_CONTROLS).setNetwork(networkKey({ dev, gw, src, hostIps, gatewayIp, lanHosts: lan.hosts, wan4: o.wan4 ?? [] }));
   return {
     gatewayIp,
     router: gw,
@@ -111,12 +115,75 @@ export async function collectHostFacts(exec: Exec, gatewayIp: string, lan: { hos
     lanHosts: lan.hosts,
     sweep: sweepList(src, dev && src ? parsePrefix(addrs[dev] ?? "", src) : 24),
     hostMacs: hostMacs(),
-    hostIps: parseHostIps(await ip(["addr"])),
+    hostIps,
     hostKernel: release(),
     lanNames: lanNamesFor(lan.names, o.hostname ?? osHostname()),
     wan4: [...(o.wan4 ?? [])],
   };
 }
+
+/** The cache key for the host controls: the default route and every address the host or the self-test uses. */
+export function networkKey(n: { dev: string | null; gw: string | null; src: string | null; hostIps: readonly string[]; gatewayIp: string;
+  lanHosts: readonly string[]; wan4: readonly string[] }): string {
+  return JSON.stringify([n.dev, n.gw, n.src, [...n.hostIps].sort(), n.gatewayIp, [...n.lanHosts].sort(), [...n.wan4].sort()]);
+}
+
+/** How long a cached host control is trusted, even on an unchanged network. */
+export const CONTROL_TTL_MS = 10 * 60_000;
+
+/**
+ * The host-side controls of the self-test, cached (P1, issue #40). Measuring
+ * them costs up to a second per target before every job; they only say
+ * "the host itself reached these ports on that address" (which turns a
+ * blocked probe into a verified pass), so they don't change between jobs
+ * unless the host's network does. Cached ONLY while the network key that
+ * collectHostFacts last saw is unchanged and for at most CONTROL_TTL_MS.
+ * With no key yet (collectHostFacts never ran), nothing is cached.
+ *
+ * What a cached control can and can't change: the job still probes those
+ * ports from inside the sandbox before EVERY job; a job that reaches one
+ * fails exactly as before. A stale control can at worst call a drop a
+ * verified "pass" instead of "pass-unverified" for a target that went
+ * offline in the last ten minutes. A measurement that throws is never cached.
+ */
+export class ControlCache {
+  private key: string | null = null;
+  private entries = new Map<string, { at: number; ports: number[] }>();
+  private readonly ttlMs: number;
+  private readonly now: () => number;
+  constructor(ttlMs = CONTROL_TTL_MS, now: () => number = Date.now) {
+    this.ttlMs = ttlMs;
+    this.now = now;
+  }
+
+  /** The network the controls belong to; a different key empties the cache. */
+  setNetwork(key: string): void {
+    if (key !== this.key) { this.key = key; this.entries.clear(); }
+  }
+
+  /** Forget everything (and the key): the next lookups measure again. */
+  clear(): void { this.key = null; this.entries.clear(); }
+
+  get size(): number { return this.entries.size; }
+
+  async get(ip: string, ports: readonly number[], want: number, measure: () => Promise<number[]>): Promise<number[]> {
+    if (this.key === null) return measure();
+    const k = JSON.stringify([this.key, ip, ports, want]);
+    const hit = this.entries.get(k);
+    if (hit && this.now() - hit.at < this.ttlMs && this.now() >= hit.at) return [...hit.ports];
+    const key = this.key;
+    const ports2 = await measure();
+    // Stored only if the network didn't change while measuring, and only a
+    // non-empty answer: "the host reached nothing" (sshd restarting, say)
+    // is measured again next time, so a blip can't hold the gateway checks
+    // at pass-unverified (machine refused) for the whole TTL.
+    if (this.key === key && ports2.length) this.entries.set(k, { at: this.now(), ports: [...ports2] });
+    return ports2;
+  }
+}
+
+/** The agent's one cache (main.ts uses hostControlPorts' defaults; collectHostFacts keys it). */
+export const HOST_CONTROLS = new ControlCache();
 
 /** Does something answer on ip:port from the HOST (connect or refusal = reachable)? */
 export function tcpAnswers(ip: string, port: number, timeoutMs = 1000): Promise<boolean> {
@@ -131,15 +198,21 @@ export function tcpAnswers(ip: string, port: number, timeoutMs = 1000): Promise<
   });
 }
 
-/** Host-side controls: the ports (of `ports`) the host itself reaches on `ip`, up to `want`. */
+/**
+ * Host-side controls: the first `want` ports (in `ports` order) the host
+ * itself reaches on `ip`. All ports are tried at once (P1: one timeout, not
+ * one per port), so the answer is the same as trying them in order and
+ * stopping at `want`. With the real probe (tcpAnswers) the result is cached
+ * in HOST_CONTROLS for the current network (ControlCache); pass `cache:
+ * null` to measure every time.
+ */
 export async function hostControlPorts(ip: string, ports: readonly number[] = [22, 53, 80, 443, 139, 445, 8080, 5000],
-  probe = tcpAnswers, want = 4): Promise<number[]> {
-  const good: number[] = [];
-  for (const p of ports) {
-    if (await probe(ip, p, 1000)) good.push(p);
-    if (good.length >= want) break;
-  }
-  return good;
+  probe = tcpAnswers, want = 4, cache: ControlCache | null = probe === tcpAnswers ? HOST_CONTROLS : null): Promise<number[]> {
+  const measure = async () => {
+    const answers = await Promise.all(ports.map((p) => probe(ip, p, 1000)));
+    return ports.filter((_, i) => answers[i] === true).slice(0, want);
+  };
+  return cache ? cache.get(ip, ports, want, measure) : measure();
 }
 
 /** Job memory/cpu limits: "auto" leaves `reserve_gib` for the OS and mirrors (PERFORMANCE "Tunables"). */

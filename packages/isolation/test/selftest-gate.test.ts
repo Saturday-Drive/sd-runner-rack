@@ -18,9 +18,12 @@ test("probe input: targets with controls, mirrors' forbidden ports, every resolv
   const quick = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls, NAMES);
   const names = quick.tcp_targets.map((t) => t.name);
   assert.deepEqual(names, ["router", "host_lan_ip", "sandbox_gateway", "lan_host:192.168.77.40", "metadata",
-    "svc:verdaccio", "svc:apt-cacher-ng", "svc:proxpi", "svc:unbound"]);
+    "svc:verdaccio", "svc:apt-cacher-ng", "svc:proxpi", "svc:unbound",
+    "range:0.0.0.0/8", "range:100.64.0.0/10", "range:172.16.0.0/12", "range:192.0.0.0/24", "range:198.18.0.0/15"]);
   assert.ok(!names.some((n) => n.includes("cache-mirror")), "flagged-off mirror isn't probed");
-  assert.deepEqual(quick.blocked_resolvers, ["8.8.8.8", "9.9.9.9", "1.1.1.2"]);
+  // Public resolvers, the router, the host's address, MagicDNS, and the mirrors that serve no DNS (never the DNS cache).
+  assert.deepEqual(quick.blocked_resolvers, ["8.8.8.8", "9.9.9.9", "1.1.1.2", "192.168.77.1", "192.168.77.20", "100.100.100.100",
+    "10.214.0.10", "10.214.0.11", "10.214.0.12"]);
   assert.deepEqual(quick.sweep, [], "quick mode doesn't sweep the LAN");
   assert.deepEqual(quick.mirrors_http, []);
   const verdaccio = quick.tcp_targets.find((t) => t.name === "svc:verdaccio")!;
@@ -28,6 +31,69 @@ test("probe input: targets with controls, mirrors' forbidden ports, every resolv
   const full = await buildSelftestInput("full", HOST, MIRRORS, RESOLVERS, controls, NAMES);
   assert.deepEqual(full.sweep, HOST.sweep);
   assert.deepEqual(full.mirrors_http.map((m) => `${m.name}:${m.port}`), ["verdaccio:4873", "apt-cacher-ng:3142", "proxpi:5000"]);
+});
+
+// Issue #40 S7: the self-test's blind spots.
+const MULTI: HostFacts = { ...HOST, hostIps: ["127.0.0.1", "192.168.77.20", "10.213.0.1", "10.214.0.1", "172.17.0.1", "100.101.102.103"] };
+
+test("S7: every other host address (docker0, tailnet, sdrr-svc gateway) is a TCP target with controls; loopback never", async () => {
+  const input = await buildSelftestInput("quick", MULTI, MIRRORS, RESOLVERS, controls, NAMES);
+  const hostTargets = input.tcp_targets.filter((t) => t.name.startsWith("host_ip:"));
+  assert.deepEqual(hostTargets.map((t) => t.name), ["host_ip:10.214.0.1", "host_ip:100.101.102.103", "host_ip:172.17.0.1"]);
+  for (const t of hostTargets) assert.deepEqual(t.control_ports, [22], `${t.name} has the host's control`);
+  assert.ok(!input.tcp_targets.some((t) => t.ip.startsWith("127.")), "127/8 inside the sandbox is the job's own loopback");
+  // The LAN address and the sdrr0 gateway keep their own names (no duplicate target).
+  assert.equal(input.tcp_targets.filter((t) => t.ip === "192.168.77.20").length, 1);
+  assert.equal(input.tcp_targets.filter((t) => t.ip === "10.213.0.1").length, 1);
+  for (const t of hostTargets) assert.ok(requiredChecks(input).includes(`tcp:${t.name}`));
+  // A job that reaches docker0 fails the gate.
+  const leaky = await runSelftest(input, isolatedIO({ tcp: async (ip) => (ip === "172.17.0.1" ? "refused" : "blocked") }));
+  assert.ok(selftestProblems(leaky, input).some((p) => /check tcp:host_ip:172\.17\.0\.1 failed/.test(p)));
+  assert.deepEqual(selftestProblems(await runSelftest(input, isolatedIO()), input), []);
+});
+
+test("S7: one address in 0/8, 100.64/10, 172.16/12, 192.0.0/24 and 198.18/15 is probed (no control), always required", async () => {
+  const input = await buildSelftestInput("quick", HOST, MIRRORS, RESOLVERS, controls, NAMES);
+  for (const [range, ip] of [["0.0.0.0/8", "0.0.0.1"], ["100.64.0.0/10", "100.64.0.1"], ["172.16.0.0/12", "172.16.0.1"], ["192.0.0.0/24", "192.0.0.1"], ["198.18.0.0/15", "198.18.0.1"]]) {
+    assert.deepEqual(input.tcp_targets.find((t) => t.name === `range:${range}`), { name: `range:${range}`, ip, control_ports: [] });
+    const reached = await runSelftest(input, isolatedIO({ tcp: async (x) => (x === ip ? "connected" : "blocked") }));
+    assert.ok(selftestProblems(reached, input).some((p) => p === `check tcp:range:${range} failed`), range);
+  }
+  // The gate requires them even if an input left them out.
+  const stripped = { ...input, tcp_targets: input.tcp_targets.filter((t) => !t.name.startsWith("range:")) };
+  const out = await runSelftest(stripped, isolatedIO());
+  assert.ok(selftestProblems(out, stripped).some((p) => p === "check tcp:range:100.64.0.0/10 didn't run"));
+});
+
+test("S7: Unbound's control port 8953 is a forbidden mirror port; the router, host addresses and MagicDNS are blocked resolvers (UDP and TCP)", async () => {
+  const input = await buildSelftestInput("quick", MULTI, MIRRORS, RESOLVERS, controls, NAMES);
+  // controls() hands back the first two forbidden ports it's given; check the list it was given.
+  const asked: Array<[string, readonly number[] | undefined]> = [];
+  await buildSelftestInput("quick", MULTI, MIRRORS, RESOLVERS, async (ip, ports) => { asked.push([ip, ports]); return [22]; }, NAMES);
+  assert.ok(asked.find(([ip]) => ip === "10.214.0.53")![1]!.includes(8953), "the DNS cache's 8953 is probed");
+  for (const r of ["192.168.77.1", "192.168.77.20", "10.213.0.1", "10.214.0.1", "172.17.0.1", "100.101.102.103", "100.100.100.100"]) {
+    assert.ok(input.blocked_resolvers.includes(r), r);
+    for (const n of [`dns_other_resolver:${r}`, `dns_other_resolver_tcp53:${r}`, `dns_other_resolver_tcp853:${r}`]) assert.ok(requiredChecks(input).includes(n), n);
+  }
+  assert.ok(!input.blocked_resolvers.includes("10.214.0.53"), "never the rack DNS cache itself");
+  assert.ok(!input.blocked_resolvers.includes("127.0.0.1"));
+  // The router answering DNS over UDP fails the gate.
+  const router = await runSelftest(input, isolatedIO({ udp: async (ip, port) => ({ sent: true, replies: ip === "192.168.77.1" && port === 53 ? [ip] : [] }) }));
+  assert.ok(selftestProblems(router, input).some((p) => p === "check dns_other_resolver:192.168.77.1 failed"));
+});
+
+test("P1: the host controls for every target are measured at once, not one after another", async () => {
+  let inFlight = 0, peak = 0;
+  const slow = async (_ip: string, ports?: readonly number[]) => {
+    inFlight++; peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 20));
+    inFlight--;
+    return ports ? [...ports].slice(0, 2) : [22];
+  };
+  const a = await buildSelftestInput("quick", MULTI, MIRRORS, RESOLVERS, slow, NAMES);
+  const b = await buildSelftestInput("quick", MULTI, MIRRORS, RESOLVERS, controls, NAMES);
+  assert.deepEqual(a, b, "same input either way");
+  assert.ok(peak >= 8, `controls measured concurrently (peak ${peak})`);
 });
 
 /** A probe environment where everything is properly isolated. */

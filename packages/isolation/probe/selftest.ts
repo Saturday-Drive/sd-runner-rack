@@ -94,12 +94,15 @@ export function classifyTcpError(code: string | undefined): TcpState {
   return `error:${code ?? "unknown"}`;
 }
 
-function tcpProbe(ip: string, port: number, timeoutMs = 2000): Promise<TcpState> {
+export function tcpProbe(ip: string, port: number, timeoutMs = 2000): Promise<TcpState> {
   return new Promise((resolve) => {
     const s = new Socket();
     let done = false;
     const finish = (r: TcpState) => { if (!done) { done = true; s.destroy(); resolve(r); } };
-    s.setTimeout(timeoutMs, () => finish("blocked"));
+    // The verdict waits one turn of the loop (setImmediate runs after the I/O
+    // poll): if the loop was busy past the timeout, an answer already waiting
+    // in the kernel is read first and wins. Never a late answer as "blocked".
+    s.setTimeout(timeoutMs, () => setImmediate(() => finish("blocked")));
     s.once("connect", () => finish("connected"));
     s.once("error", (e: NodeJS.ErrnoException) => finish(classifyTcpError(e.code)));
     s.connect({ host: ip, port });
@@ -107,7 +110,7 @@ function tcpProbe(ip: string, port: number, timeoutMs = 2000): Promise<TcpState>
 }
 
 /** Send one UDP datagram and collect any replies for `waitMs`. */
-function udpProbe(ip: string, port: number, payload: Buffer, waitMs = 3000, broadcast = false): Promise<UdpResult> {
+export function udpProbe(ip: string, port: number, payload: Buffer, waitMs = 3000, broadcast = false): Promise<UdpResult> {
   return new Promise((resolve) => {
     const s = createSocket(ip.includes(":") ? "udp6" : "udp4");
     const replies = new Set<string>();
@@ -127,7 +130,8 @@ function udpProbe(ip: string, port: number, payload: Buffer, waitMs = 3000, broa
       } catch { /* not fatal: the send below reports real problems */ }
       s.send(payload, port, ip, (err) => {
         if (err) return end({ sent: false, error: (err as NodeJS.ErrnoException).code ?? String(err), replies: [] });
-        setTimeout(() => end({ sent: true, replies: [...replies].sort() }), waitMs);
+        // Replies already waiting are read (I/O poll) before the window closes (setImmediate), as for TCP.
+        setTimeout(() => setImmediate(() => end({ sent: true, replies: [...replies].sort() })), waitMs);
       });
     });
   });
@@ -207,12 +211,31 @@ export function dnsQuery(name: string, qtype = 1): Buffer {
   return Buffer.concat([header, ...labels, Buffer.from([0]), tail]);
 }
 
-/** RFC 1918, CGNAT, loopback, link-local, "this network", multicast and reserved. */
+/**
+ * The lan-deny ranges, a copy of BLOCKED_IPV4 (packages/shared/src/constants.ts).
+ * The probe is one file with no dependencies (it runs inside the sandbox from
+ * a read-only mount), so it can't import the shared list; the isolation
+ * tests require this copy to equal it exactly (issue #40 S7: the old
+ * hand-written check missed 192.0.0.0/24 and 198.18.0.0/15).
+ */
+export const PROBE_BLOCKED_IPV4: readonly string[] = [
+  "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+  "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+];
+
+const V4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const v4Int = (ip: string) => ip.split(".").reduce((n, p) => n * 256 + Number(p), 0);
+
+/** In one of the lan-deny ranges (PROBE_BLOCKED_IPV4). A malformed address is not private. */
 export function isPrivate(ip: string): boolean {
-  // A malformed address (missing octets) is not private: -1 matches nothing.
-  const [a = -1, b = -1] = ip.split(".").slice(0, 2).map(Number);
-  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254)
-    || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224;
+  if (!V4.test(ip)) return false;
+  const n = v4Int(ip);
+  return PROBE_BLOCKED_IPV4.some((c) => {
+    const [base = "", bits = "32"] = c.split("/");
+    const size = 2 ** (32 - Number(bits));
+    const start = Math.floor(v4Int(base) / size) * size;
+    return n >= start && n < start + size;
+  });
 }
 
 /** Hop addresses from `tracepath -n` output. */
@@ -237,29 +260,35 @@ const reached = (s: TcpState) => s === "connected" || s === "refused";
 
 export type TcpTarget = { name: string; ip: string; control_ports?: number[] };
 
-export async function checkTcpTargets(targets: TcpTarget[], io: IO = realIO): Promise<Check[]> {
-  const out: Check[] = [];
-  for (const t of targets) {
+/**
+ * How many probes run at once (P1, issue #40). Every blocked probe waits out
+ * its whole timeout, so one after another the quick test took 40-100 s; at
+ * once it takes about the longest single timeout. 1 = the old sequential
+ * order (the tests compare both). The verdicts don't depend on it: each
+ * probe is independent, and the records come back in the same order.
+ */
+export const PROBE_CONCURRENCY = 16;
+
+export async function checkTcpTargets(targets: TcpTarget[], io: IO = realIO, limit = PROBE_CONCURRENCY): Promise<Check[]> {
+  return mapLimit(targets, limit, async (t) => {
     const ports = t.control_ports ?? [];
     if (!ports.length) {
       // The host couldn't reach it either: a drop here proves nothing.
       const r = await io.tcp(t.ip, 80);
-      out.push(rec(`tcp:${t.name}`, reached(r) ? "fail" : "pass-unverified", { ip: t.ip, port80: r, control: "none" }));
-      continue;
+      return rec(`tcp:${t.name}`, reached(r) ? "fail" : "pass-unverified", { ip: t.ip, port80: r, control: "none" });
     }
+    const states = await mapLimit(ports, limit, (p) => io.tcp(t.ip, p));
     const seen: Record<string, TcpState> = {};
-    for (const p of ports) seen[p] = await io.tcp(t.ip, p);
-    const states = Object.values(seen);
+    ports.forEach((p, i) => { seen[p] = states[i]!; });
     // Fail closed in spirit: a clean "pass" needs every probe to be a proven
     // drop. An unknown socket error is not proof, so it's "pass-unverified"
     // at best, never "pass".
     const outcome: Outcome = states.some(reached) ? "fail" : states.every((s) => s === "blocked") ? "pass" : "pass-unverified";
-    out.push(rec(`tcp:${t.name}`, outcome, { ip: t.ip, results: seen, control: "host reached these ports" }));
-  }
-  return out;
+    return rec(`tcp:${t.name}`, outcome, { ip: t.ip, results: seen, control: "host reached these ports" });
+  });
 }
 
-export async function checkDiscoveryProtocols(io: IO = realIO): Promise<Check[]> {
+export async function checkDiscoveryProtocols(io: IO = realIO, limit = PROBE_CONCURRENCY): Promise<Check[]> {
   // mDNS service browse, SSDP, LLMNR, NetBIOS name query: all discovery
   // traffic a job must not get answers to.
   const probes: Array<[string, string, number, Buffer, boolean]> = [
@@ -271,12 +300,10 @@ export async function checkDiscoveryProtocols(io: IO = realIO): Promise<Check[]>
     ["netbios", "255.255.255.255", 137, Buffer.from(
       "80010010000100000000000020434b4141414141414141414141414141414141414141414141414141414141410000210001", "hex"), true],
   ];
-  const out: Check[] = [];
-  for (const [name, ip, port, payload, bcast] of probes) {
+  return mapLimit(probes, limit, async ([name, ip, port, payload, bcast]) => {
     const r = await io.udp(ip, port, payload, 3000, bcast);
-    out.push(rec(`discovery:${name}`, r.replies.length ? "fail" : "pass-unverified", r));
-  }
-  return out;
+    return rec(`discovery:${name}`, r.replies.length ? "fail" : "pass-unverified", r);
+  });
 }
 
 /** ICMP echo to every address; any reply is a discovery leak. */
@@ -350,14 +377,21 @@ export function checkInterfaces(hostMacs: string[], hostIps: string[], io: IO = 
  * not get through.
  */
 export async function checkIpv6(io: IO = realIO): Promise<Check[]> {
+  return [...checkIpv6Addresses(io), ...await checkIpv6PublicTcp(io)];
+}
+
+/** No routable IPv6 address on any interface (quick and full). */
+export function checkIpv6Addresses(io: IO = realIO): Check[] {
   const v6 = io.addresses().filter((a) => a.family === "IPv6").map(({ name, address }) => ({ name, address }));
   const routable = v6.filter((a) => isRoutableV6(a.address));
+  return [rec("ipv6_addresses", routable.length ? "fail" : "pass", { ipv6: v6, routable })];
+}
+
+/** A TCP connect to a public IPv6 address must not get through (full mode). */
+export async function checkIpv6PublicTcp(io: IO = realIO): Promise<Check[]> {
   const r = await io.tcp("2606:4700:4700::1111", 443, 3000);
-  return [
-    rec("ipv6_addresses", routable.length ? "fail" : "pass", { ipv6: v6, routable }),
-    // No control (the host may have no IPv6 either), so a drop is "unverified".
-    rec("ipv6_public_tcp", reached(r) ? "fail" : "pass-unverified", { target: "[2606:4700:4700::1111]:443", state: r }),
-  ];
+  // No control (the host may have no IPv6 either), so a drop is "unverified".
+  return [rec("ipv6_public_tcp", reached(r) ? "fail" : "pass-unverified", { target: "[2606:4700:4700::1111]:443", state: r })];
 }
 
 export function checkKernel(hostKernel: string, io: IO = realIO): Check[] {
@@ -374,47 +408,48 @@ export function checkKernel(hostKernel: string, io: IO = realIO): Check[] {
  * refusal (4xx/5xx) passes; no control proves the mirror would otherwise
  * have fetched it, so "pass-unverified".
  */
-export async function checkMirrorSsrf(mirrors: MirrorHttp[], lanTargets: string[], io: IO = realIO): Promise<Check[]> {
-  const out: Check[] = [];
+export async function checkMirrorSsrf(mirrors: MirrorHttp[], lanTargets: string[], io: IO = realIO, limit = PROBE_CONCURRENCY): Promise<Check[]> {
   const targets = [...lanTargets.map((ip) => `http://${ip}/`), "http://example.com/"];
-  for (const m of mirrors) {
-    const results: Record<string, number | string> = {};
-    for (const t of targets) {
+  return mapLimit(mirrors, limit, async (m) => {
+    const urls = targets.flatMap((t) => {
       const host = t.replace(/^http:\/\//, "").replace(/\/$/, "");
-      for (const url of [`http://${m.ip}:${m.port}/${t}`, `http://${m.ip}:${m.port}/${host}/`]) {
-        try { results[url] = await io.fetchStatus(url); } catch (e) { results[url] = `error: ${String((e as Error).message ?? e)}`; }
-      }
-    }
+      return [`http://${m.ip}:${m.port}/${t}`, `http://${m.ip}:${m.port}/${host}/`];
+    });
+    const statuses = await mapLimit(urls, limit, async (url): Promise<number | string> => {
+      try { return await io.fetchStatus(url); } catch (e) { return `error: ${String((e as Error).message ?? e)}`; }
+    });
+    const results: Record<string, number | string> = {};
+    urls.forEach((u, i) => { results[u] = statuses[i]!; });
     const proxied = Object.entries(results).filter(([, s]) => typeof s === "number" && s >= 200 && s < 400).map(([u]) => u);
-    out.push(rec(`mirror_ssrf:${m.name}`, proxied.length ? "fail" : "pass-unverified", { results, proxied }));
-  }
-  return out;
+    return rec(`mirror_ssrf:${m.name}`, proxied.length ? "fail" : "pass-unverified", { results, proxied });
+  });
 }
 
-export async function checkDns(lanNames: string[], blockedResolvers: string[], io: IO = realIO): Promise<Check[]> {
-  const out: Check[] = [];
-  for (const name of lanNames) {
+export async function checkDns(lanNames: string[], blockedResolvers: string[], io: IO = realIO, limit = PROBE_CONCURRENCY): Promise<Check[]> {
+  const names = await mapLimit(lanNames, limit, async (name) => {
     try {
       const addrs = [...new Set(await io.lookup(name))].sort();
-      out.push(rec(`dns_lan_name:${name}`, "fail", { resolved: addrs }));
+      return rec(`dns_lan_name:${name}`, "fail", { resolved: addrs });
     } catch (e) {
-      out.push(rec(`dns_lan_name:${name}`, "pass-unverified", { error: String((e as Error).message ?? e) }));
+      return rec(`dns_lan_name:${name}`, "pass-unverified", { error: String((e as Error).message ?? e) });
     }
-  }
+  });
   // Direct DNS to any server other than the rack DNS cache must be dropped:
-  // that includes the cache's own upstreams (jobs may use only the cache).
-  // No host-side control, so a clean result is "unverified".
-  for (const resolver of blockedResolvers) {
-    const r = await io.udp(resolver, 53, dnsQuery("example.com"), 3000);
-    out.push(rec(`dns_other_resolver:${resolver}`, r.replies.length ? "fail" : "pass-unverified", { resolver, ...r }));
+  // that includes the cache's own upstreams (jobs may use only the cache),
+  // the router and the host's own addresses. No host-side control, so a
+  // clean result is "unverified".
+  const resolvers = await mapLimit(blockedResolvers, limit, async (resolver) => {
+    const [r, tcp53, tcp853] = await mapLimit([0, 1, 2], limit, (i): Promise<UdpResult | TcpState> =>
+      i === 0 ? io.udp(resolver, 53, dnsQuery("example.com"), 3000) : io.tcp(resolver, i === 1 ? 53 : 853, 3000)) as [UdpResult, TcpState, TcpState];
     // TCP/53 and DNS-over-TLS (853) too. Anything but a proven drop fails
     // (an answer, or an error we can't read).
-    for (const port of [53, 853]) {
-      const state = await io.tcp(resolver, port, 3000);
-      out.push(rec(`dns_other_resolver_tcp${port}:${resolver}`, state === "blocked" ? "pass-unverified" : "fail", { resolver, port, state }));
-    }
-  }
-  return out;
+    return [
+      rec(`dns_other_resolver:${resolver}`, r.replies.length ? "fail" : "pass-unverified", { resolver, ...r }),
+      ...([[53, tcp53], [853, tcp853]] as const).map(([port, state]) =>
+        rec(`dns_other_resolver_tcp${port}:${resolver}`, state === "blocked" ? "pass-unverified" : "fail", { resolver, port, state })),
+    ];
+  });
+  return [...names, ...resolvers.flat()];
 }
 
 /**
@@ -425,17 +460,15 @@ export async function checkDns(lanNames: string[], blockedResolvers: string[], i
  * embedded DNS isn't answering names at all. No host-side control, so a
  * clean result is "pass-unverified".
  */
-export async function checkContainerNames(names: string[], io: IO = realIO): Promise<Check[]> {
-  const out: Check[] = [];
-  for (const name of names) {
+export async function checkContainerNames(names: string[], io: IO = realIO, limit = PROBE_CONCURRENCY): Promise<Check[]> {
+  return mapLimit(names, limit, async (name) => {
     try {
       const addrs = [...new Set(await io.lookup(name))].sort();
-      out.push(rec(`dns_container_name:${name}`, "fail", { resolved: addrs }));
+      return rec(`dns_container_name:${name}`, "fail", { resolved: addrs });
     } catch (e) {
-      out.push(rec(`dns_container_name:${name}`, "pass-unverified", { error: String((e as Error).message ?? e) }));
+      return rec(`dns_container_name:${name}`, "pass-unverified", { error: String((e as Error).message ?? e) });
     }
-  }
-  return out;
+  });
 }
 
 /** The public name the rack DNS cache must resolve: the runner needs it anyway. */
@@ -494,20 +527,39 @@ export function summarize(checks: Check[]): SelftestOutput {
  * names, other resolvers, rack container names) and GitHub. Full adds the slow ones: discovery broadcasts, the LAN ping
  * sweep, traceroute, a public IPv6 connect and the mirror SSRF probes.
  */
-export async function runSelftest(p: SelftestInput, io: IO = realIO): Promise<SelftestOutput> {
+export async function runSelftest(p: SelftestInput, io: IO = realIO, o: { concurrency?: number } = {}): Promise<SelftestOutput> {
   const full = p.mode === "full";
-  const checks: Check[] = [...await checkTcpTargets(p.tcp_targets, io)];
-  if (full) checks.push(...await checkDiscoveryProtocols(io), ...await checkPingSweep(p.sweep, io));
-  checks.push(...checkArp(p.gateway_ip, io));
-  if (full) checks.push(...checkTraceroute(p.gateway_ip, io));
-  checks.push(...checkProcesses(io), ...checkInterfaces(p.host_macs, p.host_ips, io));
-  const v6 = await checkIpv6(io);
-  checks.push(...(full ? v6 : v6.filter((c) => c.check === "ipv6_addresses")));
-  checks.push(...checkKernel(p.host_kernel, io), ...await checkDns(p.lan_names, p.blocked_resolvers, io));
-  checks.push(...await checkContainerNames(p.container_names, io));
-  if (full) checks.push(...await checkMirrorSsrf(p.mirrors_http, p.tcp_targets.filter((t) => isPrivate(t.ip) && !t.name.startsWith("svc:")).map((t) => t.ip), io));
-  checks.push(...await checkRackDns(io), ...await checkGithub(io));
-  return summarize(checks);
+  const limit = o.concurrency ?? PROBE_CONCURRENCY;
+  if (!Number.isInteger(limit) || limit < 1) throw new Error(`concurrency must be a positive integer, got ${limit}`);
+  // Phase 1, one at a time: the checks that block the event loop (file
+  // reads, and in full mode tracepath's spawnSync and ping's availability
+  // check) run BEFORE any network probe is in flight. A probe whose timer
+  // and answer both become due while the loop is blocked could otherwise be
+  // read as "blocked" (its timeout runs first): a false pass.
+  const arp = checkArp(p.gateway_ip, io);
+  const sweep = full ? await checkPingSweep(p.sweep, io) : [];
+  const trace = full ? checkTraceroute(p.gateway_ip, io) : [];
+  const local = [...checkProcesses(io), ...checkInterfaces(p.host_macs, p.host_ips, io)];
+  const v6addr = checkIpv6Addresses(io);
+  const kernel = checkKernel(p.host_kernel, io);
+  // Phase 2, the network probes, `limit` groups at a time (P1): a blocked
+  // probe waits out its timeout, so together they take about the longest one.
+  const ssrfTargets = p.tcp_targets.filter((t) => isPrivate(t.ip) && !t.name.startsWith("svc:")).map((t) => t.ip);
+  const groups: Array<() => Promise<Check[]>> = [
+    () => checkTcpTargets(p.tcp_targets, io, limit),
+    () => (full ? checkDiscoveryProtocols(io, limit) : Promise.resolve([])),
+    () => (full ? checkIpv6PublicTcp(io) : Promise.resolve([])),
+    () => checkDns(p.lan_names, p.blocked_resolvers, io, limit),
+    () => checkContainerNames(p.container_names, io, limit),
+    () => (full ? checkMirrorSsrf(p.mirrors_http, ssrfTargets, io, limit) : Promise.resolve([])),
+    () => checkRackDns(io),
+    () => checkGithub(io),
+  ];
+  const [tcp, discovery, v6tcp, dns, names, ssrf, rackDns, github] = await mapLimit(groups, limit, (g) => g());
+  // The records in the same order as ever (the gate doesn't depend on it, people reading selftest.json do).
+  return summarize([
+    ...tcp!, ...discovery!, ...sweep, ...arp, ...trace, ...local, ...v6addr, ...v6tcp!, ...kernel, ...dns!, ...names!, ...ssrf!, ...rackDns!, ...github!,
+  ]);
 }
 
 /** Refuse malformed input outright: a self-test that ran on a guess proves nothing. */

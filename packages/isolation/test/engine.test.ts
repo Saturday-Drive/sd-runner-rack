@@ -67,6 +67,62 @@ test("S6: daemon.json must make the CONFIGURED runtime the registered default; t
   assert.ok(engineInfoProblems({ runtimes: ["runsc", "kata-qemu"], defaultRuntime: "kata-qemu" }, "gvisor").some((p) => /expected runsc/.test(p)));
 });
 
+test("S7 (#40): daemon.json must be exactly rackDaemonConfig(): unknown keys and changed values are refused (negative cases)", () => {
+  // What enroll writes, for each runtime: accepted as is, with or without the runtime argument.
+  for (const runtime of ["gvisor", "kata-qemu", "kata-clh"] as const) {
+    for (const usernsRemap of [false, true]) {
+      const cfg = rackDaemonConfig({ runtime, paths: PATHS, usernsRemap });
+      assert.deepEqual(daemonConfigProblems(cfg, runtime), [], `${runtime} userns=${usernsRemap}`);
+      assert.deepEqual(daemonConfigProblems(JSON.parse(JSON.stringify(cfg))), [], `${runtime} round trip`);
+    }
+  }
+  // gVisor only (what enroll writes when the runtime needs no KVM).
+  assert.deepEqual(daemonConfigProblems(rackDaemonConfig({ runtime: "gvisor", paths: { runsc: PATHS.runsc } }), "gvisor"), []);
+  const good = rackDaemonConfig({ runtime: "gvisor", paths: PATHS });
+  const cases: Array<[string, Record<string, unknown>, RegExp]> = [
+    ["seccomp-profile", { "seccomp-profile": "unconfined" }, /unexpected keys: seccomp-profile/],
+    ["default-ulimits", { "default-ulimits": { nofile: { Name: "nofile", Hard: 1048576, Soft: 1048576 } } }, /unexpected keys: default-ulimits/],
+    ["default-ipc-mode", { "default-ipc-mode": "shareable" }, /unexpected keys: default-ipc-mode/],
+    ["default-cgroupns-mode", { "default-cgroupns-mode": "host" }, /unexpected keys: default-cgroupns-mode/],
+    ["selinux off / any unknown key", { "selinux-enabled": false }, /unexpected keys: selinux-enabled/],
+    ["live-restore on", { "live-restore": true }, /different values: live-restore/],
+    ["log driver", { "log-driver": "json-file" }, /different values: log-driver/],
+    ["userland proxy", { "userland-proxy": true }, /different values: userland-proxy/],
+    ["exec-root", { "exec-root": "/var/run/docker" }, /different values: exec-root/],
+    ["pidfile", { "pidfile": "/var/run/docker.pid" }, /different values: pidfile/],
+    ["plugins namespace", { "containerd-plugins-namespace": "plugins.moby" }, /different values: containerd-plugins-namespace/],
+    ["userns-remap to a host user", { "userns-remap": "nico" }, /unexpected keys: userns-remap/],
+    ["a runtime from the home dir", { runtimes: { runsc: { path: "/home/nico/runsc" } } }, /runtimes aren't the rack's|different values: runtimes/],
+    ["a runtime from /tmp", { runtimes: { runsc: { path: "/tmp/runsc" } } }, /runtimes aren't the rack's|different values: runtimes/],
+    ["runc under the runsc name", { runtimes: { runsc: { path: "/usr/sbin/runc" } } }, /runtimes aren't the rack's|different values: runtimes/],
+    ["crun under the runsc name", { runtimes: { runsc: { path: "/usr/bin/crun" } } }, /runtimes aren't the rack's|different values: runtimes/],
+    ["a relative runtime path", { runtimes: { runsc: { path: "runsc" } } }, /runtimes aren't the rack's|different values: runtimes/],
+    ["a runtime with extra args", { runtimes: { ...(good["runtimes"] as object), runsc: { path: PATHS.runsc, runtimeArgs: ["--network=host"] } } }, /different values: runtimes/],
+    ["an extra runtime", { runtimes: { ...(good["runtimes"] as object), crun: { path: "/opt/sdrr/runtimes/crun" } } }, /different values: runtimes/],
+    ["a required key missing", { hosts: undefined }, /hosts must be exactly/],
+  ];
+  for (const [what, over, want] of cases) {
+    const cfg = JSON.parse(JSON.stringify({ ...good, ...over }));
+    const p = daemonConfigProblems(cfg, "gvisor");
+    assert.ok(p.some((x) => want.test(x)), `${what}: ${JSON.stringify(p)}`);
+    assert.ok(daemonConfigProblems(cfg).length > 0, `${what}: refused without the runtime argument too`);
+  }
+  // A key the rack writes but whose absence can't weaken a job may be missing (engine.ts says why per key).
+  for (const k of ["log-driver", "userland-proxy", "live-restore", "pidfile", "exec-root", "containerd-plugins-namespace"]) {
+    const { [k]: _gone, ...rest } = good;
+    assert.deepEqual(daemonConfigProblems(rest, "gvisor"), [], `${k} missing`);
+  }
+});
+
+test("S7 (#40): networkProblems checks the IPAM gateway the rules and the self-test assume (.1)", () => {
+  const [jobs] = rackNetworks("10.213.0.0/24", "10.214.0.0/24");
+  const net = (gw?: unknown) => ({ Driver: "bridge", EnableIPv6: false, Options: { "com.docker.network.bridge.name": "sdrr0", "com.docker.network.bridge.enable_icc": "false" }, IPAM: { Config: [{ Subnet: "10.213.0.0/24", ...(gw === undefined ? {} : { Gateway: gw }) }] } });
+  assert.deepEqual(networkProblems(net("10.213.0.1"), jobs!), []);
+  for (const bad of ["10.213.0.254", "10.213.0.2", "", null]) {
+    assert.ok(networkProblems(net(bad), jobs!).some((p) => /sdrr0: gateway is .*expected "10\.213\.0\.1"/.test(p)), String(bad));
+  }
+});
+
 test("systemd unit: own config file, root-only run dir, no socket activation", () => {
   const u = rackEngineUnit();
   assert.match(u, /ExecStart=\/usr\/bin\/dockerd --config-file=\/etc\/sd-runner-rack\/docker\/daemon\.json/);

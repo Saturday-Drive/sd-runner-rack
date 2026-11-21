@@ -108,7 +108,73 @@ export function daemonConfigProblems(cfg: Record<string, unknown>, runtime?: Rac
   for (const k of ["tls", "tlsverify", "tlscacert", "authorization-plugins", "insecure-registries", "registry-mirrors", "experimental", "debug"]) {
     if (k in cfg) p.push(`${k} must not be set`);
   }
+  // Issue #40 S7: the checks above name the dangerous keys, but a key they
+  // don't know (`seccomp-profile`, `default-ulimits`, `default-ipc-mode`,
+  // `default-cgroupns-mode`, ...) would pass. So every key must be one
+  // rackDaemonConfig() writes, with exactly the value it writes.
+  if (!p.length) p.push(...notExactlyRackConfig(cfg, runtime));
   return p;
+}
+
+/** An absolute plain path (the runtime binaries' install paths come from the pins, so only their shape is checked). */
+const RUNTIME_PATH = /^\/[A-Za-z0-9._\/-]+$/;
+/** Never a runtime from a place a user can write (enroll installs them under /opt/sdrr/runtimes). */
+const USER_WRITABLE = /^\/(home|tmp|var\/tmp|dev\/shm|run\/user)(\/|$)/;
+/** File names of plain runc / crun and their containerd shims (`runc`, `containerd-shim-runc-v2`, `crun`, ...). */
+const RUNC_BINARY = /(^|[-_.])(runc|crun)([-_.]|$)/i;
+
+/** Stable JSON (sorted keys at every level), so key order never matters but every key and value does. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
+
+/**
+ * [] when every key of `cfg` is one rackDaemonConfig() writes (for the
+ * runtime paths `cfg` names and its userns-remap choice) with exactly that
+ * value; else the unexpected keys and the different values. The runtime
+ * paths are read from the file because they carry the pinned version.
+ *
+ * A key the rack writes may be MISSING (the keys whose absence would be
+ * unsafe are required by daemonConfigProblems' exact list above): the rest
+ * fall back to defaults that can't weaken a job. Without exec-root/pidfile
+ * the rack engine clashes with a system Docker and doesn't start (fail
+ * closed); without log-driver/userland-proxy/live-restore/plugins namespace
+ * nothing changes for a job or a mirror, whose own args fix --log-driver
+ * none and refuse published ports (containerArgsProblems, mirrorArgsProblems).
+ */
+function notExactlyRackConfig(cfg: Record<string, unknown>, runtime?: RackRuntime): string[] {
+  const rts = (cfg["runtimes"] ?? {}) as Record<string, { path?: unknown; runtimeType?: unknown; options?: { ConfigPath?: unknown } }>;
+  // Shape only: the paths are NOT compared with the pins (install/pins.ts
+  // decides them; the kernel_identity self-test catches a host-kernel
+  // runtime). But never a runc binary or a runc shim under any name.
+  const str = (v: unknown) => (typeof v === "string" && RUNTIME_PATH.test(v) && !v.includes("..") && !USER_WRITABLE.test(v)
+    && !RUNC_BINARY.test(v.slice(v.lastIndexOf("/") + 1)) ? v : undefined);
+  const paths: RuntimePaths = {};
+  const runsc = str(rts[DOCKER_RUNTIME_NAME.gvisor]?.path);
+  if (runsc) paths.runsc = runsc;
+  const kata = rts[DOCKER_RUNTIME_NAME["kata-qemu"]];
+  const shim = str(kata?.runtimeType);
+  const qemuCfg = str(kata?.options?.ConfigPath);
+  if (shim && qemuCfg?.endsWith("/configuration-qemu.toml")) {
+    paths.kataShim = shim;
+    paths.kataConfigDir = qemuCfg.slice(0, -"/configuration-qemu.toml".length);
+  }
+  const def = cfg["default-runtime"];
+  const rt = runtime ?? (Object.keys(DOCKER_RUNTIME_NAME) as RackRuntime[]).find((r) => DOCKER_RUNTIME_NAME[r] === def);
+  if (!rt) return [`default-runtime ${JSON.stringify(def)} is not a rack runtime`];
+  let want: Record<string, unknown>;
+  try {
+    want = rackDaemonConfig({ runtime: rt, paths, usernsRemap: cfg["userns-remap"] === "default" });
+  } catch (e) {
+    return [`its runtimes aren't the rack's (absolute plain paths, the shapes rackDaemonConfig writes): ${String((e as Error).message ?? e)}`];
+  }
+  const keys = Object.keys(cfg).sort();
+  const extra = keys.filter((k) => !(k in want));
+  const differ = keys.filter((k) => k in want && canonical(cfg[k]) !== canonical(want[k]));
+  if (!extra.length && !differ.length) return [];
+  return [`daemon.json must be exactly what the rack writes${extra.length ? `; unexpected keys: ${extra.join(", ")}` : ""}${differ.length ? `; different values: ${differ.join(", ")}` : ""}`];
 }
 
 /**
@@ -186,5 +252,15 @@ export function networkProblems(info: any, want: BridgeNetwork): string[] {
   const cfgs = info?.IPAM?.Config ?? [];
   const subnets = cfgs.map((c: any) => c?.Subnet);
   if (subnets.length !== 1 || subnets[0] !== want.subnet) p.push(`${want.name}: subnets are ${JSON.stringify(subnets)}, expected ["${want.subnet}"]`);
+  // Issue #40 S7: the rules, the self-test (sandbox_gateway) and the mirror
+  // addresses all assume the gateway is the subnet's .1 (rackNetworks). A
+  // network with another gateway isn't the one we made. networkCreateArgs
+  // always passes --gateway, so Docker records it; a config without a
+  // Gateway field is accepted only because Docker's default IPAM then takes
+  // the subnet's first address, which is the same .1 (the agent's test
+  // fakes, packages/agent/test/fakehost.ts, still omit the field).
+  // 🔶 that `docker network inspect` on s5 shows Gateway (MANUAL-CHECKLIST 9.9).
+  const gateways = cfgs.map((c: any) => c?.Gateway);
+  if (gateways.length === 1 && gateways[0] !== undefined && gateways[0] !== want.gateway) p.push(`${want.name}: gateway is ${JSON.stringify(gateways[0])}, expected "${want.gateway}"`);
   return p;
 }

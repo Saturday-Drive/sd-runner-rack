@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { BLOCKED_IPV4 } from "@sdrr/shared";
 import {
   CHAIN_LINES, FOREIGN_FORWARD_DROP, chainLines, cidrRange, generateBridge, generateInet, generateRuleset, inCidr, isBlockedAddress, nftBlocks,
-  nftSetElements, serviceElements, specProblems, verifyBridge, verifyInet, verifyLoaded,
+  nftSetElements, serviceElements, serviceIps, specProblems, verifyBridge, verifyInet, verifyLoaded,
 } from "../src/ruleset.ts";
 import { canUseBridgeFamily, canUseNetns, loadAndList, spec } from "./fixtures.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "./listing-fixtures.ts";
@@ -43,7 +43,7 @@ test("specProblems: a good spec passes; every bad field is refused (negative cas
     [{ mirrors: [{ name: "x", ip: "10.213.0.9", ports: [1], upstreams: ["a.example.org"] }] }, /must be an address in svcSubnet/],
     [{ mirrors: [{ name: "x", ip: "10.214.0.9", ports: [70000], upstreams: ["a.example.org"] }] }, /bad port/],
     [{ mirrors: [{ name: "x", ip: "10.214.0.9", ports: [1], upstreams: [] }] }, /no upstreams/],
-    [{ mirrors: [{ name: "x", ip: "10.214.0.9", ports: [1], upstreams: ["192.168.1.5"] }] }, /must be a public host name or public IP/],
+    [{ mirrors: [{ name: "x", ip: "10.214.0.9", ports: [1], upstreams: ["192.168.1.5"] }] }, /must be a public host name, a \*\.suffix of one, or a public IP/],
     [{ mirrors: [{ name: "Bad Name", ip: "10.214.0.9", ports: [1], upstreams: ["a.example.org"] }] }, /plain lowercase name/],
     // The forward-drop flag must be decided, never left to truthiness.
     [{ dropForeignForward: undefined as unknown as boolean }, /dropForeignForward must be true or false/],
@@ -111,15 +111,15 @@ test("verifier refuses weakened tables, not only missing ones (negative cases)",
     ["narrowed drop", (s) => s.replace('iifname "sdrr0" ip daddr @blocked4 ip daddr . meta l4proto . th dport != @svc_allow counter', 'iifname "sdrr0" ip daddr @blocked4 tcp dport 9 counter'), /lacks: iifname "sdrr0" ip daddr @blocked4/],
     ["drop turned into accept", (s) => s.replace(/(iifname "sdrr0" counter packets \d+ bytes \d+) drop/, "$1 accept"), /lacks: iifname "sdrr0" counter drop/],
     ["masquerade removed", (s) => s.replace(/\t\tiifname "sdrr-svc" oifname != \{ "sdrr0", "sdrr-svc" \} counter packets \d+ bytes \d+ masquerade\n/, ""), /chain postrouting lacks/],
-    ["old marker", (s) => s.replace('comment "sdrr v1"', 'comment "sdrr v0"'), /isn't "sdrr v1"/],
+    ["old marker", (s) => s.replace('comment "sdrr v2"', 'comment "sdrr v1"'), /isn't "sdrr v2"/],
     // S5: the host must not route for anyone else.
     ["non-rack forward drop removed", (s) => s.replace(/\t\tiifname != \{ "sdrr0", "sdrr-svc" \} oifname != \{ "sdrr0", "sdrr-svc" \} counter packets \d+ bytes \d+ drop\n/, ""), /chain forward lacks: iifname != \{ "sdrr0", "sdrr-svc" \} oifname != \{ "sdrr0", "sdrr-svc" \} counter drop/],
     // G5: anything beyond the generated sets and chains is refused.
     ["extra dnat chain", (s) => s.replace(/(\tchain postrouting \{)/, '\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n\t\tiifname "sdrr0" tcp dport 443 dnat ip to 192.168.77.1:443\n\t}\n\n$1'), /unexpected chain prerouting/],
     ["extra set", (s) => s.replace(/(\tset wan4 \{)/, "\tset extra {\n\t\ttype ipv4_addr\n\t}\n\n$1"), /unexpected set extra/],
     ["extra map", (s) => s.replace(/(\tset wan4 \{)/, "\tmap m {\n\t\ttype ipv4_addr : verdict\n\t}\n\n$1"), /unexpected map m/],
-    ["dormant table", (s) => s.replace('comment "sdrr v1"', 'comment "sdrr v1"\n\tflags dormant'), /unexpected table-level statement: flags dormant/],
-    ["second table", (s) => `${s}table inet sdrr {\n\tcomment "sdrr v1"\n}\n`, /holds 2 tables/],
+    ["dormant table", (s) => s.replace('comment "sdrr v2"', 'comment "sdrr v2"\n\tflags dormant'), /unexpected table-level statement: flags dormant/],
+    ["second table", (s) => `${s}table inet sdrr {\n\tcomment "sdrr v2"\n}\n`, /holds 2 tables/],
   ];
   for (const [what, edit, want] of cases) {
     const edited = edit(good.inet);
@@ -181,6 +181,79 @@ test("bridge verifier refuses an accept or a removed layer-2 drop", () => {
   // G5: an extra chain in the bridge table is refused too.
   const extra = good.replace(/(\tchain forward \{)/, "\tchain prerouting {\n\t\ttype filter hook prerouting priority dstnat; policy accept;\n\t}\n$1");
   assert.ok(verifyBridge(extra).some((p) => /unexpected chain prerouting/.test(p)), JSON.stringify(verifyBridge(extra)));
+});
+
+// Issue #40 S4: a packet whose L4 header is too short for `th dport` /
+// `th sport` doesn't match a port-based rule at all and falls through to
+// `policy accept`. Every port-based exception must therefore come AFTER
+// address-only drops for the same direction.
+test("S4: on sdrr0, every port-based exception is preceded by address-only drops (both directions)", () => {
+  const fwd = chainLines(spec(), "forward");
+  const at = (l: string) => fwd.indexOf(l);
+  const pairs: Array<[string, string, string]> = [
+    // [address-only drop, non-TCP/UDP drop to/from a service address, the port-based exception]
+    ['iifname "sdrr0" ip daddr @blocked4 ip daddr != @svc_ips counter drop',
+      'iifname "sdrr0" ip daddr @svc_ips meta l4proto != { tcp, udp } counter drop',
+      'iifname "sdrr0" ip daddr @blocked4 ip daddr . meta l4proto . th dport != @svc_allow counter drop'],
+    ['oifname "sdrr0" ip saddr @blocked4 ip saddr != @svc_ips counter drop',
+      'oifname "sdrr0" ip saddr @svc_ips meta l4proto != { tcp, udp } counter drop',
+      'oifname "sdrr0" ip saddr @blocked4 ip saddr . meta l4proto . th sport != @svc_allow counter drop'],
+  ];
+  for (const [addr, proto, port] of pairs) {
+    assert.ok(at(addr) > 0, `missing: ${addr}`);
+    assert.ok(at(proto) > 0, `missing: ${proto}`);
+    assert.ok(at(addr) < at(port) && at(proto) < at(port), `${port} must come after ${addr} and ${proto}`);
+  }
+  // Every rule that reads a port and exempts something (a negated set) has an
+  // address-only twin before it, so nothing port-based is the only guard of a
+  // blocked address.
+  for (const [i, l] of fwd.entries()) {
+    if (!/th [ds]port != @svc_allow/.test(l)) continue;
+    const dir = l.startsWith("iifname") ? "iifname" : "oifname";
+    assert.ok(fwd.slice(0, i).some((x) => x.startsWith(`${dir} "sdrr0" ip ${dir === "iifname" ? "daddr" : "saddr"} @blocked4 ip ${dir === "iifname" ? "daddr" : "saddr"} != @svc_ips`)), l);
+  }
+});
+
+test("S4: svc_ips holds exactly the addresses svc_allow names (the DNS cache + active mirrors), never more", () => {
+  assert.deepEqual(serviceIps(spec()), ["10.214.0.10", "10.214.0.11", "10.214.0.12", "10.214.0.53"]);
+  assert.ok(!serviceIps(spec()).includes("10.214.0.20"), "a flagged-off mirror's address is not a service address");
+  const on = spec({ mirrors: spec().mirrors.map((m) => (m.flag ? { ...m, enabled: true } : m)) });
+  assert.ok(serviceIps(on).includes("10.214.0.20"));
+  for (const s of [spec(), on]) {
+    assert.deepEqual(serviceIps(s), [...new Set(serviceElements(s).map((e) => e.split(" . ")[0]))].sort());
+  }
+  assert.deepEqual(serviceIps(spec({ mirrors: [] })), ["10.214.0.53"], "the DNS cache is always one");
+  assert.match(generateInet(spec()), /set svc_ips \{\n\t\ttype ipv4_addr\n\t\telements = \{ 10\.214\.0\.10, 10\.214\.0\.11, 10\.214\.0\.12, 10\.214\.0\.53 \}/);
+});
+
+test("S4: the verifier refuses a table without the address-only drops, or with a widened svc_ips (negative cases)", () => {
+  const good = realOrFixtureListing().inet;
+  const cases: Array<[string, (s: string) => string, RegExp]> = [
+    ["address-only drop (to) removed", (s) => s.replace(/\t\tiifname "sdrr0" ip daddr @blocked4 ip daddr != @svc_ips counter packets \d+ bytes \d+ drop\n/, ""), /lacks: iifname "sdrr0" ip daddr @blocked4 ip daddr != @svc_ips counter drop/],
+    ["address-only drop (from) removed", (s) => s.replace(/\t\toifname "sdrr0" ip saddr @blocked4 ip saddr != @svc_ips counter packets \d+ bytes \d+ drop\n/, ""), /lacks: oifname "sdrr0" ip saddr @blocked4 ip saddr != @svc_ips counter drop/],
+    ["non-TCP/UDP drop removed", (s) => s.replace(/\t\tiifname "sdrr0" ip daddr @svc_ips meta l4proto != \{ tcp, udp \} counter packets \d+ bytes \d+ drop\n/, ""), /lacks: iifname "sdrr0" ip daddr @svc_ips meta l4proto != \{ tcp, udp \}/],
+    ["a LAN address added to svc_ips", (s) => s.replace("10.214.0.12, 10.214.0.53 }", "10.214.0.12, 10.214.0.53, 192.168.77.1 }"), /set svc_ips differs; extra: 192\.168\.77\.1/],
+    ["svc_ips missing", (s) => s.replace(/\tset svc_ips \{[^}]*\}[^}]*\}\n\n/, ""), /set svc_ips is missing/],
+  ];
+  for (const [what, edit, want] of cases) {
+    const edited = edit(good);
+    assert.notEqual(edited, good, `edit '${what}' didn't apply`);
+    const p = verifyInet(edited, spec());
+    assert.ok(p.some((x) => want.test(x)), `${what}: ${JSON.stringify(p)}`);
+  }
+  // Swapping the address-only drop behind the port-based rule is refused too.
+  const lines = good.split("\n");
+  const i = lines.findIndex((l) => l.includes('iifname "sdrr0" ip daddr @blocked4 ip daddr != @svc_ips'));
+  [lines[i], lines[i + 2]] = [lines[i + 2]!, lines[i]!];
+  assert.ok(verifyInet(lines.join("\n"), spec()).some((p) => /wrong order/.test(p)));
+});
+
+test("S5: a *.suffix upstream (the cache mirror's *.blob.core.windows.net) is a valid public upstream; other wildcards are refused", () => {
+  const withCache = (upstreams: string[]) => spec({ mirrors: spec().mirrors.map((m) => (m.flag ? { ...m, enabled: true, upstreams } : m)) });
+  assert.deepEqual(specProblems(withCache(["results-receiver.actions.githubusercontent.com", "*.blob.core.windows.net"])), []);
+  for (const bad of ["*", "*.com", "*.*.windows.net", "foo.*.windows.net", "*blob.core.windows.net", "*.10.0.0.1", "**.blob.core.windows.net"]) {
+    assert.ok(specProblems(withCache([bad])).some((p) => /must be a public host name/.test(p)), bad);
+  }
 });
 
 test("nftBlocks / nftSetElements parse multi-line listings", () => {

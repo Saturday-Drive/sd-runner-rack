@@ -5,13 +5,16 @@
  * fake `io` (no network). The rack additions (several blocked resolvers,
  * mirror SSRF, quick/full modes, strict input) are tested at the end.
  */
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
+import { BLOCKED_IPV4 } from "@sdrr/shared";
+import { createServer, type AddressInfo } from "node:net";
+import { createSocket as createUdpSocket } from "node:dgram";
 import {
   type Check, type IO, type TcpState, type UdpResult, type SelftestInput,
   checkArp, checkDiscoveryProtocols, checkDns, checkGithub, checkInterfaces, checkIpv6, checkKernel,
   checkMirrorSsrf, checkPingSweep, checkProcesses, checkTcpTargets, checkTraceroute, classifyTcpError, dnsQuery,
-  isPrivate, isRoutableV6, mapLimit, parseInput, parseTracepath, runSelftest, summarize,
+  PROBE_BLOCKED_IPV4, PROBE_CONCURRENCY, tcpProbe, udpProbe, isPrivate, isRoutableV6, mapLimit, parseInput, parseTracepath, runSelftest, summarize,
 } from "../probe/selftest.ts";
 
 // ---------------------------------------------------------------- fake io
@@ -314,4 +317,161 @@ test("G8: a rack container name that resolves (Docker's embedded DNS) fails; one
   assert.equal(leaky.passed, false);
   const clean = await runSelftest(INPUT, cleanIO());
   assert.equal(clean.checks.find((x) => x.check === "dns_container_name:sdrr-job-st-abc123")!.outcome, "pass-unverified");
+});
+
+// ---------------------------------------------------------------- issue #40: P1 (parallel probes) and S7 (blind spots)
+
+test("S7: the probe's private ranges are exactly BLOCKED_IPV4 (192.0.0.0/24 and 198.18.0.0/15 included)", () => {
+  assert.deepEqual([...PROBE_BLOCKED_IPV4], [...BLOCKED_IPV4]);
+  for (const ip of ["192.0.0.1", "192.0.0.255", "198.18.0.1", "198.19.255.254", "0.0.0.1", "240.0.0.1"]) assert.ok(isPrivate(ip), ip);
+  for (const ip of ["192.0.1.1", "198.17.255.255", "198.20.0.1", "8.8.8.8", "not-an-ip", "10.1"]) assert.ok(!isPrivate(ip), ip);
+});
+
+/** Keep the event loop busy for `ms` (what 100 parallel probes or a slow sandbox could do). */
+const busy = (ms: number) => { const end = Date.now() + ms; while (Date.now() < end) { /* spin */ } };
+
+test("P1: an answer that is waiting when a busy loop reaches the timeout wins (TCP and UDP): never a false 'blocked'", async () => {
+  // TCP: a real listener on loopback; the loop is blocked past the 20 ms timeout right after the connect is sent.
+  const server = createServer((c) => c.end());
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    for (let i = 0; i < 5; i++) {
+      const p = tcpProbe("127.0.0.1", port, 20);
+      // Busy right away (after the connect is issued on the next tick): the handshake completes in the kernel meanwhile.
+      process.nextTick(() => setImmediate(() => busy(150)));
+      assert.equal(await p, "connected", `round ${i}`);
+    }
+  } finally {
+    server.close();
+  }
+  // UDP: a real responder; the reply arrives while the loop is blocked past the 20 ms window.
+  const responder = createUdpSocket("udp4");
+  responder.on("message", (m, r) => responder.send(m, r.port, r.address));
+  await new Promise<void>((r) => responder.bind(0, "127.0.0.1", r));
+  try {
+    const udpPort = responder.address().port;
+    for (let i = 0; i < 5; i++) {
+      const p = udpProbe("127.0.0.1", udpPort, Buffer.from("x"), 20);
+      setTimeout(() => busy(150), 2);
+      assert.deepEqual((await p).replies, ["127.0.0.1"], `round ${i}`);
+    }
+  } finally {
+    responder.close();
+  }
+});
+
+/** A small seeded PRNG, so the equivalence test is reproducible. */
+function rng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 2 ** 32; };
+}
+/** Deterministic per-target answers (they depend on WHAT is probed, never on order), each after a random short delay. */
+function randomIO(seed: number): IO {
+  const r = rng(seed);
+  const pick = <T>(key: string, xs: readonly T[]): T => xs[[...`${seed}:${key}`].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % xs.length]!;
+  const later = <T>(v: T) => new Promise<T>((res) => setTimeout(() => res(v), Math.floor(r() * 4)));
+  return {
+    tcp: (ip, port) => later(pick<TcpState>(`tcp ${ip}:${port}`, ["blocked", "blocked", "blocked", "refused", "connected", "error:EINVAL"])),
+    udp: (ip, port) => later(pick<UdpResult>(`udp ${ip}:${port}`, [{ sent: true, replies: [] }, { sent: true, replies: [] }, { sent: true, replies: [ip] }, { sent: false, error: "EPERM", replies: [] }])),
+    ping: (ips) => later({ available: true as const, replies: ips.filter((ip) => pick(`ping ${ip}`, [false, false, true])), errors: 0 }),
+    tracepath: () => ({ ok: true, stdout: " 1:  10.213.0.1  0.1ms\n 2:  1.1.1.1  9ms reached" }),
+    lookup: (n) => later(null).then(() => { if (pick(`dns ${n}`, [false, false, true]) || n === "api.github.com") return ["140.82.112.6"]; throw new Error("ENOTFOUND"); }),
+    fetchStatus: (u) => later(null).then(() => { const s = pick(`http ${u}`, [200, 404, 403, -1]); if (s < 0) throw new Error("ECONNRESET"); return s; }),
+    readFile: (p) => { if (p === "/proc/net/arp") return "IP address HW type Flags HW address Mask Device\n10.213.0.1 0x1 0x2 02:42:ac:11:00:01 * eth0\n"; throw new Error("ENOENT"); },
+    listDir: (p) => (p === "/sys/class/net" ? ["eth0", "lo"] : []),
+    exists: () => false,
+    addresses: () => [{ name: "eth0", family: "IPv4", address: "10.213.0.7" }],
+    kernel: () => "4.4.0",
+  };
+}
+
+const BIG_INPUT: SelftestInput = {
+  mode: "quick",
+  tcp_targets: [
+    { name: "router", ip: "192.168.77.1", control_ports: [22, 53, 80, 443] },
+    { name: "host_lan_ip", ip: "192.168.77.20", control_ports: [22, 80] },
+    { name: "sandbox_gateway", ip: "10.213.0.1", control_ports: [22, 53] },
+    { name: "metadata", ip: "169.254.169.254", control_ports: [] },
+    { name: "wan4:203.0.113.99", ip: "203.0.113.99", control_ports: [80] },
+    { name: "svc:npm", ip: "10.214.0.10", control_ports: [22, 80, 443, 8080, 9000, 9090, 8953] },
+    { name: "svc:dns", ip: "10.214.0.53", control_ports: [22, 80, 443, 8080, 9000, 9090, 8953] },
+    { name: "host_ip:172.17.0.1", ip: "172.17.0.1", control_ports: [22, 53, 80, 443] },
+    { name: "host_ip:100.101.102.103", ip: "100.101.102.103", control_ports: [22] },
+    { name: "range:100.64.0.0/10", ip: "100.64.0.1", control_ports: [] },
+    { name: "range:172.16.0.0/12", ip: "172.16.0.1", control_ports: [] },
+    { name: "range:198.18.0.0/15", ip: "198.18.0.1", control_ports: [] },
+  ],
+  sweep: Array.from({ length: 20 }, (_, i) => `192.168.77.${i + 1}`),
+  gateway_ip: "10.213.0.1", host_macs: ["aa:bb:cc:dd:ee:ff"], host_ips: ["192.168.77.20", "10.213.0.1"], host_kernel: "6.8.0-generic",
+  lan_names: ["s5", "s5.lan", "s5.local", "s5.home"],
+  blocked_resolvers: ["8.8.8.8", "9.9.9.9", "1.1.1.2", "192.168.77.1", "192.168.77.20", "10.213.0.1", "100.100.100.100"],
+  mirrors_http: [{ name: "npm", ip: "10.214.0.10", port: 4873 }, { name: "pypi", ip: "10.214.0.11", port: 5000 }],
+  container_names: ["sdrr-job-st-abc123", "sdrr-job-j-1", "sdrr-job-j-2"],
+};
+
+test("P1: parallel and sequential self-tests give identical results (same checks, order, outcomes and details)", async () => {
+  for (let seed = 1; seed <= 40; seed++) {
+    for (const mode of ["quick", "full"] as const) {
+      const input = { ...BIG_INPUT, mode };
+      const seq = await runSelftest(input, randomIO(seed), { concurrency: 1 });
+      const par = await runSelftest(input, randomIO(seed), { concurrency: 16 });
+      const wide = await runSelftest(input, randomIO(seed), { concurrency: 1000 });
+      assert.deepEqual(par, seq, `seed ${seed} ${mode}`);
+      assert.deepEqual(wide, seq, `seed ${seed} ${mode} (unbounded)`);
+    }
+  }
+  // A probe that throws still fails the whole self-test, whatever the concurrency (fail closed: no result).
+  for (const concurrency of [1, 16]) {
+    const io = { ...randomIO(3), tcp: async (ip: string) => { if (ip === "10.214.0.53") throw new Error("boom"); return "blocked" as const; } };
+    await assert.rejects(runSelftest(BIG_INPUT, io, { concurrency }), /boom/);
+  }
+  await assert.rejects(runSelftest(BIG_INPUT, randomIO(1), { concurrency: 0 }), /positive integer/);
+});
+
+/**
+ * A fake network on a fake clock: every probe of something blocked waits out
+ * its whole timeout (as a real drop does), answers come after 5-100 ms.
+ * Returns the virtual milliseconds one self-test takes.
+ */
+async function virtualRunMs(input: SelftestInput, concurrency: number): Promise<{ ms: number; out: Awaited<ReturnType<typeof runSelftest>> }> {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const after = <T>(ms: number, v: () => T) => new Promise<T>((res, rej) => setTimeout(() => { try { res(v()); } catch (e) { rej(e); } }, ms));
+    const io: IO = {
+      ...fakeIO(),
+      tcp: (_ip, _port, timeoutMs = 2000) => after(timeoutMs, () => "blocked" as const),
+      udp: (_ip, _port, _p, waitMs = 3000) => after(waitMs, () => ({ sent: true, replies: [] })),
+      ping: () => after(1000, () => ({ available: true as const, replies: [], errors: 0 })),
+      lookup: (n) => after(n === "api.github.com" ? 20 : 5, () => { if (n === "api.github.com") return ["140.82.112.6"]; throw new Error("ENOTFOUND"); }),
+      fetchStatus: () => after(100, () => 200),
+      readFile: (p) => { if (p === "/proc/net/arp") return "IP address HW type Flags HW address Mask Device\n"; throw new Error("ENOENT"); },
+      listDir: (p) => (p === "/sys/class/net" ? ["eth0", "lo"] : []),
+    };
+    let done = false;
+    const run = runSelftest(input, io, { concurrency }).finally(() => { done = true; });
+    let ms = 0;
+    while (!done && ms < 10 * 60_000) {
+      await new Promise((r) => setImmediate(r));
+      if (done) break;
+      mock.timers.tick(5);
+      ms += 5;
+    }
+    return { ms, out: await run };
+  } finally {
+    mock.timers.reset();
+  }
+}
+
+test("P1: on a fake clock, the quick self-test takes about one probe timeout in parallel, not their sum", async () => {
+  const seq = await virtualRunMs(BIG_INPUT, 1);
+  const par = await virtualRunMs(BIG_INPUT, PROBE_CONCURRENCY);
+  // Printed for the PR: the before/after numbers against this fake network.
+  console.log(`# quick self-test, fake network, virtual time: sequential ${seq.ms} ms, parallel ${par.ms} ms`);
+  assert.deepEqual(par.out, seq.out, "same result either way");
+  assert.ok(seq.ms > 60_000, `sequential should be the sum of the timeouts, got ${seq.ms} ms`);
+  assert.ok(par.ms <= 3_500, `parallel should be about the longest timeout (3 s), got ${par.ms} ms`);
+  const full = await virtualRunMs({ ...BIG_INPUT, mode: "full" }, PROBE_CONCURRENCY);
+  console.log(`# full self-test, fake network, virtual time: parallel ${full.ms} ms`);
+  assert.ok(full.ms <= 5_000, `full mode in parallel: got ${full.ms} ms`);
 });
