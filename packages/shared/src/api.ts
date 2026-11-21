@@ -190,7 +190,8 @@ export interface JitResponse {
   /**
    * GitHub's encoded_jit_config: single use. It must never appear in any
    * process's argv on the host (readable by every local user via /proc):
-   * the agent passes it to the job container through the environment only.
+   * the agent decodes it (decodeJitConfig) and writes the runner's config
+   * files into the job's own `_cfg` scratch; no argv, no environment.
    */
   encoded_jit_config: string;
   /**

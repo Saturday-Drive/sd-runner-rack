@@ -26,15 +26,16 @@
 #     --security-opt no-new-privileges anyway (SANDBOX.md).
 #   - No Docker tooling: v1 jobs can't use Docker (NETWORK-ISOLATION "Known gaps").
 #   - Works with a read-only root. The agent mounts a fresh scratch directory
-#     on each writable path: /home/runner/_work, /home/runner/_diag and /tmp
-#     (SCRATCH_MOUNTS in packages/isolation/src/container.ts), and sets HOME
-#     to /home/runner/_work/_home, TMPDIR to /tmp and the runner's tool cache
-#     variable to /home/runner/_work/_tool (FIXED_ENV there). The ENV values
-#     below (HOME in /tmp/home, the read-only tool cache) are what a plain
-#     `docker run` of the image gets. The /home/runner/_cfg mount point and
-#     its links (base stage) are not mounted by container.ts: the agent
-#     passes the JIT config as --jitconfig inside the container (RUNNER_CMD
-#     in packages/agent/src/job.ts).
+#     on each writable path: /home/runner/_work, /home/runner/_diag, /tmp and
+#     /home/runner/_cfg (SCRATCH_MOUNTS in packages/isolation/src/container.ts),
+#     and sets HOME to /home/runner/_work/_home, TMPDIR to /tmp and the
+#     runner's tool cache variable to this image's read-only
+#     /opt/hostedtoolcache (FIXED_ENV there). The ENV values below (HOME in
+#     /tmp/home) are what a plain `docker run` of the image gets. The agent
+#     writes the runner's config files from the JIT config into _cfg, where
+#     the base stage's links point, and starts `bin/Runner.Listener run`
+#     with no --jitconfig (RUNNER_CMD in packages/agent/src/job.ts says why
+#     neither run.sh nor --jitconfig works in this image).
 #   - The runner can't replace itself: its files are root-owned and not
 #     writable by the job, always (no build switch turns this off).
 #   - Every download is pinned and verified before use: base images by digest,
@@ -174,13 +175,18 @@ RUN set -eux; \
     install -d -o 61000 -g 61000 -m 0700 /home/runner/_work /home/runner/_diag /home/runner/_cfg; \
     # The runner reads its config files (.runner, .credentials,
     # .credentials_rsaparams) from its root directory, and it reads them in
-    # HostContext's constructor, BEFORE it would handle `--jitconfig`. With a
-    # read-only root they live in the _cfg scratch mount behind these links.
-    # So the agent decodes the JIT config itself, writes every file into _cfg,
-    # and starts `run.sh` WITHOUT --jitconfig: the one-time config never
-    # appears on a command line or in the process list. A missing file makes
-    # the runner abort at start (tested), which fails closed. 🔶 That the JIT
-    # config holds exactly these three files is checked in M4's end-to-end run.
+    # HostContext's constructor, BEFORE it would handle `--jitconfig`
+    # (actions/runner v2.338.2 src/Runner.Common/HostContext.cs 222 ->
+    # 302-304: .NET's File.Exists is true for these links while their target
+    # is missing, so it aborts). With a read-only root they live in the _cfg
+    # scratch mount behind these links. So the agent decodes the JIT config
+    # itself, writes every file into _cfg, and starts `bin/Runner.Listener
+    # run` WITHOUT --jitconfig, and never run.sh (it copies run-helper.sh into
+    # this read-only directory and exits): the one-time config never appears
+    # on a command line or in an environment. A missing file makes the
+    # runner abort at start (tested), which fails closed. 🔶 That the JIT
+    # config holds exactly these three files is checked at the first real
+    # runner start (docs/MANUAL-CHECKLIST.md 12.1).
     for f in .runner .credentials .credentials_rsaparams; do ln -s "_cfg/$f" "/home/runner/$f"; done
 
 COPY --from=fetch /out/node24 /opt/node24

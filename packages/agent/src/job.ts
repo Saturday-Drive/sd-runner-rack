@@ -8,13 +8,16 @@
  *      free disk, and run the QUICK discovery self-test in a real job
  *      container. Any failure: unhealthy, and /jit is never called.
  *   3. POST /jit (signed). The broker decides group, name and labels.
- *   4. A fresh scratch dir and a fresh hardened container (checked flag by
- *      flag before it starts), `run.sh --jitconfig`. A mirror that isn't up
- *      gets its registry override (`-e NPM_CONFIG_REGISTRY=https://...`),
- *      so the job goes to the public registry instead. The JIT config reaches
- *      the container through the docker CLI's environment (`-e SDRR_JIT_CONFIG`
- *      by name), never the host command line (see RUNNER_CMD).
- *      The runner registers and waits idle: the warm runner.
+ *   4. The JIT config is decoded and checked (decodeJitConfig: exactly the
+ *      runner's three config files; anything else: refused, no runner). A
+ *      fresh scratch dir, the three files written into its `cfg` (0600, the
+ *      runner's uid; mounted at /home/runner/_cfg, where the image links
+ *      them), and a fresh hardened container (checked flag by flag before it
+ *      starts) running `bin/Runner.Listener run` (RUNNER_CMD): no
+ *      --jitconfig, no secret in any argv or environment. A mirror that
+ *      isn't up gets its registry override (`-e NPM_CONFIG_REGISTRY=https://...`),
+ *      so the job goes to the public registry instead.
+ *      The runner connects and waits idle: the warm runner.
  *   5. Wait for it to exit (one job), in two phases (#40 B1):
  *        idle  until the runner starts a job (its _diag Worker_*.log
  *              appears, jobStarted in scratch.ts), at most idleMaxMs
@@ -35,14 +38,14 @@ import type { Flavor, JitResponse } from "@sdrr/shared";
 import {
   containerArgsProblems, jobContainerArgs, printable, type HostFacts, type Mirror, type RackRuntime, type RulesetSpec,
 } from "@sdrr/isolation";
-import { JIT_CONFIG_ENV, RUNNER_USER, labelFlavor, labelRamProblems, richestFlavor } from "@sdrr/shared";
+import { JitConfigError, RUNNER_USER, decodeJitConfig, labelFlavor, labelRamProblems, richestFlavor } from "@sdrr/shared";
 import { checkEngine, checkRules, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
 import type { ForwardDecision } from "./forward.ts";
 import { BrokerError } from "./broker.ts";
 import type { Docker } from "./docker.ts";
 import { runnerExpired, type ImageManager } from "./images.ts";
 import { removeJob, retryStuck, type Registry } from "./registry.ts";
-import { jobStarted, makeScratch, type ScratchDeps } from "./scratch.ts";
+import { jobStarted, makeScratch, writeRunnerConfig, type ScratchDeps } from "./scratch.ts";
 import { MirrorsBusy } from "./mirrors.ts";
 import { spoolDiag } from "./spool.ts";
 import type { Exec } from "./sys.ts";
@@ -191,27 +194,38 @@ export const RAM_FS: ReadonlySet<number> = new Set([0x01021994, 0x858458f6]);
 const RUNNER = (() => { const [u, g] = RUNNER_USER.split(":").map(Number); return { uid: u!, gid: g! }; })();
 
 /**
- * The command the runner container runs.
+ * The command the runner container runs (images/flavors.json `runnerCommand`).
  *
- * On the HOST, the JIT config is never in any argv: the agent hands it to the
- * docker CLI as an environment variable (root-only /proc/<pid>/environ) and
- * the run args say only `-e SDRR_JIT_CONFIG`. The `sh -c` text below is a
- * fixed string with no secret in it.
- *
- * INSIDE the sandbox, precisely what stays visible: the shell copies the
- * value into an unexported variable and unsets SDRR_JIT_CONFIG before exec,
- * so run.sh, the runner and every job step start WITHOUT it in their
- * environment. But run.sh and Runner.Listener do receive it as
- * `--jitconfig <value>`, so their /proc/<pid>/cmdline inside the container
- * shows it to processes of the same sandbox (the job runs as the same uid,
- * and can read the runner's own files and memory anyway). That is the
+ * Why not `run.sh --jitconfig "$jit"` (what this was until #40; reproduced
+ * in the built base image under the job's args, images/test-flavors-runtime.sh):
+ *   - run.sh first copies run-helper.sh.template to run-helper.sh in the
+ *     runner's root directory (actions/runner v2.338.2
+ *     src/Misc/layoutroot/run.sh 41, in runWithManualTrap: the image sets
+ *     RUNNER_MANUALLY_TRAP_SIG=1; line 17 without it). That directory is
+ *     root-owned and the root fs read-only, so the copy fails, run.sh can't find
+ *     run-helper.sh, prints "Exiting runner..." and exits 127: no runner
+ *     ever started.
+ *   - Runner.Listener with --jitconfig doesn't get to it either: the image
+ *     links .runner, .credentials and .credentials_rsaparams into _cfg, and
+ *     HostContext's constructor already reads .credentials
+ *     (src/Runner.Common/HostContext.cs 222 -> 302-304), because .NET's
+ *     File.Exists is true for a link whose target is missing; it aborts
+ *     with an unhandled FileNotFoundException before --jitconfig would be
+ *     written out (src/Runner.Listener/Runner.cs 234-262).
+ * So the agent writes the decoded files into _cfg (writeRunnerConfig) and
+ * starts the listener directly, as run-helper.sh would
+ * (`bin/Runner.Listener run`, run-helper.sh.template 36). No secret is on
+ * any command line or in any environment, inside or outside the sandbox;
+ * the job can read the runner's files in _cfg (same uid), which is the
  * runner's own design: a JIT config is single-use and bound to this one
- * ephemeral runner, which the job already controls. Host processes don't
- * see the sandbox's /proc: gVisor's sentry and Kata's guest kernel keep the
- * sandboxed argv out of the host's process table (🔶 checked on s5,
- * docs/MANUAL-CHECKLIST.md).
+ * ephemeral runner, which the job already controls.
+ *
+ * Without run.sh / run-helper.sh there is no restart loop: whatever the
+ * listener exits with ends the container, and the slot starts over with a
+ * fresh preflight and a new JIT config (an ephemeral runner exits after its
+ * one job anyway; a self-update can't install, the image blocks it).
  */
-export const RUNNER_CMD = ["/bin/sh", "-c", `jit="$${JIT_CONFIG_ENV}"; unset ${JIT_CONFIG_ENV}; exec /home/runner/run.sh --jitconfig "$jit"`];
+export const RUNNER_CMD: readonly string[] = ["/home/runner/bin/Runner.Listener", "run"];
 
 /** The flavors a runner's img-* labels name (order kept, duplicates dropped). */
 export function labelledFlavors(labels: readonly string[]): string[] {
@@ -330,6 +344,14 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
   // heartbeat) and the machine disagree, so no runner starts on it.
   const notReady = labelledFlavors(jit.labels).filter((f) => !d.images.ready(f as Flavor));
   if (notReady.length) return { kind: "refused", problems: [`runner labels ask for ${notReady.map((f) => `img-${f}`).join(", ")}, but that image isn't ready here (the broker labels from the last heartbeat): no runner started`] };
+  // The runner's config files, checked before anything is created (fail
+  // closed: exactly the three files, each a JSON object). The messages name
+  // files and counts only, never content.
+  let runnerConfig: ReturnType<typeof decodeJitConfig>;
+  try { runnerConfig = decodeJitConfig(jit.encoded_jit_config); } catch (e) {
+    const why = e instanceof JitConfigError ? e.message : "the JIT config couldn't be decoded";
+    return { kind: "refused", problems: [`${why}: no runner started for ${jit.runner_name}`] };
+  }
 
   const id = `${slot}-${d.newId()}`;
   const name = `sdrr-job-${id}`;
@@ -344,13 +366,17 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
     const args = jobContainerArgs({
       name, runtime: c.runtime, image, scratchRoot: d.scratch.root,
       memory: c.limits.memory, cpus: c.limits.cpus, pidsLimit: c.limits.pids, dnsIp: c.dnsIp,
-      passEnv: [JIT_CONFIG_ENV], registryEnv: d.jobEnv(), cmd: RUNNER_CMD,
+      registryEnv: d.jobEnv(), cmd: [...RUNNER_CMD],
     });
     const problems = (d.argsProblems ?? containerArgsProblems)(args, { scratchRoot: d.scratch.root, dnsIp: c.dnsIp });
     // An isolation check failing: unhealthy (reported, alerted), never a sticky "refused" notice (#40 review).
     if (problems.length) return { kind: "unhealthy", problems: problems.map((p) => `container args: ${p}`) };
-    // The value travels only in the docker CLI's environment (B1).
-    await d.docker.run(args, { [JIT_CONFIG_ENV]: jit.encoded_jit_config });
+    // Into this job's own fresh scratch only (the `cfg` mount the checker
+    // just required), before the container exists. A failure throws: the
+    // catch below reports it and the scratch is removed.
+    writeRunnerConfig(dir, runnerConfig, RUNNER, d.scratch);
+    // No secret in argv or env: the runner reads its config from _cfg.
+    await d.docker.run(args);
     d.log(`slot ${slot}: warm runner ${jit.runner_name} (${flavor}) started`);
 
     // Wait for the one job, with two watchdogs alongside.

@@ -7,10 +7,14 @@
  *   - the self-test container runs the REAL probe logic (probe/selftest.ts)
  *     against a fake network that is isolated or leaky, reading the input
  *     the agent wrote and writing the output the agent then reads;
- *   - the job container "runs" by writing runner _diag logs to its scratch.
+ *   - the job container "runs" like the real runner (#40): it reads its
+ *     three config files from the _cfg mount when it starts (recorded in
+ *     runnerConfigs, with their modes) and aborts with 134 if any is
+ *     missing, as Runner.Listener does in HostContext's constructor; then it
+ *     writes runner _diag logs to its scratch.
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runSelftest, type IO } from "../../isolation/probe/selftest.ts";
 import { FIXTURE_BRIDGE, FIXTURE_INET } from "../../isolation/test/listing-fixtures.ts";
@@ -62,7 +66,8 @@ export interface HostKnobs {
 
 /** A rack network as `docker network inspect` shows it after networkCreateArgs. */
 export const rackNet = (name: string, subnet: string, over: Record<string, unknown> = {}) => ({
-  Driver: "bridge", EnableIPv6: false, IPAM: { Config: [{ Subnet: subnet }] },
+  // Gateway: what `docker network inspect` shows after networkCreateArgs (--gateway <subnet>.1).
+  Driver: "bridge", EnableIPv6: false, IPAM: { Config: [{ Subnet: subnet, Gateway: subnet.replace(/\.0\/24$/, ".1") }] },
   Options: { "com.docker.network.bridge.name": name, "com.docker.network.bridge.enable_icc": "false" }, ...over,
 });
 export const RACK_NETWORKS = { "sdrr0": rackNet("sdrr0", "10.213.0.0/24"), "sdrr-svc": rackNet("sdrr-svc", "10.214.0.0/24") };
@@ -113,6 +118,8 @@ function mountSource(runArgs: string[], dst: string): string | null {
 
 export function fakeHost(k: HostKnobs = {}) {
   const containers = new Map<string, string[]>(); // name -> run args
+  /** What each job container's runner found in _cfg when it started (file -> text, mode). */
+  const runnerConfigs = new Map<string, Record<string, { text: string; mode: number }>>();
   const killed: string[] = [];
   const alive = new Set<string>(); // containers `docker ps -a` would list
   const present = new Set(k.presentImages ?? [BASE_IMAGE, NODE_IMAGE, ...MIRROR_IMAGES]);
@@ -198,6 +205,16 @@ export function fakeHost(k: HostKnobs = {}) {
         writeFileSync(join(tmp, "sdrr-selftest", "output.json"), JSON.stringify(out));
         return { code: 0, stdout: "0\n", stderr: "" };
       }
+      // Like Runner.Listener at start (#40): the three config files from the
+      // _cfg mount, or abort with 134 before anything else (HostContext).
+      const cfg = mountSource(runArgs, "/home/runner/_cfg");
+      const files: Record<string, { text: string; mode: number }> = {};
+      for (const f of [".runner", ".credentials", ".credentials_rsaparams"]) {
+        const p = cfg ? join(cfg, f) : null;
+        if (p && existsSync(p)) files[f] = { text: readFileSync(p, "utf8"), mode: statSync(p).mode & 0o7777 };
+      }
+      runnerConfigs.set(name, files);
+      if (Object.keys(files).length !== 3) return { code: 0, stdout: "134\n", stderr: "" };
       const diag = mountSource(runArgs, "/home/runner/_diag")!;
       mkdirSync(diag, { recursive: true });
       for (const [f, text] of Object.entries(k.diag ?? { "Runner_20261119-000000.log": "runner ok\n" })) writeFileSync(join(diag, f), text);
@@ -208,5 +225,5 @@ export function fakeHost(k: HostKnobs = {}) {
     }
     return r;
   };
-  return { exec, containers, killed, present, alive, loadRules };
+  return { exec, containers, runnerConfigs, killed, present, alive, loadRules };
 }

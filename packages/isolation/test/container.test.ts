@@ -9,7 +9,7 @@ const IMAGE = `ghcr.io/saturday-drive/sdrr-base@sha256:${"a".repeat(64)}`;
 const SPEC: JobContainerSpec = {
   name: "sdrr-job-0-abc123", runtime: "gvisor", image: IMAGE, scratchRoot: "/var/lib/sdrr/scratch",
   memory: "5.5g", cpus: "4", pidsLimit: 4096, dnsIp: "10.214.0.53",
-  passEnv: ["SDRR_JIT_CONFIG"], cmd: ["/bin/sh", "-c", 'exec /home/runner/run.sh --jitconfig "$jit"'],
+  cmd: ["/home/runner/bin/Runner.Listener", "run"],
 };
 const OPTS = { scratchRoot: "/var/lib/sdrr/scratch", dnsIp: "10.214.0.53" };
 
@@ -20,13 +20,42 @@ test("a job container's args pass the checker", () => {
   const s = args.join(" ");
   for (const want of ["--runtime runsc", "--network sdrr0", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
     "--user 61001:61001", "--memory 5.5g --memory-swap 5.5g", "--log-driver none", "--dns 10.214.0.53", "--hostname sdrr-job",
-    "-v /var/lib/sdrr/scratch/0-abc123/work:/home/runner/_work", "-v /var/lib/sdrr/scratch/0-abc123/tmp:/tmp"]) {
+    "-v /var/lib/sdrr/scratch/0-abc123/work:/home/runner/_work", "-v /var/lib/sdrr/scratch/0-abc123/tmp:/tmp",
+    "-v /var/lib/sdrr/scratch/0-abc123/cfg:/home/runner/_cfg", "-e RUNNER_TOOL_CACHE=/opt/hostedtoolcache"]) {
     assert.ok(s.includes(want), want);
   }
-  // B1: the JIT config is passed by NAME only; its value is never in argv.
-  assert.equal(args[args.indexOf("SDRR_JIT_CONFIG") - 1], "-e");
-  assert.ok(!args.some((a) => a.startsWith("SDRR_JIT_CONFIG=")));
+  // #40: the JIT config is in no form in the args (the agent writes it into _cfg).
+  assert.ok(!args.some((a) => /SDRR_JIT_CONFIG|jitconfig/.test(a)), s);
   assert.equal(scratchFor("sdrr-job-0-abc123", "/var/lib/sdrr/scratch/"), "/var/lib/sdrr/scratch/0-abc123");
+});
+
+test("#40: the runner config mount is exactly this job's own scratch cfg, read-write, once (negative cases)", () => {
+  const good = jobContainerArgs(SPEC);
+  const cfg = "/var/lib/sdrr/scratch/0-abc123/cfg:/home/runner/_cfg";
+  assert.equal(good.filter((a) => a === cfg).length, 1);
+  const swap = (to: string) => good.map((a) => (a === cfg ? to : a));
+  const cases: Array<[string, string[], RegExp]> = [
+    ["missing", [...good.slice(0, good.indexOf(cfg) - 1), ...good.slice(good.indexOf(cfg) + 1)], /cfg:\/home\/runner\/_cfg: expected exactly once, got 0/],
+    ["another job's cfg", swap("/var/lib/sdrr/scratch/1-zzz999/cfg:/home/runner/_cfg"), /1-zzz999\/cfg:\/home\/runner\/_cfg: not one of this job's own scratch mounts/],
+    ["a host dir", swap("/etc/sd-runner-rack:/home/runner/_cfg"), /\/etc\/sd-runner-rack:\/home\/runner\/_cfg: not one of this job's own scratch mounts/],
+    ["read-only spelling", swap(`${cfg}:ro`), /not one of this job's own scratch mounts/],
+    ["onto another path", swap("/var/lib/sdrr/scratch/0-abc123/cfg:/home/runner"), /not one of this job's own scratch mounts/],
+    ["twice", beforeImage(good, "-v", cfg), /cfg:\/home\/runner\/_cfg: expected exactly once, got 2/],
+  ];
+  for (const [what, args, want] of cases) {
+    const p = containerArgsProblems(args, OPTS);
+    assert.ok(p.some((x) => want.test(x)), `${what}: ${JSON.stringify(p)}`);
+  }
+});
+
+test("#40: the tool cache is the image's read-only /opt/hostedtoolcache, never scratch (negative cases)", () => {
+  const good = jobContainerArgs(SPEC);
+  for (const bad of ["/home/runner/_work/_tool", "/tmp/tool", ""]) {
+    const args = good.map((a) => (a === "RUNNER_TOOL_CACHE=/opt/hostedtoolcache" ? `RUNNER_TOOL_CACHE=${bad}` : a));
+    assert.ok(containerArgsProblems(args, OPTS).some((x) => /env RUNNER_TOOL_CACHE must be \/opt\/hostedtoolcache/.test(x)), bad);
+  }
+  const i = good.indexOf("RUNNER_TOOL_CACHE=/opt/hostedtoolcache");
+  assert.ok(containerArgsProblems([...good.slice(0, i - 1), ...good.slice(i + 1)], OPTS).some((x) => /missing env RUNNER_TOOL_CACHE/.test(x)));
 });
 
 test("the probe is mounted read-only, and only when asked", () => {
@@ -47,7 +76,6 @@ test("bad specs are refused before anything runs", () => {
   assert.throws(() => jobContainerArgs({ ...SPEC, memory: "lots" }), /memory/);
   assert.throws(() => jobContainerArgs({ ...SPEC, pidsLimit: 10 }), /pids/);
   assert.throws(() => jobContainerArgs({ ...SPEC, dnsIp: "cache.local" }), /DNS address/);
-  assert.throws(() => jobContainerArgs({ ...SPEC, passEnv: ["PATH"] }), /can't be passed by name/);
 });
 
 /** Remove one flag (and its value) from a good arg list. */
@@ -164,11 +192,11 @@ test("S1: --dns must be the configured rack cache, not any IPv4 (negative cases)
   assert.ok(containerArgsProblems(good, { ...OPTS, dnsIp: "10.214.0.54" }).some((x) => /rack DNS cache/.test(x)));
 });
 
-test("B1: the JIT config inline (-e KEY=value) is refused; other by-name env too (negative cases)", () => {
+test("#40: the JIT config in the env in any form is refused; so is any by-name env (negative cases)", () => {
   const good = jobContainerArgs(SPEC);
-  const inline = good.map((a) => (a === "SDRR_JIT_CONFIG" ? "SDRR_JIT_CONFIG=eyJhIjoxfQ==" : a));
-  assert.ok(containerArgsProblems(inline, OPTS).some((x) => /SDRR_JIT_CONFIG must never be KEY=value/.test(x)));
-  assert.ok(containerArgsProblems(beforeImage(good, "-e", "SDRR_JIT_CONFIG"), OPTS).some((x) => /SDRR_JIT_CONFIG given twice/.test(x)));
+  assert.ok(containerArgsProblems(beforeImage(good, "-e", "SDRR_JIT_CONFIG=eyJhIjoxfQ=="), OPTS).some((x) => /SDRR_JIT_CONFIG: the JIT config never goes into a job container's environment/.test(x)));
+  assert.ok(containerArgsProblems(beforeImage(good, "-e", "SDRR_JIT_CONFIG"), OPTS).some((x) => /SDRR_JIT_CONFIG: the JIT config never goes into a job container's environment/.test(x)));
+  assert.ok(containerArgsProblems(beforeImage(good, "-e", "PATH"), OPTS).some((x) => /env PATH passed by name isn't allowed/.test(x)));
   assert.ok(containerArgsProblems(beforeImage(good, "-e", "AWS_SECRET_ACCESS_KEY"), OPTS).some((x) => /passed by name isn't allowed/.test(x)));
   assert.ok(containerArgsProblems(beforeImage(good, "-e", "LD_PRELOAD=/x.so"), OPTS).some((x) => /LD_PRELOAD isn't one of the job's fixed or registry variables/.test(x)));
   assert.ok(containerArgsProblems(good.map((a) => (a === "TMPDIR=/tmp" ? "TMPDIR=/home/runner" : a)), OPTS).some((x) => /env TMPDIR must be \/tmp/.test(x)));

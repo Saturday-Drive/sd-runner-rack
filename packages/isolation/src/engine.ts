@@ -131,18 +131,16 @@ function canonical(v: unknown): string {
 }
 
 /**
- * [] when every key of `cfg` is one rackDaemonConfig() writes (for the
- * runtime paths `cfg` names and its userns-remap choice) with exactly that
- * value; else the unexpected keys and the different values. The runtime
+ * [] when `cfg` has exactly the keys rackDaemonConfig() writes (for the
+ * runtime paths `cfg` names and its userns-remap choice), each with exactly
+ * that value; else the unexpected, missing and different keys. The runtime
  * paths are read from the file because they carry the pinned version.
  *
- * A key the rack writes may be MISSING (the keys whose absence would be
- * unsafe are required by daemonConfigProblems' exact list above): the rest
- * fall back to defaults that can't weaken a job. Without exec-root/pidfile
- * the rack engine clashes with a system Docker and doesn't start (fail
- * closed); without log-driver/userland-proxy/live-restore/plugins namespace
- * nothing changes for a job or a mirror, whose own args fix --log-driver
- * none and refuse published ports (containerArgsProblems, mirrorArgsProblems).
+ * A MISSING key is refused too (#45 follow-up): none of them is needed for a
+ * job to be safe today (the job and mirror args fix --log-driver none and
+ * refuse published ports), but "exactly what enroll wrote" is simpler to
+ * trust than a list of keys whose absence is harmless, and it can't drift
+ * when rackDaemonConfig gains a key that matters.
  */
 function notExactlyRackConfig(cfg: Record<string, unknown>, runtime?: RackRuntime): string[] {
   const rts = (cfg["runtimes"] ?? {}) as Record<string, { path?: unknown; runtimeType?: unknown; options?: { ConfigPath?: unknown } }>;
@@ -172,9 +170,10 @@ function notExactlyRackConfig(cfg: Record<string, unknown>, runtime?: RackRuntim
   }
   const keys = Object.keys(cfg).sort();
   const extra = keys.filter((k) => !(k in want));
+  const missing = Object.keys(want).sort().filter((k) => !(k in cfg));
   const differ = keys.filter((k) => k in want && canonical(cfg[k]) !== canonical(want[k]));
-  if (!extra.length && !differ.length) return [];
-  return [`daemon.json must be exactly what the rack writes${extra.length ? `; unexpected keys: ${extra.join(", ")}` : ""}${differ.length ? `; different values: ${differ.join(", ")}` : ""}`];
+  if (!extra.length && !missing.length && !differ.length) return [];
+  return [`daemon.json must be exactly what the rack writes${extra.length ? `; unexpected keys: ${extra.join(", ")}` : ""}${missing.length ? `; missing keys: ${missing.join(", ")}` : ""}${differ.length ? `; different values: ${differ.join(", ")}` : ""}`];
 }
 
 /**
@@ -254,13 +253,12 @@ export function networkProblems(info: any, want: BridgeNetwork): string[] {
   if (subnets.length !== 1 || subnets[0] !== want.subnet) p.push(`${want.name}: subnets are ${JSON.stringify(subnets)}, expected ["${want.subnet}"]`);
   // Issue #40 S7: the rules, the self-test (sandbox_gateway) and the mirror
   // addresses all assume the gateway is the subnet's .1 (rackNetworks). A
-  // network with another gateway isn't the one we made. networkCreateArgs
-  // always passes --gateway, so Docker records it; a config without a
-  // Gateway field is accepted only because Docker's default IPAM then takes
-  // the subnet's first address, which is the same .1 (the agent's test
-  // fakes, packages/agent/test/fakehost.ts, still omit the field).
+  // network with another gateway, or none recorded, isn't the one we made:
+  // networkCreateArgs always passes --gateway, so Docker records it in the
+  // IPAM config, and a missing Gateway is refused (#45 follow-up; fail
+  // closed rather than trusting the default IPAM to pick the same .1).
   // 🔶 that `docker network inspect` on s5 shows Gateway (MANUAL-CHECKLIST 9.9).
   const gateways = cfgs.map((c: any) => c?.Gateway);
-  if (gateways.length === 1 && gateways[0] !== undefined && gateways[0] !== want.gateway) p.push(`${want.name}: gateway is ${JSON.stringify(gateways[0])}, expected "${want.gateway}"`);
+  if (gateways.length === 1 && gateways[0] !== want.gateway) p.push(`${want.name}: gateway is ${gateways[0] === undefined ? "not recorded" : JSON.stringify(gateways[0])}, expected "${want.gateway}"`);
   return p;
 }

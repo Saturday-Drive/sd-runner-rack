@@ -25,10 +25,10 @@ import { BASE_IMAGE, DOCKER_FORWARD_DROP, MIRROR_IMAGES, NODE_IMAGE, RACK_NETWOR
 import { decideForwardDrop } from "../src/forward.ts";
 import { readFileSync } from "node:fs";
 import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
-import { TEST_VERSIONS, dockerCalls, fakeExec, manifestWith, quietLog, withTmp } from "./helpers.ts";
+import { TEST_VERSIONS, dockerCalls, fakeExec, fakeJitConfig, manifestWith, quietLog, withTmp } from "./helpers.ts";
 
 const GIB = 2 ** 30;
-const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-7", labels: ["self-hosted", "sd-rack", "linux", "x64"], encoded_jit_config: "eyJqaXQiOjF9", expires_at: "2026-11-19T12:00:00Z" };
+const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-7", labels: ["self-hosted", "sd-rack", "linux", "x64"], encoded_jit_config: fakeJitConfig(), expires_at: "2026-11-19T12:00:00Z" };
 
 const CONFIG: JobConfig = {
   runtime: "gvisor", runnerDeadline: null, probeNode: "/usr/local/bin/node", dnsIp: "10.214.0.53",
@@ -93,7 +93,13 @@ test("happy path: rules + self-test pass, one JIT, hardened container, diag spoo
   assert.deepEqual(jitCalls, [0]);
   const job = [...host.containers].find(([n]) => !n.startsWith("sdrr-job-st-"))!;
   assert.deepEqual(containerArgsProblems(job[1], { scratchRoot: join(dir, "scratch"), dnsIp: CONFIG.dnsIp }), []);
-  assert.ok(job[1].includes(BASE_IMAGE) && job[1].includes("SDRR_JIT_CONFIG"));
+  assert.ok(job[1].includes(BASE_IMAGE));
+  // #40: the runner found its three config files in _cfg (0600), and its command is the listener, no --jitconfig.
+  const cfg = host.runnerConfigs.get(job[0])!;
+  assert.deepEqual(Object.keys(cfg).sort(), [".credentials", ".credentials_rsaparams", ".runner"]);
+  for (const [f, { mode }] of Object.entries(cfg)) assert.equal(mode, 0o600, f);
+  assert.match(cfg[".credentials_rsaparams"]!.text, /fake-rsa-private-part/);
+  assert.deepEqual(job[1].slice(job[1].indexOf(BASE_IMAGE) + 1), ["/home/runner/bin/Runner.Listener", "run"]);
   // The self-test ran BEFORE the job, in its own container, with the probe mounted read-only.
   const names = [...host.containers.keys()];
   assert.ok(names[0]!.startsWith("sdrr-job-st-") && names[1] === job[0]);
@@ -233,22 +239,44 @@ test("a docker run that fails half-way still removes the container name and the 
   assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
 }));
 
-test("B1: the JIT config is never in any argv; it reaches only the docker CLI child's environment", () => withTmp(async (dir) => {
-  const secret = "eyJqaXQiOiJzZWNyZXQtdmFsdWUtMTIzNDU2In0";
+test("#40: the JIT config is in no argv and no environment; the runner gets it only as its three files in _cfg", () => withTmp(async (dir) => {
+  const marker = "rsa-secret-marker-0123456789";
+  const secret = fakeJitConfig(marker);
   const { d, host } = await setup(dir, {}, { jit: async () => ({ ...JIT, encoded_jit_config: secret }) });
   assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");
-  // No argument of ANY command the agent ran contains the value (or a recognisable part of it).
+  // No argument or env value of ANY command the agent ran contains the config, a recognisable part of it, or a file from it.
   for (const c of host.exec.calls) {
-    for (const a of [c.cmd, ...c.args]) assert.ok(!a.includes(secret) && !a.includes(secret.slice(5, 25)), `${c.cmd} argv leaks it: ${a}`);
+    for (const a of [c.cmd, ...c.args, ...Object.values(c.opts?.env ?? {}).map(String)]) {
+      assert.ok(!a.includes(secret.slice(10, 40)) && !a.includes(marker), `${c.cmd} leaks it: ${a.slice(0, 80)}`);
+    }
+    assert.ok(!Object.keys(c.opts?.env ?? {}).includes("SDRR_JIT_CONFIG"), `${c.cmd} gets SDRR_JIT_CONFIG`);
   }
-  // The job's docker run names it with a bare -e, and the value is in that child's env only.
-  const run = host.exec.calls.find((c) => c.cmd === "docker" && c.args[2] === "run" && !c.args.includes("sdrr-job-st-id1x"))!;
-  assert.equal(run.args[run.args.indexOf("SDRR_JIT_CONFIG") - 1], "-e");
-  assert.equal(run.opts?.env?.SDRR_JIT_CONFIG, secret);
-  // No other command's environment gets it.
-  assert.equal(host.exec.calls.filter((c) => c.opts?.env?.SDRR_JIT_CONFIG !== undefined).length, 1);
-  // Nothing logged carries it.
-  assert.ok(!(d.log as ReturnType<typeof quietLog>).lines.some((l) => l.includes(secret)));
+  // The runner did get it: the files as decoded, owned by the runner, 0600.
+  const job = [...host.runnerConfigs.keys()].find((n) => !n.startsWith("sdrr-job-st-"))!;
+  assert.match(host.runnerConfigs.get(job)![".credentials_rsaparams"]!.text, new RegExp(marker));
+  // Nothing logged carries it, and the scratch (with _cfg) is gone afterwards.
+  assert.ok(!(d.log as ReturnType<typeof quietLog>).lines.some((l) => l.includes(marker) || l.includes(secret.slice(10, 40))));
+  assert.deepEqual(await scratchLeft(join(dir, "scratch")), []);
+}));
+
+test("#40: a malformed JIT config starts no runner: refused before any scratch or container, with no content in the message (negative cases)", () => withTmp(async (dir) => {
+  const b64 = (s: string) => Buffer.from(s).toString("base64");
+  const good = JSON.parse(Buffer.from(fakeJitConfig("leak-marker-zz"), "base64").toString()) as Record<string, string>;
+  for (const [what, bad] of [
+    ["not base64", "!!!"],
+    ["a fourth file", b64(JSON.stringify({ ...good, ".env": b64("{}") }))],
+    ["a file missing", b64(JSON.stringify({ ".runner": good[".runner"], ".credentials": good[".credentials"] }))],
+    ["a file that isn't JSON", b64(JSON.stringify({ ...good, ".credentials": b64("leak-marker-zz") }))],
+  ] as const) {
+    const sub = join(dir, what.replace(/ /g, "-"));
+    mkdirSync(sub);
+    const { d, host } = await setup(sub, {}, { jit: async () => ({ ...JIT, encoded_jit_config: bad }) });
+    const r = await runOneJob(d, CONFIG, 0);
+    assert.equal(r.kind, "refused", what);
+    assert.ok(r.kind === "refused" && /no runner started/.test(r.problems[0]!) && !r.problems[0]!.includes("leak-marker"), `${what}: ${JSON.stringify(r)}`);
+    assert.ok(![...host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), `${what}: a job container was started`);
+    assert.deepEqual(await scratchLeft(join(sub, "scratch")), [], what);
+  }
 }));
 
 test("B1: Docker.raw refuses to start if a secret value would land on the command line", async () => {

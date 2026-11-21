@@ -725,7 +725,7 @@ ps -eo args | grep -E 'runsc|containerd-shim|docker' | grep -c -- jitconfig   # 
 ```
 
 **Expect:** `1`, then `0`: no host process's command line (docker CLI, runsc, containerd shims) contains the config.
-**Proves:** the value travels only in the docker CLI's environment (root-only), and gVisor (or Kata) keeps the runner's own argv out of the host's process table. Clears the 🔶 in `packages/agent/src/job.ts` (`RUNNER_CMD`).
+**Proves:** no host process gets the config on its command line (since #40 it is in no argv and no environment at all: the agent writes it as files into the job's `_cfg`), and gVisor (or Kata) keeps the sandbox's own processes out of the host's process table.
 
 ### 9.7 Fail closed, for real
 
@@ -858,7 +858,21 @@ $D inspect sdrr-mirror-pypi --format '{{.HostConfig.Runtime}} {{.HostConfig.Dns}
 
 ### 12.1 The first JIT job
 
-In a scratch private repo in the group (or a branch of a pilot repo), run:
+**First, watch the first real runner start** (s5, Nico's sudo), as soon as the machine is approved and before you push the workflow below. Until now the runner start was only reproduced with a fake JIT config and no network, under runc (`images/test-flavors-runtime.sh`), never with a real config, GitHub and the rack runtime:
+
+```bash
+$D ps --filter name=sdrr-job- --format '{{.Names}}  {{.Status}}  {{.Command}}'
+j="$($D ps --filter name=sdrr-job- --format '{{.Names}}' | grep -v -- '-st-' | head -1)"; echo "$j"
+sudo ls -ln "/var/lib/sdrr/scratch/${j#sdrr-job-}/cfg"
+sudo grep -h -E 'Unhandled exception|connectionData|Listening for Jobs|Connected to GitHub|Session' "/var/lib/sdrr/scratch/${j#sdrr-job-}/diag/"Runner_*.log | tail -20
+sudo journalctl -u sdrr-agent --since -15min -o cat | grep -E 'warm runner|refused|JIT config|exit'
+```
+
+**Expect:** one `sdrr-job-<slot>-<id>` container `Up` with the command `"/home/runner/bin/Runner.Listener run"` (no `run.sh`, no `--jitconfig`); `cfg` holds exactly `.runner`, `.credentials` and `.credentials_rsaparams`, mode `-rw-------`, owner `61001 61001`; the runner log shows it connected and listening, and no `Unhandled exception`; the journal says `warm runner sdrr-<id>-0-1 (base) started` and no `refused`. In the org's runner group page the runner shows **Idle**.
+If instead the container keeps being replaced every few seconds: the journal's `done ... exit <n>` and the `Runner_*.log` say why (an `Unhandled exception` at start means the config files are wrong; a `refused: the JIT config must hold exactly ...` means GitHub's JIT config has other files than the three, which refuses every job: report it).
+🔶 → ✅ for "the runner starts from the agent's `_cfg` files" (ARCHITECTURE job lifecycle step 4, SANDBOX "Each job's container") only when all of this holds.
+
+Then, in a scratch private repo in the group (or a branch of a pilot repo), run:
 
 ```yaml
 jobs:
@@ -870,16 +884,16 @@ jobs:
       - run: id; uname -a; df -h /home/runner/_work /tmp
 ```
 
-**Expect:** a runner `sdrr-<id>-0-1` appears in the `sd-runner-rack` group with the broker's labels; the job runs as uid 61000; afterwards `$D ps -a` shows only the next warm runner, `/var/lib/sdrr/scratch` holds only its scratch, and `/var/lib/sdrr-spool` empties within a minute (logs uploaded by the net side).
+**Expect:** a runner `sdrr-<id>-0-1` appears in the `sd-runner-rack` group with the broker's labels; the job runs as uid 61001 (`RUNNER_USER`: the agent starts the container with `--user 61001:61001`); afterwards `$D ps -a` shows only the next warm runner, `/var/lib/sdrr/scratch` holds only its scratch, and `/var/lib/sdrr-spool` empties within a minute (logs uploaded by the net side).
 🔶 Check whether GitHub also adds its default labels (`self-hosted`, `Linux`, `X64`) on top of ours: harmless either way, labels match case-insensitively.
-**Proves:** the runner works with a read-only root and `_work`/`_diag`/`/tmp` from scratch (until now only `Runner.Listener --version` was tested that way), the `jit=...; unset ...; exec run.sh` entrypoint, and the warm-runner turnover. M3's "one JIT runner on s5 runs a job from a test repo".
+**Proves:** the runner works with a read-only root and `_work`/`_diag`/`/tmp`/`_cfg` from scratch with a real JIT config (until now only a fake config, offline and under runc), the `bin/Runner.Listener run` entrypoint with the agent-written `_cfg`, and the warm-runner turnover. M3's "one JIT runner on s5 runs a job from a test repo".
 
 ### 12.2 A job in a flavor
 
 Same, with `runs-on: [self-hosted, sd-rack, linux, x64, img-node]`.
 
-**Expect:** the agent writes `.runner`, `.credentials` and `.credentials_rsaparams` into `_cfg`, starts `run.sh` without `--jitconfig`, and the job runs as uid 61000.
-🔶 The JIT config holds exactly those three files (`jitConfigFiles` refuses anything else). 🔶 What the runner does if GitHub sends a self-update: the runner files are read-only, so it can't install; the agent restarts a warm runner that exits either way (`images/flavors.Dockerfile`).
+**Expect:** as in 12.1 (the agent writes `.runner`, `.credentials` and `.credentials_rsaparams` into `_cfg` and starts `bin/Runner.Listener run`), the job runs as uid 61001, and `actions/setup-node` with `node-version: 22` finds the baked Node (`RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, no download in its log).
+🔶 The JIT config holds exactly those three files (`decodeJitConfig` refuses anything else). 🔶 What the runner does if GitHub sends a self-update: the runner files are read-only, so it can't install; the agent restarts a warm runner that exits either way (`images/flavors.Dockerfile`).
 
 ### 12.3 Logs reach the broker
 

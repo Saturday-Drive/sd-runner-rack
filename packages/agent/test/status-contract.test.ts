@@ -1,14 +1,14 @@
 /**
  * The agent writes and reads the status file through the shared contract
- * (@sdrr/shared agent-status.ts), and passes the JIT config under the shared
- * env var name.
+ * (@sdrr/shared agent-status.ts), and starts the runner as the image
+ * contract (images/flavors.json) says.
  */
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { AGENT_STATUS_FILE, JIT_CONFIG_ENV, parseAgentStatus, looksLikeSecret } from "@sdrr/shared";
-import { PASS_ENV_ALLOWED } from "@sdrr/isolation";
+import { AGENT_STATUS_FILE, JIT_CONFIG_ENV, RUNNER_CONFIG_FILES, parseAgentStatus, looksLikeSecret } from "@sdrr/shared";
+import { RUNNER_CONFIG_DIR } from "@sdrr/isolation";
 import { RUNNER_CMD } from "../src/job.ts";
 import { redact } from "../src/redact.ts";
 import { defaultPaths, pathsUnder, readStatus, writeStatus, type Status } from "../src/state.ts";
@@ -30,10 +30,15 @@ const TOKENS = [
   '{"encoded_jit_config":"ZmFrZS1qaXQ"}',
 ];
 
-test("the agent's paths and env name come from the shared contract", () => {
+test("the agent's paths, runner command and runner config files come from the shared and image contracts", () => {
   assert.equal(defaultPaths().statusFile, AGENT_STATUS_FILE);
-  assert.deepEqual([...PASS_ENV_ALLOWED], [JIT_CONFIG_ENV]);
-  assert.match(RUNNER_CMD[2]!, new RegExp(`^jit="\\$${JIT_CONFIG_ENV}"; unset ${JIT_CONFIG_ENV}; `));
+  // images/flavors.json is what the image promises (packages/mirrors flavorContractProblems checks its shape).
+  const contract = JSON.parse(readFileSync(new URL("../../../images/flavors.json", import.meta.url), "utf8"));
+  assert.deepEqual([...RUNNER_CMD], contract.runnerCommand);
+  assert.deepEqual([...RUNNER_CONFIG_FILES], contract.jitConfigFiles);
+  assert.equal(RUNNER_CONFIG_DIR, contract.configDir);
+  // #40: never run.sh (it writes into the read-only runner directory) and never the JIT config on a command line.
+  assert.ok(!RUNNER_CMD.some((a) => /run\.sh|jitconfig|SDRR_JIT_CONFIG|\$/.test(a)), RUNNER_CMD.join(" "));
 });
 
 test("whatever token a problem carries, the written file passes the shared validator and holds no token", () => withTmp((dir) => {

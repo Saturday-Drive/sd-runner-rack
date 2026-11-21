@@ -138,3 +138,17 @@ export function memLockFs(o: { dead?: Set<number>; starts?: Map<number, string> 
   };
   return fs;
 }
+
+/**
+ * A well-formed but fake JIT config (#40): base64 JSON of the runner's three
+ * config files, each base64 of a JSON object. `marker` goes into
+ * .credentials_rsaparams so a test can look for it (it must never leak).
+ */
+export function fakeJitConfig(marker = "fake-rsa-private-part"): string {
+  const b64 = (s: string) => Buffer.from(s).toString("base64");
+  return b64(JSON.stringify({
+    ".runner": b64(JSON.stringify({ agentId: 7, agentName: "sdrr-abcdefghij-0-7", poolId: 1, serverUrl: "https://example.invalid/", workFolder: "_work", ephemeral: true })),
+    ".credentials": b64(JSON.stringify({ scheme: "OAuth", data: { clientId: "00000000-0000-0000-0000-000000000000", authorizationUrl: "https://example.invalid/token" } })),
+    ".credentials_rsaparams": b64(JSON.stringify({ d: marker, modulus: "AQAB", exponent: "AQAB" })),
+  }));
+}

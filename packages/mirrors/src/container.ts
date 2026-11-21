@@ -172,8 +172,9 @@ const MIRROR_OPTIONAL = new Set(["--dns", "--oom-score-adj", "--sysctl", "-e", "
  * config, its pinned image, its own command. `--label sdrr.spec=<hash>`
  * (the agent's spec label, packages/agent/src/mirrors.ts) is the one
  * optional extra, so the check also fits the args the agent finally runs
- * (`run -d --label ... ...args.slice(2)`). The agent doesn't re-run it on
- * that final list yet: mirrorRunArgs checks its own output before every start.
+ * (`run -d --label ... ...args.slice(2)`): mirrorRunArgs checks its own
+ * output, and the agent's startMirror checks that final list again before
+ * it runs it.
  */
 export function mirrorArgsProblems(args: readonly string[], m: MirrorSpec, o: MirrorRunOptions): string[] {
   const p: string[] = [];

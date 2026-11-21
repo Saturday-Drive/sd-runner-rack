@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { PROBE_DIR } from "@sdrr/isolation";
+import { PROBE_DIR, rackDaemonConfig } from "@sdrr/isolation";
 import { ChecksumMismatch, type InstallCtx } from "../src/install/ctx.ts";
 import { enrollTurnedOnForwarding, loadManifest } from "../src/install/manifest.ts";
 import { PINS, type Pins } from "../src/install/pins.ts";
@@ -133,7 +133,7 @@ function fakeUbuntu(root: string, s: SysState) {
         }
         if (d[0] === "network" && d[1] === "create") {
           const name = d[d.length - 1]!, subnet = d[d.indexOf("--subnet") + 1]!;
-          s.networks.set(name, { Driver: "bridge", EnableIPv6: false, Options: { "com.docker.network.bridge.name": name, "com.docker.network.bridge.enable_icc": "false" }, IPAM: { Config: [{ Subnet: subnet }] } });
+          s.networks.set(name, { Driver: "bridge", EnableIPv6: false, Options: { "com.docker.network.bridge.name": name, "com.docker.network.bridge.enable_icc": "false" }, IPAM: { Config: [{ Subnet: subnet, Gateway: d[d.indexOf("--gateway") + 1] }] } });
           return {};
         }
         if (d[0] === "pull") return {};
@@ -584,9 +584,13 @@ test("S6: an engine that comes up with runc as default (or without the rack runt
   }
 }));
 
-test("S6: daemon.json is checked as written: missing, junk, runc default or the wrong runtime are refused", () => {
-  const good = JSON.stringify({ hosts: ["unix:///run/sdrr/docker.sock"], group: "root", "data-root": "/var/lib/sdrr/docker", bridge: "none", iptables: false, ip6tables: false, "ip-masq": false, ipv6: false, icc: false, "no-new-privileges": true, "containerd-namespace": "sdrr", "default-runtime": "runsc", runtimes: { runsc: { path: "/x" } } });
+test("S6: daemon.json is checked as written: missing, junk, runc default, the wrong runtime or a missing key are refused", () => {
+  // Exactly what enroll writes (#45 follow-up: a key missing from it is refused, so the fixture is the full file).
+  const full = rackDaemonConfig({ runtime: "gvisor", paths: { runsc: "/opt/sdrr/runtimes/runsc" } });
+  const good = JSON.stringify(full);
   assert.deepEqual(engineConfigProblems(good, "gvisor"), []);
+  const { "exec-root": _gone, ...noExecRoot } = full;
+  assert.deepEqual(engineConfigProblems(JSON.stringify(noExecRoot), "gvisor"), ["daemon.json must be exactly what the rack writes; missing keys: exec-root"]);
   assert.deepEqual(engineConfigProblems(null, "gvisor"), ["daemon.json is missing"]);
   assert.deepEqual(engineConfigProblems("{nope", "gvisor"), ["daemon.json is not valid JSON"]);
   assert.ok(engineConfigProblems(good, "kata-qemu").some((p) => /default-runtime must be the configured kata-qemu/.test(p)));

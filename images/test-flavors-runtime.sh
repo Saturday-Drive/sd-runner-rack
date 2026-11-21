@@ -105,6 +105,93 @@ for flavor in base node php wp wp-e2e; do
 	[ "$label" = "$want" ] && ok || bad "$flavor: label '$label', want '$want'"
 done
 
+# ---------------------------------------------------------------------------
+# The REAL job container (#40): the args jobContainerArgs builds and the
+# agent's checker accepts (images/job-run-args.ts: offline, the engine's
+# default runtime unless SDRR_TEST_RUNTIME is set), not hand-written flags.
+# The runner starts the way the agent starts it, the tool cache is the one
+# setup-node finds, and the pre-#40 ways fail as they did.
+command -v node >/dev/null 2>&1 || { echo "FAIL: node (22.18+) is needed for images/job-run-args.ts"; exit 1; }
+REAL_ROOT="$(mktemp -d -p "$SCRATCH")"; real_n=0
+real_new() { # <image>: a fresh job id and scratch in RJ_ID / RJ_DIR
+	real_n=$((real_n + 1)); RJ_ID="t-$real_n-$$"; RJ_DIR="$REAL_ROOT/$RJ_ID"
+}
+real_jit() { # <image>: the agent's decoder and writer put a fake JIT config into this job's _cfg, handed to uid 61001; prints the encoded config
+	local enc; enc="$(node "$HERE/job-run-args.ts" fake-jit "$REAL_ROOT" "$RJ_ID")" || return 1
+	docker run --rm --pull never --network none --user 0:0 -v "$RJ_DIR/cfg:/c" "$1" \
+		chown 61001:61001 /c/.runner /c/.credentials /c/.credentials_rsaparams >/dev/null 2>&1 || return 1
+	printf '%s\n' "$enc"
+}
+real_run() { # <image> <cmd...>: run it in the real job container (output on stdout)
+	local img="$1" a; shift
+	mapfile -t a < <(node "$HERE/job-run-args.ts" args "$REAL_ROOT" "$RJ_ID" "$img" "$@")
+	[ "${#a[@]}" -gt 20 ] || { echo "no job args from images/job-run-args.ts"; return 99; }
+	docker "${a[@]}" 2>&1
+}
+real_clean() { # <image>
+	docker run --rm --pull never --network none --user 0:0 -v "$RJ_DIR:/s" "$1" sh -c 'rm -rf /s/* /s/.[!.]*' >/dev/null 2>&1
+	rm -rf "$RJ_DIR"
+}
+real_check() { # <name> <image> <expected exactly> <cmd...>
+	local name="$1" img="$2" want="$3" out; shift 3
+	real_new; out="$(real_run "$img" "$@")"; real_clean "$img"
+	if out_exact "$out" "$want"; then ok; else bad "$name (real job args): expected exactly '$want', got: $out"; fi
+}
+diag_log() { cat "$RJ_DIR"/diag/Runner_*.log 2>/dev/null; }
+
+for flavor in base node php wp wp-e2e; do
+	img="${PREFIX}${flavor}:dev"
+	docker image inspect "$img" >/dev/null 2>&1 || continue
+	# The runner starts as the agent starts it (RUNNER_CMD: bin/Runner.Listener
+	# run, its config written into _cfg by the agent's own code): it reads the
+	# config and gets as far as GitHub, where the network (none here) stops
+	# it. `timeout` only ends the retry loop.
+	real_new; real_jit "$img" >/dev/null || bad "$flavor: fake JIT config not written"
+	out="$(real_run "$img" timeout -s INT 20 /home/runner/bin/Runner.Listener run)"; log="$(diag_log)"
+	if out_contains "$log" "SDRRFAKE/_apis/connectionData" && ! out_contains "$out$log" "Unhandled exception"; then ok
+	else bad "$flavor: the runner didn't start with its config from _cfg (it never tried GitHub): $(printf '%s\n' "$out" | tail -5)"; fi
+	printf '%s\n' "$log" | grep -m1 -E "connectionData.*failed" | sed "s/^/[$flavor runner start] /"
+	real_clean "$img"
+	# The tool cache setup-node sees in a real job (the runner hands its own
+	# RUNNER_TOOL_CACHE to every step: actions/runner HostContext.cs 409-418,
+	# JobRunner.cs 174-176): the image's, read-only, with every baked Node
+	# found the way @actions/tool-cache's find() looks (<v>/<arch> and
+	# <arch>.complete; images/toolcache.sh). Pre-#40 it was _work/_tool: empty.
+	want_v=24.22.3; [ "$flavor" != base ] && want_v="22.23.5 24.22.3"
+	# shellcheck disable=SC2016  # expanded in the job container
+	tc_find='a=x64; [ "$(uname -m)" = aarch64 ] && a=arm64; echo "$RUNNER_TOOL_CACHE"; for d in "$RUNNER_TOOL_CACHE"/node/*/; do v="${d%/}"; v="${v##*/}"; [ -f "$RUNNER_TOOL_CACHE/node/$v/$a.complete" ] && [ "$("$RUNNER_TOOL_CACHE/node/$v/$a/bin/node" --version)" = "v$v" ] && printf "%s " "$v"; done; echo; mkdir "$RUNNER_TOOL_CACHE/node/1.2.3" 2>/dev/null && echo WROTE || echo read-only'
+	real_check "$flavor: setup-node finds the baked Node in the job's tool cache" "$img" $'/opt/hostedtoolcache\n'"$want_v "$'\nread-only' bash -c "$tc_find"
+	real_check "$flavor: with the pre-#40 tool cache value it finds nothing (the test sees the bug)" "$img" $'/home/runner/_work/_tool\n\nread-only' \
+		env RUNNER_TOOL_CACHE=/home/runner/_work/_tool bash -c "$tc_find"
+	# The job's own view of the sandbox: the uid, read-only root, and the
+	# four scratch mounts, the _cfg one included, writable.
+	real_check "$flavor: the real job container: uid, read-only root, writable scratch incl. _cfg" "$img" $'61001:61001\nro\nwritable' \
+		bash -c 'echo "$(id -u):$(id -g)"; touch /etc/x 2>/dev/null && echo WROTE || echo ro; for d in /home/runner/_work /home/runner/_diag /home/runner/_cfg /tmp; do touch "$d/ok" || exit 1; done; echo writable'
+done
+
+img="${PREFIX}base:dev"
+if docker image inspect "$img" >/dev/null 2>&1; then
+	# Pre-#40, negative: what the agent used to run fails in the real job
+	# container. run.sh copies run-helper.sh into the read-only runner
+	# directory (actions/runner run.sh 41) and exits 127 without a runner...
+	real_new; real_jit "$img" >/dev/null
+	out="$(real_run "$img" /home/runner/run.sh)"; rc=$?
+	if out_contains "$out" "run-helper.sh: No such file or directory" && [ "$rc" = 127 ]; then ok; else bad "base: run.sh was expected to fail (rc $rc): $out"; fi
+	real_clean "$img"
+	# ...and the listener with --jitconfig (config files NOT written first)
+	# aborts in HostContext's constructor before it would write them: the
+	# links into _cfg point at nothing (HostContext.cs 222 -> 302-304).
+	real_new; enc="$(real_jit "$img")"
+	docker run --rm --pull never --network none --user 0:0 -v "$RJ_DIR:/s" "$img" sh -c 'rm -f /s/cfg/.runner /s/cfg/.credentials /s/cfg/.credentials_rsaparams' >/dev/null 2>&1
+	printf '%s' "$enc" > "$RJ_DIR/tmp/jit"; chmod 0644 "$RJ_DIR/tmp/jit"
+	# shellcheck disable=SC2016  # expanded in the job container
+	out="$(real_run "$img" /bin/sh -c 'exec /home/runner/bin/Runner.Listener run --jitconfig "$(cat /tmp/jit)"')"
+	if out_contains "$out" "Unhandled exception. System.IO.FileNotFoundException: Could not find file '/home/runner/.credentials'"; then ok
+	else bad "base: --jitconfig was expected to abort before handling the config: $(printf '%s\n' "$out" | head -3)"; fi
+	real_clean "$img"
+fi
+rmdir "$REAL_ROOT" 2>/dev/null
+
 img="${PREFIX}node:dev"
 if docker image inspect "$img" >/dev/null 2>&1; then
 	check_exact "node: node 22" "$img" '/opt/node22/bin/node --version' 'v22.23.5'

@@ -19,3 +19,4 @@ export * from "./runner-group.ts";
 export * from "./keys.ts";
 export * from "./rack-config.ts";
 export * from "./ipc.ts";
+export * from "./jit.ts";

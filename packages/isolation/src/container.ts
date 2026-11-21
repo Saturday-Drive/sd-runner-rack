@@ -17,8 +17,14 @@
  *   - non-root (uid 61001 for the runner: never a possible host account);
  *   - pids/memory/cpu limits, swap off (memory-swap = memory);
  *   - writable paths ONLY from this job's fresh scratch directory on the
- *     SSD (never tmpfs, never a host path); an optional read-only probe dir
- *     for the self-test;
+ *     SSD (never tmpfs, never a host path): _work, _diag, /tmp and _cfg,
+ *     where the agent writes the runner's config files decoded from the JIT
+ *     config before the container starts (writeRunnerConfig in the agent's
+ *     scratch.ts); an optional read-only probe dir for the self-test;
+ *   - no secret in argv or in the environment: the JIT config reaches the
+ *     runner only as those files (no `-e NAME` pass-through at all);
+ *   - the image's read-only tool cache (/opt/hostedtoolcache) as
+ *     RUNNER_TOOL_CACHE, so setup-node finds the baked Node;
  *   - no docker socket, no devices, no added capabilities, no host
  *     namespaces, no published ports;
  *   - container logs off (--log-driver none): job output never lands in
@@ -55,14 +61,6 @@ export interface JobContainerSpec {
   /** The rack DNS cache address on sdrr-svc. */
   dnsIp: string;
   /**
-   * Secret env vars passed BY NAME ONLY (`-e NAME`, no value): the docker CLI
-   * copies the value from its own environment, which the agent sets on the
-   * child process. The value is never in argv, so it never shows up in
-   * /proc/<pid>/cmdline, which every local user can read. Only names in
-   * PASS_ENV_ALLOWED are accepted.
-   */
-  passEnv?: readonly string[];
-  /**
    * Package-manager registry overrides for mirrors that aren't running
    * (jobEnvOverrides in @sdrr/mirrors): only REGISTRY_ENV_KEYS, only public
    * https URLs (registryEnvProblem). Not secrets, so they're plain KEY=value.
@@ -74,15 +72,34 @@ export interface JobContainerSpec {
   user?: string;
 }
 
-/** The writable mounts: scratch subdirectory -> path in the container. */
+/**
+ * Where the runner's config files live in the container: the image links
+ * /home/runner/.runner, .credentials and .credentials_rsaparams here
+ * (images/flavors.Dockerfile base stage, images/flavors.json `configDir`).
+ */
+export const RUNNER_CONFIG_DIR = `${RUNNER_HOME}/_cfg`;
+
+/**
+ * The writable mounts: scratch subdirectory -> path in the container. Every
+ * job and self-test container gets all four (a self-test's `cfg` stays
+ * empty), each exactly once, read-write, from its own scratch.
+ */
 export const SCRATCH_MOUNTS: ReadonlyArray<readonly [string, string]> = [
   ["work", `${RUNNER_HOME}/_work`],
   ["diag", `${RUNNER_HOME}/_diag`],
   ["tmp", "/tmp"],
+  ["cfg", RUNNER_CONFIG_DIR],
 ];
 
-/** Env vars whose values travel only through the docker CLI's environment (never argv). */
-export const PASS_ENV_ALLOWED: readonly string[] = [JIT_CONFIG_ENV];
+/**
+ * The image's read-only tool cache (images/flavors.Dockerfile, images/toolcache.sh).
+ * The runner hands RUNNER_TOOL_CACHE to every step (actions/runner v2.338.2
+ * src/Runner.Common/HostContext.cs 409-418, src/Runner.Worker/JobRunner.cs
+ * 174-176), and setup-node looks there first. Root-owned: a job can't add or
+ * change a version, and a version that isn't baked fails setup-node instead
+ * of being downloaded into it.
+ */
+export const RUNNER_TOOL_CACHE = "/opt/hostedtoolcache";
 
 const NAME_RE = /^sdrr-job-[a-z0-9][a-z0-9-]{2,60}$/;
 const DIGEST_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$/;
@@ -92,11 +109,16 @@ const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1
 
 export class ContainerSpecError extends Error {}
 
-/** The fixed, non-secret environment of every job container (tool caches and HOME in scratch). */
+/**
+ * The fixed, non-secret environment of every job container: HOME in scratch,
+ * TMPDIR on the scratch /tmp, and the image's read-only tool cache (#40: it
+ * was _work/_tool, an empty scratch dir that hid the baked Node from
+ * setup-node in every real job).
+ */
 export const FIXED_ENV: Readonly<Record<string, string>> = {
   HOME: `${RUNNER_HOME}/_work/_home`,
   TMPDIR: "/tmp",
-  RUNNER_TOOL_CACHE: `${RUNNER_HOME}/_work/_tool`,
+  RUNNER_TOOL_CACHE,
 };
 
 /**
@@ -140,7 +162,6 @@ export function jobContainerArgs(s: JobContainerSpec): string[] {
   if (!CPUS_RE.test(s.cpus)) throw new ContainerSpecError(`bad cpu limit ${s.cpus}`);
   if (!Number.isInteger(s.pidsLimit) || s.pidsLimit < 64 || s.pidsLimit > 65536) throw new ContainerSpecError(`bad pids limit ${s.pidsLimit}`);
   if (!IPV4_RE.test(s.dnsIp)) throw new ContainerSpecError(`bad DNS address ${s.dnsIp}`);
-  for (const k of s.passEnv ?? []) if (!PASS_ENV_ALLOWED.includes(k)) throw new ContainerSpecError(`env ${k} can't be passed by name (allowed: ${PASS_ENV_ALLOWED.join(", ")})`);
   for (const [k, v] of Object.entries(s.registryEnv ?? {})) {
     const why = registryEnvProblem(k, v);
     if (why) throw new ContainerSpecError(why);
@@ -161,8 +182,6 @@ export function jobContainerArgs(s: JobContainerSpec): string[] {
   if (s.probeDir) args.push("-v", `${s.probeDir}:${PROBE_MOUNT}:ro`);
   for (const [k, v] of Object.entries(FIXED_ENV)) args.push("-e", `${k}=${v}`);
   for (const [k, v] of Object.entries(s.registryEnv ?? {})) args.push("-e", `${k}=${v}`);
-  // Secrets by name only: `-e NAME` (the value comes from the CLI's environment).
-  for (const k of s.passEnv ?? []) args.push("-e", k);
   return [...args, s.image, ...s.cmd];
 }
 
@@ -205,7 +224,9 @@ const FORBIDDEN_REASON: ReadonlyMap<string, string> = new Map([
  * jobContainerArgs emits, each with its exact value, each single-value flag
  * exactly once, the mounts exactly this job's own scratch subdirectories
  * (plus the read-only probe for a self-test), the DNS exactly the rack
- * cache, and secrets never as `-e KEY=value`.
+ * cache, the env exactly FIXED_ENV plus checked registry overrides, no
+ * `-e NAME` pass-through (it would copy the docker CLI's environment), and
+ * never the JIT config in any form.
  */
 export function containerArgsProblems(args: readonly string[], opts: { scratchRoot: string; dnsIp: string; probeDir?: string }): string[] {
   const p: string[] = [];
@@ -277,17 +298,17 @@ export function containerArgsProblems(args: readonly string[], opts: { scratchRo
     if (n !== 1) p.push(`mount ${w}: expected exactly once, got ${n}`);
   }
 
-  // Env: the fixed values inline; secrets ONLY by name (never KEY=value in argv).
+  // Env: only the fixed values and checked registry overrides, inline. Nothing by name.
   const envSeen = new Set<string>();
   for (const e of seen.get("-e") ?? []) {
     const eq = e.indexOf("=");
     const k = eq < 0 ? e : e.slice(0, eq);
     if (envSeen.has(k)) p.push(`env ${k} given twice`);
     envSeen.add(k);
-    if (eq < 0) {
-      if (!PASS_ENV_ALLOWED.includes(k)) p.push(`env ${k} passed by name isn't allowed (it would copy the agent's own environment)`);
-    } else if (PASS_ENV_ALLOWED.includes(k)) {
-      p.push(`env ${k} must never be KEY=value: its value would be on the docker command line (/proc/<pid>/cmdline is world-readable)`);
+    if (k === JIT_CONFIG_ENV) {
+      p.push(`env ${k}: the JIT config never goes into a job container's environment or argv (the agent writes it to ${RUNNER_CONFIG_DIR})`);
+    } else if (eq < 0) {
+      p.push(`env ${k} passed by name isn't allowed (it would copy the agent's own environment)`);
     } else if (FIXED_ENV[k] === undefined) {
       const why = registryEnvProblem(k, e.slice(eq + 1));
       if (why) p.push(why);
