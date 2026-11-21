@@ -496,11 +496,14 @@ export const JS_INSTALL_BODY: readonly string[] = [
 
 /**
  * The reviewed body of rack-e2e.yml's E2E step (WP-TESTING 2.5): the baked
- * site via `eval "$(wp-e2e-setup …)"` and its exports checked, the checkout
- * as the plugin, the baked test data generated, every variable named like a
+ * site via `eval "$(wp-e2e-setup …)"` (with the image's pinned Ninja Forms
+ * core unless the repo under test is core, then the allowlisted
+ * extra-plugins) and its exports checked, the checkout as the plugin (never
+ * a second copy of a slug), the baked test data generated, every variable named like a
  * credential (CRED_NAME's words, any case) unset before the toolkit and Cypress, the
  * toolkit's config refused if it holds a token or points anywhere but the
- * job's site, the toolkit's packages linked in, and the baked Cypress run.
+ * job's site, the toolkit's packages linked in, and the baked Cypress run
+ * (with exclude-spec, the toolkit's own excludes plus that one glob).
  * Pinned like WP_SETUP_BODY.
  */
 export const E2E_BODY: readonly string[] = [
@@ -513,7 +516,11 @@ export const E2E_BODY: readonly string[] = [
   "if [[ \"${v,,}\" =~ token|secret|passw|key|auth|credential|(^|_)pat(_|$) ]]; then unset \"$v\"; fi",
   "done",
   "unset WP_CORE_DIR SDRR_WP_DB_SOCKET WP_VERSION SDRR_WP_E2E_URL SDRR_WP_PLUGINS_DIR WP_CLI_CONFIG_PATH SDRR_WP_CLI_PREFIX",
-  "eval \"$(wp-e2e-setup \"$WP_WANT\" \"$PHP_VERSION\" --theme \"$THEME\")\"",
+  "args=(\"$WP_WANT\" \"$PHP_VERSION\" --theme \"$THEME\")",
+  "if [ \"$PLUGIN_SLUG\" != ninja-forms ]; then args+=(--plugin ninja-forms); fi",
+  "read -ra extra <<< \"$EXTRA_PLUGINS\"",
+  "for p in \"${extra[@]}\"; do args+=(--plugin \"$p\"); done",
+  "eval \"$(wp-e2e-setup \"${args[@]}\")\"",
   "[ -n \"${WP_VERSION:-}\" ] || { echo \"::error::no WP_VERSION exported: the WordPress setup failed\"; exit 1; }",
   "[ \"${SDRR_WP_E2E_URL:-}\" = \"http://127.0.0.1:8888\" ] || { echo \"::error::the site is not at http://127.0.0.1:8888 (got '${SDRR_WP_E2E_URL:-}')\"; exit 1; }",
   "[ -f \"${WP_CORE_DIR:-/nonexistent}/wp-config.php\" ] || { echo \"::error::WP_CORE_DIR has no wp-config.php\"; exit 1; }",
@@ -547,14 +554,17 @@ export const E2E_BODY: readonly string[] = [
   "if [ ! -e \"node_modules/$n\" ]; then mkdir -p \"node_modules/$(dirname \"$n\")\"; ln -s \"$p\" \"node_modules/$n\"; fi",
   "done",
   "[ \"$(node -p 'require(\"cypress/package.json\").version')\" = \"$(node -p 'require(process.env.SDRR_WP_E2E_TOOLKIT + \"/node_modules/cypress/package.json\").version')\" ] || { echo \"::error::the repo's own cypress package is not the image's version (the baked binary is the only one)\"; exit 1; }",
-  "CYPRESS_pluginSlug=\"$PLUGIN_SLUG\" \"$SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress\" run --browser \"$BROWSER\" --spec \"$SPEC\" --config video=false,screenshotOnRunFailure=true",
+  "config=video=false,screenshotOnRunFailure=true",
+  "if [ -n \"$EXCLUDE_SPEC\" ]; then config=\"{\\\"video\\\":false,\\\"screenshotOnRunFailure\\\":true,\\\"excludeSpecPattern\\\":[\\\"cypress/**/util-*.js\\\",\\\"cypress/**/*-config.js\\\",\\\"cypress/support/**\\\",\\\"$EXCLUDE_SPEC\\\"]}\"; fi",
+  "CYPRESS_pluginSlug=\"$PLUGIN_SLUG\" \"$SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress\" run --browser \"$BROWSER\" --spec \"$SPEC\" --config \"$config\"",
 ];
 
 /**
  * The reviewed body of rack-e2e.yml's Check inputs step (id: check): every
  * input and matrix value that later becomes a path, a command word or a
  * wp-e2e-setup argument is validated here, against what the image bakes,
- * before any step uses it (the upload's if: depends on this step). Pinned
+ * before any step uses it (the upload's if: depends on this step), and
+ * extra-plugins against the lane's allowlist (E2E_EXTRA_PLUGINS). Pinned
  * like WP_SETUP_BODY.
  */
 export const CHECK_BODY: readonly string[] = [
@@ -577,6 +587,20 @@ export const CHECK_BODY: readonly string[] = [
   "/*|..|../*|*/..|*/../*) echo \"::error::spec must be relative, without ..\"; exit 1 ;;",
   "esac",
   "[[ \"$SPEC\" =~ ^[A-Za-z0-9._/*{},-]+$ ]] || { echo \"::error::spec has unexpected characters\"; exit 1; }",
+  "case \"$EXCLUDE_SPEC\" in",
+  "/*|..|../*|*/..|*/../*) echo \"::error::exclude-spec must be relative, without ..\"; exit 1 ;;",
+  "esac",
+  "[[ \"$EXCLUDE_SPEC\" =~ ^[A-Za-z0-9._/*{},-]*$ ]] || { echo \"::error::exclude-spec has unexpected characters (one glob: A-Z a-z 0-9 . _ / * { } , -)\"; exit 1; }",
+  "[[ \"$EXTRA_PLUGINS\" =~ ^([a-z0-9-]+(\\ [a-z0-9-]+)*)?$ ]] || { echo \"::error::extra-plugins must be plugin names separated by single spaces\"; exit 1; }",
+  "read -ra extra <<< \"$EXTRA_PLUGINS\"",
+  "for p in \"${extra[@]}\"; do",
+  "case \"$p\" in",
+  "mailpoet) ;;",
+  "*) echo \"::error::extra-plugins: '$p' is not a plugin this lane installs (allowed: mailpoet)\"; exit 1 ;;",
+  "esac",
+  "[ \"$p\" != \"$PLUGIN_SLUG\" ] || { echo \"::error::extra-plugins names the plugin under test ($p)\"; exit 1; }",
+  "done",
+  "[ \"$(printf '%s\\n' \"${extra[@]}\" | sort | uniq -d)\" = \"\" ] || { echo \"::error::extra-plugins names a plugin twice\"; exit 1; }",
   "[[ \"$BROWSER\" =~ ^(chrome-for-testing|electron)$ ]] || { echo \"::error::browser must be chrome-for-testing or electron, got '$BROWSER'\"; exit 1; }",
   "[[ \"$TEST_DATA\" =~ ^(auto|none|[a-z0-9][a-z0-9-]{0,63})$ ]] || { echo \"::error::test-data must be auto, none or a collection name\"; exit 1; }",
   "[ -r /opt/php/versions ] || { echo \"::error::/opt/php/versions missing: not the wp-e2e flavor\"; exit 1; }",
@@ -588,6 +612,16 @@ export const CHECK_BODY: readonly string[] = [
   "echo \"php=$php\" >> \"$GITHUB_OUTPUT\"",
   "echo \"artifact=cypress-php$php-wp${wp//[^A-Za-z0-9.-]/-}-$THEME-$BROWSER\" >> \"$GITHUB_OUTPUT\"",
 ];
+
+/**
+ * The baked plugins a rack-e2e.yml caller may ask for with extra-plugins
+ * (CHECK_BODY's allowlist; each must be pinned in images/wp-e2e/plugins.txt,
+ * which rack-e2e.test.ts checks). ninja-forms is not in it: the lane always
+ * installs core itself.
+ */
+export const E2E_EXTRA_PLUGINS: readonly string[] = ["mailpoet"];
+/** The toolkit's own excludeSpecPattern (wp/e2e/toolkit/config/cypress.config.js), kept when exclude-spec is set. */
+export const TOOLKIT_EXCLUDES: readonly string[] = ["cypress/**/util-*.js", "cypress/**/*-config.js", "cypress/support/**"];
 
 /** The one artifact upload a rack E2E job has: this action, this if:, this with:, nothing else. */
 export const E2E_UPLOAD = {

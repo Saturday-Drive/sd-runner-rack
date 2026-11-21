@@ -57,6 +57,7 @@ if [ "\${1:-}" = -S ]; then
 fi
 [ "\${FAKE_WPCLI:-}" = fail ] && { echo "Error: wp-cli failed" >&2; exit 1; }
 case "\$*" in *rewrite*) [ "\${FAKE_WPCLI:-}" = fail-rewrite ] && { echo "Error: rewrite failed" >&2; exit 1; } ;; esac
+case "\$*" in *"plugin activate"*) [ "\${FAKE_WPCLI:-}" = fail-activate ] && { echo "Error: activation failed" >&2; exit 1; } ;; esac
 exit 0
 SH
 	chmod +x "$T/php/$v/bin/php"
@@ -70,7 +71,7 @@ SH
 chmod +x "$T/fakes/curl"
 export SDRR_WP_TEST_SETUP="$HERE/wp/wp-test-setup" SDRR_WP_DB="$HERE/wp/wp-db" SDRR_WP_ROOT="$T/opt/wp" \
 	SDRR_PHP_ROOT="$T/php" SDRR_WP_CLI="$T/wp-cli.phar" SDRR_WP_E2E_ROUTER="$ROUTER" SDRR_CURL="$T/fakes/curl" \
-	SDRR_WP_E2E_MU_PLUGIN="$MU_PLUGIN"
+	SDRR_WP_E2E_MU_PLUGIN="$MU_PLUGIN" SDRR_WP_E2E_PLUGINS="$T/plugins"
 unset PHP_CLI_SERVER_WORKERS GITHUB_ENV GITHUB_PATH
 
 run() { # <work dir> <args...>: run setup, stdout to $T/out, stderr to $T/err
@@ -101,6 +102,8 @@ export PATH='$T/php/8.3/bin:$PATH'"
 [ "$(cat "$T/out")" = "$want" ] && ok || bad "setup: exports: $(cat "$T/out")"
 [ "$(cat "$GE")" = "$(printf 'WP_CORE_DIR=%s\nSDRR_WP_DB_SOCKET=%s\nWP_VERSION=9.9.9\nSDRR_WP_E2E_URL=http://127.0.0.1:8888\nSDRR_WP_E2E_PHP=8.3\nSDRR_WP_PLUGINS_DIR=%s\nWP_CLI_CONFIG_PATH=%s\nSDRR_WP_CLI_PREFIX=env ' "$W1/core" "$W1/db/mysqld.sock" "$W1/core/wp-content/plugins/" "$W1/wp-cli.yml")" ] && ok || bad "setup: GITHUB_ENV: $(cat "$GE")"
 [ "$(cat "$GP")" = "$T/php/8.3/bin" ] && ok || bad "setup: GITHUB_PATH: $(cat "$GP")"
+# Kept for the --plugin checks below: without --plugin nothing is installed.
+cp "$T/err" "$T/err.default"; cp "$FAKE_LOG" "$T/log.default"
 grep -qF "wp-test-setup: WordPress 9.9.9 ready" "$T/err" && ok || bad "setup: wp-test-setup didn't run: $(cat "$T/err")"
 grep -qF -- "--external-url http://127.0.0.1:8888" "$T/err" && grep -qF -- "--wp-cli-prefix 'env '" "$T/err" && grep -qF "toolkit: env -u GITHUB_TOKEN -u CYPRESS_GITHUB_TOKEN node" "$T/err" && ok || bad "setup: no toolkit command line: $(cat "$T/err")"
 # The server: the chosen PHP, 127.0.0.1 only, the router, 4 workers, still running.
@@ -135,6 +138,47 @@ server="$(cat "$W1/server.pid")"
 SDRR_WP_DIR="$W1" bash "$SETUP" stop > /dev/null 2>&1 && ok || bad "stop failed"
 sleep 0.2; kill -0 "$server" 2>/dev/null && bad "stop: server still running" || ok
 bash "$HERE/wp/wp-db" status --dir "$W1/db" > /dev/null 2>&1 && bad "stop: database still running" || ok
+
+# The baked plugins (images/wp-e2e/plugins.txt in the real image), read-only.
+mkdir -p "$T/plugins/ninja-forms/includes" "$T/plugins/mailpoet" "$T/plugins/broken"
+printf '<?php\n/* Plugin Name: Ninja Forms\nVersion: 3.16.1 */\n' > "$T/plugins/ninja-forms/ninja-forms.php"
+echo '<?php // a' > "$T/plugins/ninja-forms/includes/a.php"
+printf '<?php\n/* Plugin Name: MailPoet\nVersion: 5.17.2 */\n' > "$T/plugins/mailpoet/mailpoet.php"
+printf 'ninja-forms 3.16.1\nmailpoet 5.17.2\nbroken 1.0\n' > "$T/plugins/versions"
+chmod -R a-w "$T/plugins"
+
+# --- baked plugins (--plugin): copied, activated in order, before the server --------------
+grep -qF "baked plugins active: none" "$T/err.default" && ok || bad "no --plugin: log line: $(cat "$T/err.default")"
+grep -qF "plugin activate" "$T/log.default" && bad "no --plugin: a plugin was activated" || ok
+: > "$FAKE_LOG"
+WP1="$T/wp1"
+if SDRR_WP_DIR="$WP1" bash "$SETUP" latest 8.3 --plugin ninja-forms --plugin mailpoet > "$T/out" 2> "$T/err"; then ok; else bad "--plugin ninja-forms mailpoet: $(cat "$T/err")"; fi
+pd="$WP1/core/wp-content/plugins"
+cmp -s "$T/plugins/ninja-forms/includes/a.php" "$pd/ninja-forms/includes/a.php" && cmp -s "$T/plugins/mailpoet/mailpoet.php" "$pd/mailpoet/mailpoet.php" && ok || bad "--plugin: not copied: $(find "$pd" | head)"
+[ -w "$pd/ninja-forms/ninja-forms.php" ] && [ -w "$pd/ninja-forms/includes" ] && ok || bad "--plugin: the job's copy isn't writable"
+[ ! -L "$pd/ninja-forms" ] && ok || bad "--plugin: a link into the image, not a copy"
+# Order: permalinks, each plugin in the order given, then the server.
+order="$(grep -oE "rewrite structure|plugin activate [a-z-]+| -S " "$FAKE_LOG" | tr '\n' '|')"
+[ "$order" = "rewrite structure|plugin activate ninja-forms|plugin activate mailpoet| -S |" ] && ok || bad "--plugin: order: $order"
+grep -qxF "php8.3 workers= wpcli_cfg=$WP1/wp-cli.yml $T/wp-cli.phar plugin activate ninja-forms" "$FAKE_LOG" && ok || bad "--plugin: activation command: $(grep activate "$FAKE_LOG")"
+grep -qF "baked plugins active: ninja-forms 3.16.1, mailpoet 5.17.2" "$T/err" && ok || bad "--plugin: log line: $(cat "$T/err")"
+SDRR_WP_DIR="$WP1" bash "$SETUP" stop > /dev/null 2>&1
+# Refusals: before anything is set up (nothing copied, nothing activated, no server).
+: > "$FAKE_LOG"
+expect_refused "--plugin not baked" "plugin akismet isn't baked into this image (it has: ninja-forms 3.16.1, mailpoet 5.17.2, broken 1.0, )" SDRR_WP_DIR="$T/wp2" -- latest 8.3 --plugin ninja-forms --plugin akismet
+expect_refused "--plugin twice" "plugin ninja-forms named twice" SDRR_WP_DIR="$T/wp2" -- latest 8.3 --plugin ninja-forms --plugin ninja-forms
+for s in ../x NinjaForms "" "a b" "-x" "x/y"; do
+	expect_refused "--plugin '$s'" "must be a plugin slug" SDRR_WP_DIR="$T/wp2" -- latest 8.3 --plugin "$s"
+done
+expect_refused "--plugin without a value" "--plugin needs a value" SDRR_WP_DIR="$T/wp2" -- latest 8.3 --plugin
+expect_refused "--plugin incomplete in the image" "the image's plugin broken is incomplete: no $T/plugins/broken/broken.php" SDRR_WP_DIR="$T/wp2" -- latest 8.3 --plugin broken
+expect_refused "--plugin, no baked plugins" "no $T/none/versions: this image bakes no plugins" SDRR_WP_E2E_PLUGINS="$T/none" SDRR_WP_DIR="$T/wp2" -- latest 8.3 --plugin ninja-forms
+[ ! -e "$T/wp2" ] && ok || bad "a --plugin refusal still created the work dir"
+grep -qE -- " -S |plugin activate" "$FAKE_LOG" && bad "a --plugin refusal activated or served something" || ok
+# Activation fails: refused, no server.
+expect_refused "--plugin activation fails" "wp-cli couldn't activate plugin ninja-forms" FAKE_WPCLI=fail-activate SDRR_WP_DIR="$T/wp3" -- latest 8.3 --plugin ninja-forms
+grep -qF -- " -S " "$FAKE_LOG" && bad "a failed activation still started the server" || ok
+SDRR_WP_DIR="$T/wp3" bash "$SETUP" stop > /dev/null 2>&1
 
 # --- options ---------------------------------------------------------------------------
 : > "$FAKE_LOG"

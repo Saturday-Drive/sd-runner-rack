@@ -76,10 +76,29 @@ on:
         required: false
         default: "."
       spec:
-        description: Cypress --spec, relative to the working directory, e.g. cypress/e2e/**/*.test.js (A-Z a-z 0-9 . _ / * { } , - only).
+        description: >-
+          Cypress --spec, relative to the working directory, e.g. cypress/e2e/**/*.test.js (A-Z a-z 0-9 . _ / * { } , - only).
+          A repo whose specs aren't named *.test.js passes its own (google-sheets: cypress/e2e/**/*.js).
         type: string
         required: false
         default: "cypress/e2e/**/*.test.js"
+      exclude-spec:
+        description: >-
+          One glob of spec files NOT to run, e.g. cypress/**/*verify-licenses* (the licence spec, which can't pass on the
+          rack), or cypress/**/{050-verify-licenses,100-*}.test.js. Passed to Cypress as excludeSpecPattern together with
+          the toolkit's own excludes (cypress/**/util-*.js, cypress/**/*-config.js, cypress/support/**). Same characters
+          as spec. Empty = exclude only what the repo's cypress.config.js excludes.
+        type: string
+        required: false
+        default: ""
+      extra-plugins:
+        description: >-
+          Baked WordPress.org plugins to install and activate before the plugin under test, besides Ninja Forms core
+          (always there: the checkout when plugin-slug is ninja-forms, else the image's pinned core). Space-separated,
+          from this allowlist only: mailpoet (MailPoet 5.17.2, for the mailpoet add-on). Empty = none.
+        type: string
+        required: false
+        default: ""
       browser:
         description: >-
           electron (Cypress's own, the default) or chrome-for-testing (the image's Chrome; Cypress finds nothing for chrome).
@@ -110,7 +129,8 @@ on:
       test-data:
         description: >-
           The baked test data collection to generate with the toolkit's data generator: auto (the slug without
-          ninja-forms-, else ninja-forms), none, or a collection name from the image's test data snapshot.
+          ninja-forms-, else ninja-forms), none, or a collection name from the image's test data snapshot
+          (e.g. paypal-express for ninja-forms-paypal, which auto never picks).
         type: string
         required: false
         default: auto
@@ -173,6 +193,8 @@ jobs:
           PLUGIN_SLUG: ${{ inputs.plugin-slug }}
           WORKDIR: ${{ inputs.working-directory }}
           SPEC: ${{ inputs.spec }}
+          EXCLUDE_SPEC: ${{ inputs.exclude-spec }}
+          EXTRA_PLUGINS: ${{ inputs.extra-plugins }}
           BROWSER: ${{ inputs.browser }}
           TEST_DATA: ${{ inputs.test-data }}
         run: |
@@ -196,6 +218,24 @@ jobs:
             /*|..|../*|*/..|*/../*) echo "::error::spec must be relative, without .."; exit 1 ;;
           esac
           [[ "$SPEC" =~ ^[A-Za-z0-9._/*{},-]+$ ]] || { echo "::error::spec has unexpected characters"; exit 1; }
+          # exclude-spec: the same rules as spec, or empty. It goes into a JSON
+          # string for Cypress, so no quote or backslash may pass (none does).
+          case "$EXCLUDE_SPEC" in
+            /*|..|../*|*/..|*/../*) echo "::error::exclude-spec must be relative, without .."; exit 1 ;;
+          esac
+          [[ "$EXCLUDE_SPEC" =~ ^[A-Za-z0-9._/*{},-]*$ ]] || { echo "::error::exclude-spec has unexpected characters (one glob: A-Z a-z 0-9 . _ / * { } , -)"; exit 1; }
+          # extra-plugins: space-separated names from the allowlist (each is a
+          # plugin the image bakes, pinned in images/wp-e2e/plugins.txt).
+          [[ "$EXTRA_PLUGINS" =~ ^([a-z0-9-]+(\ [a-z0-9-]+)*)?$ ]] || { echo "::error::extra-plugins must be plugin names separated by single spaces"; exit 1; }
+          read -ra extra <<< "$EXTRA_PLUGINS"
+          for p in "${extra[@]}"; do
+            case "$p" in
+              mailpoet) ;;
+              *) echo "::error::extra-plugins: '$p' is not a plugin this lane installs (allowed: mailpoet)"; exit 1 ;;
+            esac
+            [ "$p" != "$PLUGIN_SLUG" ] || { echo "::error::extra-plugins names the plugin under test ($p)"; exit 1; }
+          done
+          [ "$(printf '%s\n' "${extra[@]}" | sort | uniq -d)" = "" ] || { echo "::error::extra-plugins names a plugin twice"; exit 1; }
           [[ "$BROWSER" =~ ^(chrome-for-testing|electron)$ ]] || { echo "::error::browser must be chrome-for-testing or electron, got '$BROWSER'"; exit 1; }
           [[ "$TEST_DATA" =~ ^(auto|none|[a-z0-9][a-z0-9-]{0,63})$ ]] || { echo "::error::test-data must be auto, none or a collection name"; exit 1; }
           # What the image bakes: PHP, WordPress (no download fallback).
@@ -304,6 +344,8 @@ jobs:
           THEME: ${{ matrix.theme }}
           PLUGIN_SLUG: ${{ inputs.plugin-slug }}
           SPEC: ${{ inputs.spec }}
+          EXCLUDE_SPEC: ${{ inputs.exclude-spec }}
+          EXTRA_PLUGINS: ${{ inputs.extra-plugins }}
           BROWSER: ${{ inputs.browser }}
           TEST_DATA: ${{ inputs.test-data }}
         run: |
@@ -321,7 +363,15 @@ jobs:
           done
           # Only what wp-e2e-setup exports may pass the checks below.
           unset WP_CORE_DIR SDRR_WP_DB_SOCKET WP_VERSION SDRR_WP_E2E_URL SDRR_WP_PLUGINS_DIR WP_CLI_CONFIG_PATH SDRR_WP_CLI_PREFIX
-          eval "$(wp-e2e-setup "$WP_WANT" "$PHP_VERSION" --theme "$THEME")"
+          # Ninja Forms core first, from the image (pinned, images/wp-e2e/plugins.txt),
+          # unless the repo under test IS core: then the checkout is core,
+          # never both (the plugin-slug check below refuses a second copy).
+          # Then the extra plugins asked for, then (below) the plugin under test.
+          args=("$WP_WANT" "$PHP_VERSION" --theme "$THEME")
+          if [ "$PLUGIN_SLUG" != ninja-forms ]; then args+=(--plugin ninja-forms); fi
+          read -ra extra <<< "$EXTRA_PLUGINS"
+          for p in "${extra[@]}"; do args+=(--plugin "$p"); done
+          eval "$(wp-e2e-setup "${args[@]}")"
           [ -n "${WP_VERSION:-}" ] || { echo "::error::no WP_VERSION exported: the WordPress setup failed"; exit 1; }
           [ "${SDRR_WP_E2E_URL:-}" = "http://127.0.0.1:8888" ] || { echo "::error::the site is not at http://127.0.0.1:8888 (got '${SDRR_WP_E2E_URL:-}')"; exit 1; }
           [ -f "${WP_CORE_DIR:-/nonexistent}/wp-config.php" ] || { echo "::error::WP_CORE_DIR has no wp-config.php"; exit 1; }
@@ -358,7 +408,11 @@ jobs:
             if [ ! -e "node_modules/$n" ]; then mkdir -p "node_modules/$(dirname "$n")"; ln -s "$p" "node_modules/$n"; fi
           done
           [ "$(node -p 'require("cypress/package.json").version')" = "$(node -p 'require(process.env.SDRR_WP_E2E_TOOLKIT + "/node_modules/cypress/package.json").version')" ] || { echo "::error::the repo's own cypress package is not the image's version (the baked binary is the only one)"; exit 1; }
-          CYPRESS_pluginSlug="$PLUGIN_SLUG" "$SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress" run --browser "$BROWSER" --spec "$SPEC" --config video=false,screenshotOnRunFailure=true
+          # exclude-spec: Cypress's excludeSpecPattern replaces the config
+          # file's, so the toolkit's own three excludes go in with it.
+          config=video=false,screenshotOnRunFailure=true
+          if [ -n "$EXCLUDE_SPEC" ]; then config="{\"video\":false,\"screenshotOnRunFailure\":true,\"excludeSpecPattern\":[\"cypress/**/util-*.js\",\"cypress/**/*-config.js\",\"cypress/support/**\",\"$EXCLUDE_SPEC\"]}"; fi
+          CYPRESS_pluginSlug="$PLUGIN_SLUG" "$SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress" run --browser "$BROWSER" --spec "$SPEC" --config "$config"
 
       # Screenshots of failed tests and the site's logs, also when the tests
       # failed (but not when the inputs were refused: then the paths below

@@ -435,6 +435,27 @@ RUN set -eux; \
     bash /fetch/fetch-e2e.sh chrome "$CHROME_VERSION" "$CHROME_SHA256_X64" /out/chrome; \
     chown -R 0:0 /out; chmod -R a+rX,go-w /out
 
+# ---------------------------------------------------------------------------
+# fetch-wp-plugins: the WordPress.org plugins the wp-e2e flavor bakes (Ninja
+# Forms core for every add-on's E2E run; MailPoet, opt-in, for the mailpoet
+# add-on), each zip checked against OUR SHA-256 in images/wp-e2e/plugins.txt
+# before it is unpacked, every member a plain file or directory under
+# <slug>/, and the main file's Version: header the pinned one
+# (images/wp-e2e/plugin-pins.sh fetch). wordpress.org signs no plugin zip;
+# its per-file checksums were cross-checked when the pin was made
+# (plugin-pins.sh pin / verify, a person, docs/E2E-ADDONS.md).
+# ---------------------------------------------------------------------------
+FROM fetch AS fetch-wp-plugins
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends unzip; \
+    rm -rf /var/lib/apt/lists/*
+COPY wp-e2e/plugin-pins.sh /fetch/plugin-pins.sh
+COPY wp-e2e/plugins.txt /fetch/plugins.txt
+# Root-owned and read-only here, so the copy below needs no chown/chmod layer.
+RUN bash /fetch/plugin-pins.sh fetch /fetch/plugins.txt /out/plugins \
+    && chown -R 0:0 /out/plugins && chmod -R a+rX,go-w /out/plugins
+
 # The reviewed E2E snapshots (wp/e2e/toolkit and wp/e2e/data, pinned by
 # wp/e2e/*.lock.json) come in as named build contexts:
 #   docker build ... --build-context wp-e2e-toolkit=wp/e2e/toolkit \
@@ -499,6 +520,9 @@ RUN set -eux; \
 #   - Xvfb (Cypress starts it itself when DISPLAY is unset);
 #   - the E2E toolkit snapshot with its locked dependencies at
 #     /opt/wp-e2e/toolkit, the test data snapshot at /opt/wp-e2e/data;
+#   - the pinned WordPress.org plugins at /opt/wp-e2e/plugins (Ninja Forms
+#     core, MailPoet; images/wp-e2e/plugins.txt), copied into a job's site
+#     only by `wp-e2e-setup --plugin <slug>`;
 #   - `wp-e2e-setup <wp-version> <php-version>`: a baked WordPress on the
 #     job's scratch, its database (wp-test-setup) and PHP's built-in web
 #     server on 127.0.0.1 only, as the job user.
@@ -547,6 +571,8 @@ FROM wp-e2e-libs AS wp-e2e
 COPY --from=fetch-e2e /out/cypress-cache /opt/cypress-cache
 COPY --from=e2e-verify --chown=0:0 --chmod=0644 /opt/cypress-verify/14.5.4/binary_state.json /opt/cypress-cache/14.5.4/binary_state.json
 COPY --from=e2e-toolkit /build/data /opt/wp-e2e/data
+# The baked plugins, read-only; `wp-e2e-setup --plugin <slug>` copies one into a job's site.
+COPY --from=fetch-wp-plugins /out/plugins /opt/wp-e2e/plugins
 COPY wp-e2e/router.php /opt/wp-e2e/router.php
 # wp-e2e-setup copies it into each job's WordPress (offline WordPress.org API: no update-check warnings).
 COPY --chmod=0644 wp-e2e/sdrr-offline-wporg.php /opt/wp-e2e/sdrr-offline-wporg.php
