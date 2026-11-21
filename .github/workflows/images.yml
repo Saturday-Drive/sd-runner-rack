@@ -15,7 +15,9 @@ name: images
 on:
   pull_request:
     # wp/e2e/toolkit and wp/e2e/data are build inputs of the wp-e2e flavor.
-    paths: ["images/**", "packages/mirrors/**", ".github/workflows/images.yml", "wp/e2e/toolkit/**", "wp/e2e/data/**"]
+    # The wp/workflows files are what test-wp-e2e runs rack-e2e.yml's steps
+    # with (pull requests only: they aren't build inputs, so no publish).
+    paths: ["images/**", "packages/mirrors/**", ".github/workflows/images.yml", "wp/workflows/rack-e2e.yml", "wp/workflows/rack-e2e-steps.ts", "wp/workflows/check-rack-workflow.ts", "wp/workflows/test-rack-e2e-image.sh", "wp/workflows/fixtures/**", "wp/e2e/toolkit/**", "wp/e2e/data/**"]
   push:
     branches: [main]
     # The pin files are excluded (a later "!" pattern wins over an earlier
@@ -163,6 +165,17 @@ jobs:
       # smoke project uses the image's own locked toolkit node_modules.
       - name: Browser E2E smoke test (wp-e2e flavor)
         run: bash images/test-wp-e2e-smoke.sh sdrr-flavor/wp-e2e:dev
+
+      # wp/workflows/rack-e2e.yml's own run: steps (generated from the
+      # template by rack-e2e-steps.ts, which needs Node 22.18+ for its
+      # TypeScript) inside the image as a job, against a fixture plugin,
+      # offline: the JS install, wp-e2e-setup, the toolkit's setup and real
+      # Cypress runs, the refusals, and a failing spec failing the job.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+      - name: The rack E2E lane's steps in the image (wp/workflows/rack-e2e.yml)
+        run: bash wp/workflows/test-rack-e2e-image.sh sdrr-flavor/wp-e2e:dev
 
   publish:
     name: publish and sign

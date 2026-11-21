@@ -1,5 +1,5 @@
 /**
- * Checks a rack workflow (rack-unit.yml or rack-integration.yml,
+ * Checks a rack workflow (rack-unit.yml, rack-integration.yml or rack-e2e.yml,
  * docs/WP-TESTING.md 2.2) before it is
  * copied into nf-workflows, and the copy after. Refuses a file that breaks a
  * 2.2 rule it knows; prints one line per problem and exits 1. A guardrail for
@@ -21,7 +21,8 @@
  *     pick-runner with `secrets-json: ${{ toJSON(secrets) }}` and labels
  *     exactly RACK_LABELS plus one flavor label from PROFILES. The flavor
  *     picks the profile: img-php = rack-unit.yml (rack or hosted fallback),
- *     img-wp = rack-integration.yml (rack only: no hosted lane);
+ *     img-wp = rack-integration.yml and img-wp-e2e = rack-e2e.yml (rack
+ *     only: no hosted lane);
  *   - every rack job: a plain `needs:` on pick, runs-on from pick's output,
  *     the profile's exact event guard as its job-level `if:` (so no
  *     always(), !cancelled(), forks, pull_request_target), no job-level
@@ -30,12 +31,15 @@
  *   - expressions name only allowlisted contexts, case-insensitively: no
  *     `secrets` anywhere but that one input, no `vars`, no whole `github`
  *     (`toJSON(github)`, `github[…]`), `github.token` only in COMPOSER_AUTH;
- *     no `secrets: inherit`;
+ *     no `secrets: inherit`; no env variable named like a credential at any
+ *     level (only COMPOSER_AUTH); no npm.pkg.github.com, _authToken,
+ *     NPM_TOKEN or NODE_AUTH_TOKEN anywhere;
  *   - pick-runner pinned to exactly PICK_SHA, the pick job one step only;
  *     the rack job a literal timeout of at most 60 minutes, no job defaults;
  *   - a rack job uses only its profile's actions (RACK_JOB_ACTIONS:
  *     checkout, setup-php, cache restore and save; img-wp the same without
- *     setup-php), written exactly; cache actions are recognised on
+ *     setup-php; img-wp-e2e only checkout and upload-artifact), written
+ *     exactly; cache actions are recognised on
  *     the normalised name, so another case or path form gets the cache rules;
  *   - every `uses:` pinned to a full 40-char SHA (docker:// by digest), no
  *     local `./` action (it resolves against the caller's checkout);
@@ -58,22 +62,34 @@
  *     `eval "$(wp-test-setup …)"` (or a `command -v` check), then the
  *     exported WP_TESTS_DIR checked, then the test command, in that step;
  *     and the whole body exactly WP_SETUP_BODY (the line rules give the
- *     clearer message; the pinned body is what makes them airtight).
+ *     clearer message; the pinned body is what makes them airtight);
+ *   - img-wp-e2e only (WP-TESTING 2.5): the same rules for wp-e2e-setup
+ *     (SDRR_WP_E2E_URL checked after the eval, the Cypress line last), the
+ *     whole body exactly E2E_BODY (which unsets every credential-named
+ *     variable before the toolkit and Cypress and refuses a token in
+ *     cypress.config.js); exactly one step names yarn, npm, npx or pnpm, its
+ *     body exactly JS_INSTALL_BODY (public registry only, frozen lockfile, no
+ *     install scripts); the input check (id: check, no if:) exactly
+ *     CHECK_BODY and before any step using inputs.working-directory; the
+ *     strategy exactly E2E_STRATEGY; exactly one artifact upload, the last
+ *     step, its uses:, if: and with: exactly E2E_UPLOAD.
  *
- * For a calling workflow (`callerProblems`): a job that calls rack-unit.yml
- * or rack-integration.yml
+ * For a calling workflow (`callerProblems`): a job that calls rack-unit.yml,
+ * rack-integration.yml or rack-e2e.yml
  * passes no `secrets:` (above all not `inherit`), no token, variable or
  * secret in `with:` (only inputs/matrix expressions), calls it from nf-workflows
  * at `@main` (the ref the runner group is restricted to), and grants only
- * contents: read and id-token: write; and at least one job runs on a hosted
- * runner without the rack (the required check, WP-TESTING 2.1).
+ * contents: read and id-token: write; a rack-e2e.yml call's literal matrix
+ * is 1-MAX_E2E_ROWS rows of baked-looking wpVersion, php and theme; and at
+ * least one job runs on a hosted runner without the rack, or calls
+ * nf-workflows' hosted cypress.yml (the required check, WP-TESTING 2.1).
  *
  * No YAML dependency (the repo has none): `parseYaml` reads the block-style
  * subset GitHub workflows use and throws on anything else (anchors, aliases,
  * tags, multi-line flow, tabs, duplicate keys), so an unusual file is refused
  * rather than misread. All scalars stay strings.
  *
- * Tests: node --test wp/workflows/check-rack-workflow.test.ts (part of npm test)
+ * Tests: node --test wp/workflows/*.test.ts (part of npm test)
  */
 
 import { readFileSync } from "node:fs";
@@ -375,42 +391,47 @@ export const RACK_JOB_ACTIONS = new Set(["actions/checkout", "shivammathur/setup
 
 /** The labels every pick job asks for, before its one flavor label. */
 export const RACK_LABELS = ["self-hosted", "sd-rack", "linux", "x64"];
+
+/**
+ * How a profile's one setup step must look (WP-TESTING 2.5): the image's
+ * setup helper run only as `eval "$(<tool> …)"` (on failure its output ends
+ * with `false`, so the eval fails), under set -euo pipefail, then the
+ * exported checkVar checked, then the test line, all in that one step, and
+ * the whole body exactly `body`. No (, ), |, ;, &, ` or redirection on the
+ * eval line itself. Line checks alone can't prove the step fails closed
+ * (`exit 0`, `shopt -u`, a `!` continuation, an `if false` block get past
+ * them), so the whole body is pinned too.
+ */
+type SetupRule = {
+  /** The image's helper: wp-test-setup (img-wp) or wp-e2e-setup (img-wp-e2e). */
+  tool: string;
+  /** A variable the helper exports, checked (with exit 1) right after the eval. */
+  checkVar: string;
+  /** The one test command line, after the eval and its check. */
+  testLine: string;
+  /** The reviewed body, one entry per code line (trimmed; blank and comment lines dropped). */
+  body: readonly string[];
+  bodyName: string;
+};
+/** A step whose whole body is pinned: exactly one step's run: matches `match`, and its body is `body`. */
+type PinnedStep = { what: string; match: RegExp; body: readonly string[]; bodyName: string };
 /** What a rack workflow's flavor changes about its rack jobs. */
 type Profile = {
   /** Which template this is, for messages. */
   workflow: string;
   /** The job-level if: of every rack job, given the pick job's name. */
   jobIf: (pick: string) => string;
+  /** Rack only: no hosted lane, so the job also needs pick's source to be 'rack'. */
+  rackOnly: boolean;
   /** The actions a rack job may use, written exactly. */
   actions: Set<string>;
-  /** The job runs WordPress's tests through wp-test-setup (the wp flavor). */
-  wpSetup: boolean;
+  /** The setup + tests step, if the flavor has one. */
+  setup: SetupRule | null;
+  /** Other steps whose bodies are pinned. */
+  pinned: readonly PinnedStep[];
+  /** Rules for the rack job that only this flavor has. */
+  jobRules: ((name: string, job: YMap) => string[]) | null;
 };
-/**
- * The flavors a rack workflow may ask pick-runner for. img-php: rack-unit.yml,
- * on the rack or its hosted fallback (setup-php). img-wp: rack-integration.yml,
- * on the rack only: its rack job also requires pick's source to be 'rack', so
- * a hosted pick skips it, and setup-php (hosted-only) isn't allowed.
- */
-export const PROFILES: Record<string, Profile> = {
-  "img-php": { workflow: "rack-unit.yml", jobIf: () => EVENT_GUARD, actions: RACK_JOB_ACTIONS, wpSetup: false },
-  "img-wp": {
-    workflow: "rack-integration.yml",
-    jobIf: (pick) => `(${EVENT_GUARD}) && needs.${pick}.outputs.source == 'rack'`,
-    actions: new Set([...RACK_JOB_ACTIONS].filter((a) => a !== "shivammathur/setup-php")),
-    wpSetup: true,
-  },
-};
-/**
- * The one way a rack job may run wp-test-setup: on failure its output ends
- * with `false`, so the eval fails too. No (, ), |, ;, &, ` or redirection
- * on the line itself. Line checks alone can't prove the step fails closed
- * (`exit 0`, `shopt -u`, a `!` continuation, an `if false` block get past
- * them), so the whole body is pinned too: WP_SETUP_BODY.
- */
-const WP_SETUP_EVAL = /^eval "\$\(wp-test-setup [^()|;&`<>]*\)"$/;
-/** The one other line that may name it: a presence check that fails the step. */
-const WP_SETUP_PROBE = /^command -v wp-test-setup >\/dev\/null \|\| \{ echo "[^"]*"; exit 1; \}$/;
 
 /**
  * The reviewed body of rack-integration.yml's WordPress step, one entry per
@@ -441,30 +462,263 @@ export const WP_SETUP_BODY: readonly string[] = [
   "bash -c \"$TEST_COMMAND\"",
 ];
 
-/** Problems with the wp-test-setup step of a wp-flavor rack job ([] = fine). */
-function wpSetupProblems(jobName: string, steps: Yaml[]): string[] {
+/**
+ * The reviewed body of rack-e2e.yml's JS install step (WP-TESTING 2.5): no
+ * repo .npmrc/.yarnrc, the private toolkit dependency dropped from
+ * package.json (the image has the snapshot), every lockfile `resolved` on the
+ * public npm registry (the toolkit's own yarn.lock entry, which nothing asks
+ * for any more, skipped), and a frozen install with no install scripts.
+ * Pinned like WP_SETUP_BODY.
+ */
+export const JS_INSTALL_BODY: readonly string[] = [
+  "set -euo pipefail",
+  "[ -f package.json ] || { echo \"::error::install-js is on, but there is no package.json\"; exit 1; }",
+  "d=\"$PWD\"",
+  "while :; do",
+  "for f in .npmrc .yarnrc .yarnrc.yml; do",
+  "[ ! -e \"$d/$f\" ] || { echo \"::error::$d/$f in the repo: the rack installs only from the public registry, with the image's settings\"; exit 1; }",
+  "done",
+  "if [ \"$d\" = \"${GITHUB_WORKSPACE:-$PWD}\" ] || [ \"$d\" = / ]; then break; fi",
+  "d=\"$(dirname \"$d\")\"",
+  "done",
+  "node -e 'const fs = require(\"fs\"); const p = JSON.parse(fs.readFileSync(\"package.json\", \"utf8\")); for (const k of [\"dependencies\", \"devDependencies\", \"optionalDependencies\"]) if (p[k]) delete p[k][\"@ninja-forms/e2e-testing-toolkit\"]; fs.writeFileSync(\"package.json\", JSON.stringify(p, null, 2) + \"\\n\");'",
+  "if [ -f yarn.lock ]; then",
+  "if grep -q $'\\r' yarn.lock; then echo \"::error::yarn.lock has CR line endings: refusing to read it\"; exit 1; fi",
+  "awk '/^[^ #]/ { n = split($0, h, \", \"); t = 1; for (i = 1; i <= n; i++) if (h[i] !~ /^\"?@ninja-forms\\/e2e-testing-toolkit@/) t = 0 } /^$/ { t = 0 } !t && /^  resolved / && $2 !~ /^\"https:\\/\\/registry\\.(yarnpkg\\.com|npmjs\\.org)\\// { print NR \": \" $0; bad = 1 } END { exit bad }' yarn.lock || { echo \"::error::yarn.lock resolves the packages above outside the public npm registry (the rack has no token for them)\"; exit 1; }",
+  "yarn install --frozen-lockfile --ignore-scripts --non-interactive --no-progress",
+  "elif [ -f package-lock.json ]; then",
+  "node -e 'const l = JSON.parse(require(\"fs\").readFileSync(\"package-lock.json\", \"utf8\")); if (!(l.lockfileVersion >= 2)) { console.log(\"::error::package-lock.json lockfileVersion \" + l.lockfileVersion + \": only version 2 or 3 is read\"); process.exit(1); } const bad = Object.entries(l.packages || {}).filter(([, v]) => v.resolved && !/^https:\\/\\/registry\\.npmjs\\.org\\//.test(v.resolved)); for (const [k, v] of bad) console.log(k + \" \" + v.resolved); process.exit(bad.length ? 1 : 0);' || { echo \"::error::package-lock.json resolves the packages above outside the public npm registry (the rack has no token for them)\"; exit 1; }",
+  "npm ci --ignore-scripts --no-audit --no-fund",
+  "else",
+  "echo \"::error::no yarn.lock or package-lock.json: the rack installs JS dependencies only from a lockfile\"; exit 1",
+  "fi",
+];
+
+/**
+ * The reviewed body of rack-e2e.yml's E2E step (WP-TESTING 2.5): the baked
+ * site via `eval "$(wp-e2e-setup …)"` and its exports checked, the checkout
+ * as the plugin, the baked test data generated, every variable named like a
+ * credential (CRED_NAME's words, any case) unset before the toolkit and Cypress, the
+ * toolkit's config refused if it holds a token or points anywhere but the
+ * job's site, the toolkit's packages linked in, and the baked Cypress run.
+ * Pinned like WP_SETUP_BODY.
+ */
+export const E2E_BODY: readonly string[] = [
+  "set -euo pipefail",
+  "shopt -s nullglob",
+  "command -v wp-e2e-setup >/dev/null || { echo \"::error::wp-e2e-setup missing: not the wp-e2e flavor\"; exit 1; }",
+  "[ -x \"${SDRR_WP_E2E_TOOLKIT:-/nonexistent}/node_modules/.bin/cypress\" ] || { echo \"::error::no E2E toolkit with Cypress in the image: not the wp-e2e flavor\"; exit 1; }",
+  "[ -d \"${SDRR_WP_E2E_DATA:-/nonexistent}\" ] || { echo \"::error::no E2E test data in the image: not the wp-e2e flavor\"; exit 1; }",
+  "for v in $(compgen -e); do",
+  "if [[ \"${v,,}\" =~ token|secret|passw|key|auth|credential|(^|_)pat(_|$) ]]; then unset \"$v\"; fi",
+  "done",
+  "unset WP_CORE_DIR SDRR_WP_DB_SOCKET WP_VERSION SDRR_WP_E2E_URL SDRR_WP_PLUGINS_DIR WP_CLI_CONFIG_PATH SDRR_WP_CLI_PREFIX",
+  "eval \"$(wp-e2e-setup \"$WP_WANT\" \"$PHP_VERSION\" --theme \"$THEME\")\"",
+  "[ -n \"${WP_VERSION:-}\" ] || { echo \"::error::no WP_VERSION exported: the WordPress setup failed\"; exit 1; }",
+  "[ \"${SDRR_WP_E2E_URL:-}\" = \"http://127.0.0.1:8888\" ] || { echo \"::error::the site is not at http://127.0.0.1:8888 (got '${SDRR_WP_E2E_URL:-}')\"; exit 1; }",
+  "[ -f \"${WP_CORE_DIR:-/nonexistent}/wp-config.php\" ] || { echo \"::error::WP_CORE_DIR has no wp-config.php\"; exit 1; }",
+  "[ -d \"${SDRR_WP_PLUGINS_DIR:-/nonexistent}\" ] || { echo \"::error::no plugins directory at '${SDRR_WP_PLUGINS_DIR:-}'\"; exit 1; }",
+  "[ -f \"${WP_CLI_CONFIG_PATH:-/nonexistent}\" ] || { echo \"::error::no wp-cli.yml at '${WP_CLI_CONFIG_PATH:-}'\"; exit 1; }",
+  "echo \"WordPress $WP_VERSION (asked for $WP_WANT) on PHP $PHP_VERSION at $SDRR_WP_E2E_URL\"",
+  "[ ! -e \"$SDRR_WP_PLUGINS_DIR$PLUGIN_SLUG\" ] || { echo \"::error::the site already has a plugin named $PLUGIN_SLUG\"; exit 1; }",
+  "ln -s \"$PWD\" \"$SDRR_WP_PLUGINS_DIR$PLUGIN_SLUG\"",
+  "wp plugin activate \"$PLUGIN_SLUG\"",
+  "collection=\"$TEST_DATA\"",
+  "if [ \"$collection\" = auto ]; then",
+  "collection=\"${PLUGIN_SLUG#ninja-forms-}\"",
+  "[ -d \"$SDRR_WP_E2E_DATA/$collection\" ] || collection=ninja-forms",
+  "fi",
+  "if [ \"$collection\" != none ]; then",
+  "[ -d \"$SDRR_WP_E2E_DATA/$collection\" ] || { echo \"::error::no test data collection '$collection' in the image\"; exit 1; }",
+  "mkdir -p \"${SDRR_WP_PLUGINS_DIR}nf-e2e-data-generator/src/Config\"",
+  "cp \"$SDRR_WP_E2E_TOOLKIT/templates/nf-e2e-data-generator.php\" \"${SDRR_WP_PLUGINS_DIR}nf-e2e-data-generator/\"",
+  "cp -R \"$SDRR_WP_E2E_DATA/.\" \"${SDRR_WP_PLUGINS_DIR}nf-e2e-data-generator/src/Config/\"",
+  "wp plugin activate nf-e2e-data-generator",
+  "wp nf-e2e generate \"$collection\"",
+  "fi",
+  "wp rewrite flush",
+  "node \"$SDRR_WP_E2E_TOOLKIT/bin/cli.js\" setup --non-interactive --skip-wp-env --external-url \"$SDRR_WP_E2E_URL\" --wp-user admin --wp-password password --wp-cli-prefix \"env -C $WP_CORE_DIR \" --plugins-path \"$SDRR_WP_PLUGINS_DIR\"",
+  "if grep -niE \"token[^:]*: *[\\`'\\\"][^\\`'\\\"]\" cypress.config.js | cut -d: -f1; then echo \"::error::cypress.config.js holds a token value (on the lines above): refusing to run\"; exit 1; fi",
+  "grep -qF \"baseUrl: '$SDRR_WP_E2E_URL'\" cypress.config.js || { echo \"::error::cypress.config.js does not point at $SDRR_WP_E2E_URL\"; exit 1; }",
+  "grep -qF \"precli: 'env -C $WP_CORE_DIR '\" cypress.config.js || { echo \"::error::cypress.config.js does not run wp-cli in the job's site\"; exit 1; }",
+  "mkdir -p node_modules",
+  "for p in \"$SDRR_WP_E2E_TOOLKIT\"/node_modules/* \"$SDRR_WP_E2E_TOOLKIT\"/node_modules/@*/*; do",
+  "n=\"${p#\"$SDRR_WP_E2E_TOOLKIT/node_modules/\"}\"",
+  "if [ ! -e \"node_modules/$n\" ]; then mkdir -p \"node_modules/$(dirname \"$n\")\"; ln -s \"$p\" \"node_modules/$n\"; fi",
+  "done",
+  "[ \"$(node -p 'require(\"cypress/package.json\").version')\" = \"$(node -p 'require(process.env.SDRR_WP_E2E_TOOLKIT + \"/node_modules/cypress/package.json\").version')\" ] || { echo \"::error::the repo's own cypress package is not the image's version (the baked binary is the only one)\"; exit 1; }",
+  "CYPRESS_pluginSlug=\"$PLUGIN_SLUG\" \"$SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress\" run --browser \"$BROWSER\" --spec \"$SPEC\" --config video=false,screenshotOnRunFailure=true",
+];
+
+/**
+ * The reviewed body of rack-e2e.yml's Check inputs step (id: check): every
+ * input and matrix value that later becomes a path, a command word or a
+ * wp-e2e-setup argument is validated here, against what the image bakes,
+ * before any step uses it (the upload's if: depends on this step). Pinned
+ * like WP_SETUP_BODY.
+ */
+export const CHECK_BODY: readonly string[] = [
+  "[[ \"$JOB_TOTAL\" =~ ^[0-9]+$ ]] && [ \"$JOB_TOTAL\" -le 10 ] || { echo \"::error::at most 10 matrix rows (got $JOB_TOTAL)\"; exit 1; }",
+  "php=\"$PHP_WANT\"",
+  "if [[ \"$php\" =~ ^[0-9]$ ]]; then php=\"$php.0\"; fi",
+  "[[ \"$php\" =~ ^8\\.[0-9]$ ]] || { echo \"::error::bad PHP version '$PHP_WANT' (want 8.X)\"; exit 1; }",
+  "[[ \"$WP_WANT\" =~ ^(current|latest|previous|minimum|[0-9]+\\.[0-9]+(\\.[0-9]+)?|WordPress/WordPress#[0-9]+\\.[0-9]+(\\.[0-9]+)?)$ ]] || { echo \"::error::bad wpVersion '$WP_WANT' (want current, latest, previous, minimum, X.Y[.Z] or WordPress/WordPress#X.Y[.Z])\"; exit 1; }",
+  "case \"$THEME\" in",
+  "twentytwentythree|twentytwentyfour|twentytwentyfive) ;;",
+  "*) echo \"::error::theme '$THEME' is not one every baked WordPress bundles (twentytwentythree, twentytwentyfour, twentytwentyfive)\"; exit 1 ;;",
+  "esac",
+  "[[ \"$PLUGIN_SLUG\" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || { echo \"::error::plugin-slug '$PLUGIN_SLUG' must be a-z, 0-9 and -\"; exit 1; }",
+  "case \"$WORKDIR\" in",
+  "/*|..|../*|*/..|*/../*) echo \"::error::working-directory must be relative, without ..\"; exit 1 ;;",
+  "esac",
+  "[[ \"$WORKDIR\" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo \"::error::working-directory has unexpected characters\"; exit 1; }",
+  "[ -d \"$WORKDIR\" ] || { echo \"::error::no directory $WORKDIR\"; exit 1; }",
+  "case \"$SPEC\" in",
+  "/*|..|../*|*/..|*/../*) echo \"::error::spec must be relative, without ..\"; exit 1 ;;",
+  "esac",
+  "[[ \"$SPEC\" =~ ^[A-Za-z0-9._/*{},-]+$ ]] || { echo \"::error::spec has unexpected characters\"; exit 1; }",
+  "[[ \"$BROWSER\" =~ ^(chrome-for-testing|electron)$ ]] || { echo \"::error::browser must be chrome-for-testing or electron, got '$BROWSER'\"; exit 1; }",
+  "[[ \"$TEST_DATA\" =~ ^(auto|none|[a-z0-9][a-z0-9-]{0,63})$ ]] || { echo \"::error::test-data must be auto, none or a collection name\"; exit 1; }",
+  "[ -r /opt/php/versions ] || { echo \"::error::/opt/php/versions missing: not the wp-e2e flavor\"; exit 1; }",
+  "grep -qxF \"$php\" /opt/php/versions || { echo \"::error::PHP $php is not in this image: $(tr '\\n' ' ' < /opt/php/versions)\"; exit 1; }",
+  "[ -r /opt/wp/versions ] || { echo \"::error::/opt/wp/versions missing: not the wp-e2e flavor\"; exit 1; }",
+  "wp=\"${WP_WANT#WordPress/WordPress#}\"",
+  "if [ \"$wp\" = current ]; then wp=latest; fi",
+  "awk -v w=\"$wp\" '$1 == w || $2 == w { found = 1 } END { exit !found }' /opt/wp/versions || { echo \"::error::WordPress $WP_WANT is not baked into this image (it has: $(awk '{printf \"%s (%s) \", $2, $1}' /opt/wp/versions))\"; exit 1; }",
+  "echo \"php=$php\" >> \"$GITHUB_OUTPUT\"",
+  "echo \"artifact=cypress-php$php-wp${wp//[^A-Za-z0-9.-]/-}-$THEME-$BROWSER\" >> \"$GITHUB_OUTPUT\"",
+];
+
+/** The one artifact upload a rack E2E job has: this action, this if:, this with:, nothing else. */
+export const E2E_UPLOAD = {
+  uses: "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+  if: "always() && steps.check.outcome == 'success'",
+  with: {
+    name: "${{ steps.check.outputs.artifact }}",
+    path: "${{ inputs.working-directory }}/cypress/screenshots\n${{ inputs.working-directory }}/cypress/videos\n/tmp/sdrr-wp/server.log\n/tmp/sdrr-wp/core/wp-content/debug.log\n",
+    "if-no-files-found": "ignore",
+    "retention-days": "7",
+  } as Record<string, string>,
+};
+/** A rack E2E job's strategy: one job per row of the caller's matrix, at most 5 at once (default 3, as the golden matrix). */
+export const E2E_STRATEGY: Record<string, Yaml> = {
+  "fail-fast": "false",
+  "max-parallel": "${{ (inputs.max-parallel >= 1 && inputs.max-parallel <= 5) && inputs.max-parallel || 3 }}",
+  matrix: { include: "${{ fromJSON(inputs.matrix) }}" },
+};
+
+const sameYaml = (a: Yaml | undefined, b: Yaml): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+/** Rules only img-wp-e2e rack jobs have: the fixed strategy and the one pinned artifact upload. */
+function e2eJobProblems(name: string, job: YMap): string[] {
   const p: string[] = [];
-  const code = (run: string) => run.split("\n").map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"));
-  const setupSteps = steps.map((s, i) => [s, i] as const).filter(([s]) => isMap(s) && /wp-test-setup/.test(str(s["run"]) ?? ""));
-  if (setupSteps.length !== 1) return [`job ${jobName}: exactly one step must run wp-test-setup and the tests (found ${setupSteps.length})`];
+  if (!sameYaml(job["strategy"], E2E_STRATEGY)) p.push(`job ${name}: strategy must be exactly E2E_STRATEGY (fail-fast false, max-parallel 1-5 else 3, matrix.include from inputs.matrix)`);
+  const steps = list(job["steps"]);
+  // The input check: id check, always runs, before anything uses an input as a path.
+  const checkAt = steps.findIndex((s) => isMap(s) && str(s["id"]) === "check");
+  if (checkAt < 0) p.push(`job ${name}: no step with id: check (the Check inputs step, CHECK_BODY)`);
+  else {
+    const c = steps[checkAt] as YMap;
+    if (c["if"] !== undefined || c["working-directory"] !== undefined) p.push(`job ${name} step ${checkAt + 1}: the Check inputs step has no if: and no working-directory: (it must always run, from the repo root)`);
+    steps.forEach((s, i) => {
+      if (i < checkAt && JSON.stringify(s).includes("inputs.working-directory")) p.push(`job ${name} step ${i + 1}: uses inputs.working-directory before the Check inputs step validated it`);
+    });
+  }
+  const uploads = steps.map((s, i) => [s, i] as const).filter(([s]) => isMap(s) && /^actions\/upload-artifact(\/|$)/.test(normalizeActionName(str(s["uses"]) ?? "")));
+  if (uploads.length !== 1) p.push(`job ${name}: exactly one actions/upload-artifact step (found ${uploads.length})`);
+  for (const [s, i] of uploads as Array<readonly [YMap, number]>) {
+    const where = `job ${name} step ${i + 1}`;
+    if (str(s["uses"]) !== E2E_UPLOAD.uses) p.push(`${where}: the upload must use exactly ${E2E_UPLOAD.uses}`);
+    if (normExpr(str(s["if"]) ?? "") !== E2E_UPLOAD.if) p.push(`${where}: the upload's if: must be exactly ${E2E_UPLOAD.if} (never before the inputs were checked)`);
+    if (!sameYaml(s["with"], E2E_UPLOAD.with)) p.push(`${where}: the upload's with: must be exactly E2E_UPLOAD (name, the screenshot, video and log paths, if-no-files-found, retention-days): nothing else leaves the job`);
+    if (s["env"] !== undefined) p.push(`${where}: no env: on the upload step`);
+    if (i !== steps.length - 1) p.push(`${where}: the upload must be the job's last step (after the E2E step)`);
+  }
+  return p;
+}
+
+/**
+ * The flavors a rack workflow may ask pick-runner for. img-php: rack-unit.yml,
+ * on the rack or its hosted fallback (setup-php). img-wp: rack-integration.yml,
+ * on the rack only: its rack job also requires pick's source to be 'rack', so
+ * a hosted pick skips it, and setup-php (hosted-only) isn't allowed.
+ * img-wp-e2e: rack-e2e.yml, rack only too, with checkout and the pinned
+ * artifact upload as its only actions (no caches).
+ */
+export const PROFILES: Record<string, Profile> = {
+  "img-php": { workflow: "rack-unit.yml", jobIf: () => EVENT_GUARD, rackOnly: false, actions: RACK_JOB_ACTIONS, setup: null, pinned: [], jobRules: null },
+  "img-wp": {
+    workflow: "rack-integration.yml",
+    jobIf: (pick) => `(${EVENT_GUARD}) && needs.${pick}.outputs.source == 'rack'`,
+    rackOnly: true,
+    actions: new Set([...RACK_JOB_ACTIONS].filter((a) => a !== "shivammathur/setup-php")),
+    setup: { tool: "wp-test-setup", checkVar: "WP_TESTS_DIR", testLine: 'bash -c "$TEST_COMMAND"', body: WP_SETUP_BODY, bodyName: "WP_SETUP_BODY" },
+    pinned: [],
+    jobRules: null,
+  },
+  "img-wp-e2e": {
+    workflow: "rack-e2e.yml",
+    jobIf: (pick) => `(${EVENT_GUARD}) && needs.${pick}.outputs.source == 'rack'`,
+    rackOnly: true,
+    actions: new Set(["actions/checkout", "actions/upload-artifact"]),
+    setup: { tool: "wp-e2e-setup", checkVar: "SDRR_WP_E2E_URL", testLine: E2E_BODY.at(-1)!, body: E2E_BODY, bodyName: "E2E_BODY" },
+    pinned: [
+      // Any step naming yarn, npm, npx or pnpm on a code line is this one (a bare `yarn` installs too).
+      { what: "run yarn, npm, npx or pnpm (the JS install)", match: /(^|[\s;&|(])(yarn|npm|npx|pnpm)(\s|$)/m, body: JS_INSTALL_BODY, bodyName: "JS_INSTALL_BODY" },
+      { what: "check the inputs", match: /echo "artifact=/, body: CHECK_BODY, bodyName: "CHECK_BODY" },
+    ],
+    jobRules: e2eJobProblems,
+  },
+};
+
+const code = (run: string) => run.split("\n").map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"));
+const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Where a body first differs from its pin, or null. */
+function bodyDiff(lines: string[], body: readonly string[]): number | null {
+  if (lines.length === body.length && lines.every((l, j) => l === body[j])) return null;
+  const j = lines.findIndex((l, k) => l !== body[k]);
+  return (j < 0 ? lines.length : j) + 1;
+}
+
+/** Problems with the setup + tests step of a profile with a SetupRule ([] = fine). */
+function setupProblems(jobName: string, steps: Yaml[], rule: SetupRule): string[] {
+  const p: string[] = [];
+  const t = rule.tool;
+  const toolRe = new RegExp(reEsc(t));
+  const evalRe = new RegExp(`^eval "\\$\\(${reEsc(t)} [^()|;&\`<>]*\\)"$`);
+  const probeRe = new RegExp(`^command -v ${reEsc(t)} >/dev/null \\|\\| \\{ echo "[^"]*"; exit 1; \\}$`);
+  const setupSteps = steps.map((s, i) => [s, i] as const).filter(([s]) => isMap(s) && toolRe.test(str(s["run"]) ?? ""));
+  if (setupSteps.length !== 1) return [`job ${jobName}: exactly one step must run ${t} and the tests (found ${setupSteps.length})`];
   const [s, i] = setupSteps[0]! as [YMap, number];
   const where = `job ${jobName} step ${i + 1}`;
   const lines = code(str(s["run"])!);
-  if (s["if"] !== undefined) p.push(`${where}: the wp-test-setup step has an if: (it must always run)`);
-  if (lines[0] !== "set -euo pipefail") p.push(`${where}: the wp-test-setup step must start with set -euo pipefail`);
-  if (/\bset\s+\+[a-z]*[eo]|\|\|\s*(true|:)(\s|;|$)|\btrap\b/m.test(lines.join("\n"))) p.push(`${where}: the wp-test-setup step turns off or swallows failures (set +e/+o, || true, || :, trap)`);
-  const evalAt = lines.findIndex((l) => WP_SETUP_EVAL.test(l));
+  if (s["if"] !== undefined) p.push(`${where}: the ${t} step has an if: (it must always run)`);
+  if (lines[0] !== "set -euo pipefail") p.push(`${where}: the ${t} step must start with set -euo pipefail`);
+  if (/\bset\s+\+[a-z]*[eo]|\|\|\s*(true|:)(\s|;|$)|\btrap\b/m.test(lines.join("\n"))) p.push(`${where}: the ${t} step turns off or swallows failures (set +e/+o, || true, || :, trap)`);
+  const evalAt = lines.findIndex((l) => evalRe.test(l));
   for (const l of lines) {
-    if (/wp-test-setup/.test(l) && !WP_SETUP_EVAL.test(l) && !WP_SETUP_PROBE.test(l)) p.push(`${where}: wp-test-setup only as eval "$(wp-test-setup …)" (its output ends with false on failure), got: ${l.slice(0, 80)}`);
+    if (toolRe.test(l) && !evalRe.test(l) && !probeRe.test(l)) p.push(`${where}: ${t} only as eval "$(${t} …)" (its output ends with false on failure), got: ${l.slice(0, 80)}`);
   }
-  if (evalAt < 0) p.push(`${where}: no eval "$(wp-test-setup …)" line`);
-  const checkAt = evalAt < 0 ? -1 : lines.findIndex((l, j) => j > evalAt && /WP_TESTS_DIR/.test(l) && /exit 1/.test(l));
-  const testAt = lines.findIndex((l) => l === 'bash -c "$TEST_COMMAND"');
-  if (evalAt >= 0 && checkAt < 0) p.push(`${where}: after the eval, check the exported WP_TESTS_DIR (and exit 1 without it)`);
-  if (testAt < 0 || testAt < evalAt || testAt < checkAt) p.push(`${where}: the test command (bash -c "$TEST_COMMAND") must run in this step, after wp-test-setup and its checks`);
-  if (lines.length !== WP_SETUP_BODY.length || lines.some((l, j) => l !== WP_SETUP_BODY[j])) {
-    const j = lines.findIndex((l, k) => l !== WP_SETUP_BODY[k]);
-    p.push(`${where}: the wp-test-setup step must be exactly the reviewed body (WP_SETUP_BODY), first difference at code line ${(j < 0 ? lines.length : j) + 1}`);
+  if (evalAt < 0) p.push(`${where}: no eval "$(${t} …)" line`);
+  const checkAt = evalAt < 0 ? -1 : lines.findIndex((l, j) => j > evalAt && l.includes(rule.checkVar) && /exit 1/.test(l));
+  const testAt = lines.findIndex((l) => l === rule.testLine);
+  if (evalAt >= 0 && checkAt < 0) p.push(`${where}: after the eval, check the exported ${rule.checkVar} (and exit 1 without it)`);
+  if (testAt < 0 || testAt < evalAt || testAt < checkAt) p.push(`${where}: the test command (${rule.testLine.length > 60 ? rule.testLine.slice(0, 57) + "..." : rule.testLine}) must run in this step, after ${t} and its checks`);
+  const d = bodyDiff(lines, rule.body);
+  if (d !== null) p.push(`${where}: the ${t} step must be exactly the reviewed body (${rule.bodyName}), first difference at code line ${d}`);
+  return p;
+}
+
+/** Problems with a profile's other pinned steps ([] = fine). */
+function pinnedProblems(jobName: string, steps: Yaml[], pins: readonly PinnedStep[]): string[] {
+  const p: string[] = [];
+  for (const pin of pins) {
+    // Matched on the code lines (comments dropped), so a comment can't hide or fake a step.
+    const hits = steps.map((s, i) => [s, i] as const).filter(([s]) => isMap(s) && pin.match.test(code(str(s["run"]) ?? "").join("\n")));
+    if (hits.length !== 1) { p.push(`job ${jobName}: exactly one step may ${pin.what} (found ${hits.length})`); continue; }
+    const [s, i] = hits[0]! as [YMap, number];
+    const d = bodyDiff(code(str(s["run"])!), pin.body);
+    if (d !== null) p.push(`job ${jobName} step ${i + 1}: the step that may ${pin.what} must be exactly the reviewed body (${pin.bodyName}), first difference at code line ${d}`);
   }
   return p;
 }
@@ -514,6 +768,8 @@ function expressionsIn(s: string, isIf: boolean): string[] {
 }
 const SHA40 = /^[0-9a-f]{40}$/;
 const CRED_NAME = /token|pat\b|passw|secret|key|auth|credential/i;
+/** A private npm registry, its auth config key, or the token variables npm and setup-node read. */
+const PRIVATE_NPM = /npm\.pkg\.github\.com|_authToken|\bNPM_TOKEN\b|\bNODE_AUTH_TOKEN\b/i;
 
 /** Problems with one `uses:` reference ([] = pinned). */
 function usesProblems(ref: string, where: string): string[] {
@@ -635,8 +891,14 @@ export function rackWorkflowProblems(text: string): string[] {
   // COMPOSER_AUTH, never vars or the whole github context.
   for (const [path, s] of scalars(doc, "")) {
     const where = path.replace(/^\./, "").replace(/#key$/, "");
+    // A private npm registry or its token, anywhere (keys included): the
+    // rack installs public packages only (CACHING C5, rule 3).
+    if (PRIVATE_NPM.test(s)) p.push(`${where}: names a private npm registry or its token (npm.pkg.github.com, _authToken, NPM_TOKEN, NODE_AUTH_TOKEN): the rack installs public packages only`);
     if (path.endsWith("#key")) {
       if (s.includes("${{")) p.push(`${where}: an expression in a key`);
+      // An env variable named like a credential, at any level (only
+      // COMPOSER_AUTH, on the composer install step, carries the job token).
+      if (/\.env\.[^.]+#key$/.test(path) && s !== "COMPOSER_AUTH" && CRED_NAME.test(s)) p.push(`${where}: an env variable named like a credential (${s}): a rack workflow passes none`);
       continue;
     }
     const secretsOk = pickName !== null && path.startsWith(`.jobs.${pickName}.steps[`) && /\]\.with\.secrets-json$/.test(path) && s.trim() === "${{ toJSON(secrets) }}";
@@ -684,7 +946,7 @@ export function rackWorkflowProblems(text: string): string[] {
         const e = normExpr(cond);
         if (/\b(always|cancelled|failure|success)\s*\(/.test(e)) p.push(`job ${name}: if: uses a status function (always()/!cancelled()/…): a failed pick must stop the rack job`);
         const want = profile && pickName !== null ? profile.jobIf(pickName) : EVENT_GUARD;
-        if (e !== want) p.push(`job ${name}: if: must be exactly the event guard${profile?.wpSetup ? " (rack only)" : ""}: ${want}`);
+        if (e !== want) p.push(`job ${name}: if: must be exactly the event guard${profile?.rackOnly ? " (rack only)" : ""}: ${want}`);
       }
       if (job["container"] !== undefined || job["services"] !== undefined) p.push(`job ${name}: container:/services: need Docker, not supported on the rack`);
       if (job["continue-on-error"] !== undefined) p.push(`job ${name}: continue-on-error hides a failed rack job`);
@@ -696,7 +958,9 @@ export function rackWorkflowProblems(text: string): string[] {
         if (s["continue-on-error"] !== undefined) p.push(`job ${name} step ${i + 1}: continue-on-error lets a failed step pass`);
         if (s["shell"] !== undefined) p.push(`job ${name} step ${i + 1}: shell: changes how failures stop a step (only the default bash -e)`);
       });
-      if (profile?.wpSetup) p.push(...wpSetupProblems(name, list(job["steps"])));
+      if (profile?.setup) p.push(...setupProblems(name, list(job["steps"]), profile.setup));
+      if (profile) p.push(...pinnedProblems(name, list(job["steps"]), profile.pinned));
+      if (profile?.jobRules) p.push(...profile.jobRules(name, job));
     }
 
     // The composer install step's COMPOSER_CACHE_DIR: the one path a cache
@@ -749,9 +1013,35 @@ export function rackWorkflowProblems(text: string): string[] {
 const CALLER_WITH_ROOTS = new Set(["inputs", "matrix", "true", "false", "null"]);
 export const RACK_WORKFLOW_REF = "Saturday-Drive/nf-workflows/.github/workflows/rack-unit.yml@main";
 /** Every rack workflow a caller may call, each at nf-workflows @main: the refs the runner group is restricted to. */
-export const RACK_WORKFLOW_REFS = [RACK_WORKFLOW_REF, "Saturday-Drive/nf-workflows/.github/workflows/rack-integration.yml@main"];
+export const RACK_WORKFLOW_REFS = [
+  RACK_WORKFLOW_REF,
+  "Saturday-Drive/nf-workflows/.github/workflows/rack-integration.yml@main",
+  "Saturday-Drive/nf-workflows/.github/workflows/rack-e2e.yml@main",
+];
+/** nf-workflows' hosted E2E workflow (ubuntu-latest-m): a job calling it is the hosted E2E lane, the required check. */
+const HOSTED_E2E = /^Saturday-Drive\/nf-workflows\/\.github\/workflows\/cypress\.yml@/;
+/** The most matrix rows a rack-e2e.yml call may ask for (each holds an 8 GB machine; rack-e2e.yml refuses more too). */
+export const MAX_E2E_ROWS = 10;
 
-/** Problems in a repo's workflow that calls rack-unit.yml or rack-integration.yml ([] = compliant). */
+/** Problems with a literal matrix: input of a rack-e2e.yml call ([] = fine; an expression is left to the rack job's own checks). */
+function e2eMatrixProblems(where: string, raw: string | null): string[] {
+  if (raw === null) return [`${where}: rack-e2e.yml needs a matrix: input`];
+  if (raw.includes("${{")) return [];
+  let rows: unknown;
+  try { rows = JSON.parse(raw); } catch { return [`${where}: matrix is not JSON`]; }
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > MAX_E2E_ROWS) return [`${where}: matrix must be a JSON array of 1-${MAX_E2E_ROWS} rows`];
+  const p: string[] = [];
+  rows.forEach((r: unknown, i) => {
+    if (typeof r !== "object" || r === null || Array.isArray(r)) { p.push(`${where}: row ${i + 1} is not an object`); return; }
+    const row = r as Record<string, unknown>;
+    if (!/^(current|latest|previous|minimum|\d+\.\d+(\.\d+)?|WordPress\/WordPress#\d+\.\d+(\.\d+)?)$/.test(String(row["wpVersion"] ?? ""))) p.push(`${where}: row ${i + 1} wpVersion ${JSON.stringify(row["wpVersion"])} is not current, latest, previous, minimum, x.y[.z] or WordPress/WordPress#x.y[.z]`);
+    if (!/^8(\.\d)?$/.test(String(row["php"] ?? ""))) p.push(`${where}: row ${i + 1} php ${JSON.stringify(row["php"])} is not 8.x`);
+    if (!/^twentytwenty(three|four|five)$/.test(String(row["theme"] ?? ""))) p.push(`${where}: row ${i + 1} theme ${JSON.stringify(row["theme"])} is not twentytwentythree, -four or -five`);
+  });
+  return p;
+}
+
+/** Problems in a repo's workflow that calls a rack workflow (rack-unit.yml, rack-integration.yml, rack-e2e.yml) ([] = compliant). */
 export function callerProblems(text: string): string[] {
   let doc: Yaml;
   try { doc = parseYaml(text); } catch (e) { return [`not parsed (refused): ${(e as Error).message}`]; }
@@ -763,8 +1053,9 @@ export function callerProblems(text: string): string[] {
   for (const [name, job] of entries(doc["jobs"])) {
     if (!isMap(job)) continue;
     const uses = str(job["uses"]);
-    if (uses !== null && /\/rack-(unit|integration)\.ya?ml@/i.test(uses)) {
+    if (uses !== null && /\/rack-(unit|integration|e2e)\.ya?ml@/i.test(uses)) {
       rackCalls++;
+      if (/\/rack-e2e\.ya?ml@/i.test(uses)) p.push(...e2eMatrixProblems(`jobs.${name}.with.matrix`, isMap(job["with"]) ? str(job["with"]["matrix"]) : null));
       if (!RACK_WORKFLOW_REFS.includes(uses)) p.push(`job ${name}: calls ${uses}; use exactly one of ${RACK_WORKFLOW_REFS.join(", ")} (the runner group's restricted refs)`);
       if (job["secrets"] !== undefined) p.push(`job ${name}: passes secrets to the rack workflow (secrets: ${String(str(job["secrets"]) ?? "…")}); pass none`);
       // with: values reach the rack job's env: only inputs/matrix expressions,
@@ -784,9 +1075,9 @@ export function callerProblems(text: string): string[] {
     } else if (uses === null) {
       const runsOn = list(job["runs-on"]).map(String);
       if (runsOn.length > 0 && runsOn.every((l) => /^(ubuntu|windows|macos)-[a-z0-9.-]+$/.test(l))) hosted++;
-    }
+    } else if (HOSTED_E2E.test(uses)) hosted++;
   }
-  if (rackCalls === 0) p.push("no job calls rack-unit.yml or rack-integration.yml");
+  if (rackCalls === 0) p.push("no job calls rack-unit.yml, rack-integration.yml or rack-e2e.yml");
   if (hosted === 0) p.push("no hosted-only job (the required check must never be one that can run on the rack)");
   return p;
 }

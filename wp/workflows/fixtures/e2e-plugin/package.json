@@ -1,0 +1,9 @@
+{
+  "name": "sdrr-e2e-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fixture for wp/workflows/test-rack-e2e-image.sh. Its one devDependency is the E2E toolkit as a private git dependency, as in Ninja Forms repos: rack-e2e.yml's JS step must drop it (the image has the snapshot) and then install the rest offline (there is nothing else).",
+  "devDependencies": {
+    "@ninja-forms/e2e-testing-toolkit": "github:Saturday-Drive/nf-e2e-testing-toolkit"
+  }
+}

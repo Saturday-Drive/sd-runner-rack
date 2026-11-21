@@ -1,0 +1,96 @@
+# Example: ninja-forms core's .github/workflows/e2e.yml with the advisory
+# rack E2E lane added (docs/WP-TESTING.md 2.1, 2.5). A TEMPLATE for review;
+# checked by
+#   node wp/workflows/check-rack-workflow.ts --caller wp/workflows/example-caller-e2e.yml
+#
+#   load-matrix + Cypress: required, exactly as core's e2e.yml has them today
+#           (develop, 2026-11-21): the hosted lane through nf-workflows'
+#           cypress.yml, with the App key and PAT it needs. Unchanged.
+#   rack-e2e: advisory. Calls nf-workflows' rack-e2e.yml (browser E2E on the
+#           img-wp-e2e flavor, 8 GB machines only). Rack only: when no
+#           img-wp-e2e runner is idle (and always until the wp-e2e flavor's
+#           digest is pinned) its jobs are skipped, not moved to hosted.
+#           NEVER a required status check, and never given `secrets:`.
+#
+# The matrix is a literal copy of the golden matrix's rows (nf-workflows
+# templates/golden/e2e-matrix.json 1.5.0: wpVersion, php, theme), not the
+# e2e-matrix action's output: that action is pinned @main, and the rack lane
+# only takes data a reviewer saw. When the golden matrix moves, this list
+# moves in a reviewed PR, after the image bakes the new versions.
+#
+# Before this lane can pass on core (wp/workflows/README.md "ninja-forms core:
+# what it needs"): yarn.lock in step with package.json (a frozen install),
+# and the specs' hard-coded `npx wp-env run cli` calls replaced with the
+# toolkit's precli.
+#
+# The rack call uses @main, not a SHA: the runner group is restricted to the
+# exact ref Saturday-Drive/nf-workflows/.github/workflows/rack-e2e.yml@refs/heads/main,
+# and nf-workflows' branch protection plus CODEOWNERS guard that branch.
+
+name: e2e
+
+on:
+  pull_request:
+    types: [ready_for_review]
+    branches:
+      - main
+      - master
+      - develop
+
+jobs:
+  load-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.matrix.outputs.include }}
+    steps:
+      - uses: Saturday-Drive/nf-workflows/actions/e2e-matrix@main
+        id: matrix
+
+  Cypress:
+    needs: load-matrix
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include: ${{ fromJSON(needs.load-matrix.outputs.include) }}
+    uses: Saturday-Drive/nf-workflows/.github/workflows/cypress.yml@main
+    with:
+      repository: ${{ github.repository }}
+      branch: ${{ github.ref}}
+      token: ${{ github.token }}
+      composer: true
+      yarnBuild: true
+      assets: 'webpack'
+      isCore: true
+      pluginSlug: ${{ github.event.repository.name }}
+      wpVersion: ${{ matrix.wpVersion }}
+      php: ${{ matrix.php }}
+      nodeJS: ${{ matrix.nodeJS }}
+      browser: ${{ matrix.browser}}
+      theme: ${{ matrix.theme }}
+    secrets:
+      PAT: ${{ secrets.PAT }}
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
+  rack-e2e:
+    name: rack E2E (advisory)
+    uses: Saturday-Drive/nf-workflows/.github/workflows/rack-e2e.yml@main
+    # A called workflow can only lower these, so grant what rack-e2e.yml's
+    # jobs ask for: id-token for its hosted pick job (to ask the broker),
+    # contents: read for the rack job. The rack job itself never gets id-token.
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      matrix: >-
+        [{"wpVersion":"current","php":"8.1","theme":"twentytwentyfive"},
+        {"wpVersion":"current","php":"8.4","theme":"twentytwentyfive"},
+        {"wpVersion":"WordPress/WordPress#6.9.7","php":"8.2","theme":"twentytwentythree"},
+        {"wpVersion":"WordPress/WordPress#7.0.4","php":"8.3","theme":"twentytwentyfour"},
+        {"wpVersion":"current","php":"8.5","theme":"twentytwentyfive"}]
+      plugin-slug: ninja-forms
+      composer: true
+      build-command: yarn build:all
+      # browser: electron (the default); spec: cypress/e2e/**/*.test.js (the default)
+      # secrets: never here

@@ -1,0 +1,65 @@
+The ninja-forms core change rack-e2e.yml needs (wp/workflows/README.md, "ninja-forms core:
+what it needs"). A HANDOVER, not applied from here: a PR in Saturday-Drive/ninja-forms, reviewed
+there. Against develop at 489174d14c5f (2026-11-20); checked with `patch -p1 --dry-run` on a
+copy of that tree. Each `npx wp-env run cli ` becomes the toolkit's precli, falling back to
+today's command, so hosted runs (wp-env) behave as before and the rack's `env -C <core> ` prefix
+runs wp-cli in the job's own site. The relative seed paths (wp-content/plugins/ninja-forms/...)
+stay: on the rack wp-cli runs from the WordPress root, as in wp-env's cli container.
+token-refresh.test.js has the same call but is describe.skip; left alone.
+
+--- a/cypress/e2e/util-ninja-forms.js
++++ b/cypress/e2e/util-ninja-forms.js
+@@ -497,7 +497,8 @@ export const removePayPalTestDoubles = () => {
+ 		'foreach ( array( "nf_paypal_fake_service", "nf_paypal_fake_capture", "nf_paypal_fake_ungranted", "nf_paypal_fake_orders", "nf_paypal_connect", "nf_paypal_first_payment_notice" ) as $o ) { delete_option( $o ); } ' +
+ 		'delete_transient( "nf_paypal_status_checked" ); delete_transient( "nf_paypal_attempt_checked" );';
+
+-	cy.exec( `npx wp-env run cli wp eval '${ script }'`, {
++	const precli = Cypress.env( 'precli' ) || 'npx wp-env run cli ';
++	cy.exec( `${ precli }wp eval '${ script }'`, {
+ 		failOnNonZeroExit: true,
+ 		timeout: 120000,
+ 	} );
+--- a/cypress/e2e/0115_7443-payments-subpage.test.js
++++ b/cypress/e2e/0115_7443-payments-subpage.test.js
+@@ -5,6 +5,7 @@ import { clearDebugLog, describeDebugLogAnalysis } from '../support/util-debug-log';
+ import { NON_BLOCKING_ISSUES } from './debug-log-config';
+
+ const pluginSlug = Cypress.env( 'pluginSlug' );
++const precli = Cypress.env( 'precli' ) || 'npx wp-env run cli ';
+
+ /**
+  * Tests for blocks
+@@ -24,17 +25,17 @@ describe( 'Check dasboard payments subpage', () => {
+ 		// over the dashboard, covering the Payments tab. Answer it here, as
+ 		// util-ai-form-builder.js does, rather than rely on an earlier spec.
+ 		cy.exec(
+-			'npx wp-env run cli wp option update ninja_forms_do_not_allow_tracking 1',
++			`${ precli }wp option update ninja_forms_do_not_allow_tracking 1`,
+ 			{ failOnNonZeroExit: true, timeout: 120000 }
+ 		);
+-		cy.exec( 'npx wp-env run cli wp option delete nf_paypal_connect', {
++		cy.exec( `${ precli }wp option delete nf_paypal_connect`, {
+ 			failOnNonZeroExit: false,
+ 			timeout: 120000,
+ 		} );
+ 		[ 'paypal-sandbox.php', 'paypal-fake-service.php' ].forEach(
+ 			( seed ) => {
+ 				cy.exec(
+-					`npx wp-env run cli wp eval-file wp-content/plugins/ninja-forms/cypress/seeds/${ seed }`,
++					`${ precli }wp eval-file wp-content/plugins/ninja-forms/cypress/seeds/${ seed }`,
+ 					{ failOnNonZeroExit: true, timeout: 120000 }
+ 				);
+ 			}
+--- a/cypress/e2e/0120_8087-paypal-connect-walkthrough.test.js
++++ b/cypress/e2e/0120_8087-paypal-connect-walkthrough.test.js
+@@ -65,8 +65,9 @@ import { clearDebugLog, describeDebugLogAnalysis } from '../support/util-debug-log';
+ import { NON_BLOCKING_ISSUES } from './debug-log-config';
+
+ const SEED = 'wp-content/plugins/ninja-forms/cypress/seeds/8087-paypal.php';
++const precli = Cypress.env( 'precli' ) || 'npx wp-env run cli ';
+ const wpCli = ( cmd ) =>
+-	cy.exec( `npx wp-env run cli wp ${ cmd }`, {
++	cy.exec( `${ precli }wp ${ cmd }`, {
+ 		failOnNonZeroExit: false,
+ 		timeout: 120000,
+ 	} );

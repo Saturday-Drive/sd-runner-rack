@@ -1,0 +1,379 @@
+# rack-e2e.yml: the rack lane for browser E2E (Cypress) on the wp-e2e image
+# flavor (docs/WP-TESTING.md 2.2, 2.5, rollout step 7).
+#
+# A TEMPLATE kept in sd-runner-rack for review, like rack-unit.yml and
+# rack-integration.yml. It goes live only when an engineer copies it to
+# Saturday-Drive/nf-workflows/.github/workflows/rack-e2e.yml and an org owner
+# adds that exact ref to the runner group (wp/workflows/README.md).
+# wp/workflows/check-rack-workflow.ts checks the rules below; it is a
+# guardrail for review, not the boundary (CODEOWNERS review on nf-workflows
+# and pick-runner's runtime secrets guard are). Run it on the copy:
+#   node wp/workflows/check-rack-workflow.ts path/to/rack-e2e.yml
+#
+# SECRET-FREE, unlike nf-workflows' cypress.yml (which puts licence keys, API
+# secrets, the App key and NPM_TOKEN in the job env, and so can never run on
+# the rack: THREAT-MODEL rule 3). The private things a hosted run fetches with
+# a token come from the image instead: the E2E toolkit and the test data are
+# reviewed snapshots baked into img-wp-e2e ($SDRR_WP_E2E_TOOLKIT,
+# $SDRR_WP_E2E_DATA), WordPress is baked (no wp-env, no Docker), and the
+# repo's own JS dependencies come only from the public npm registry. A spec
+# that needs a licence key or a SaaS secret stays on the hosted lane.
+#
+# NO HOSTED FALLBACK, on purpose (as rack-integration.yml). The rack job runs
+# only when pick-runner finds an idle img-wp-e2e rack runner (8 GB RAM class
+# machines only, docs/HARDWARE.md); otherwise it is SKIPPED, and the repo's
+# hosted cypress.yml lane, as today, stays the required check. Until the
+# wp-e2e flavor's digest is pinned (images/flavors.json, MANUAL-CHECKLIST
+# 6.3), no machine advertises img-wp-e2e, so every run skips here.
+#
+# The rules are rack-unit.yml's (WP-TESTING 2.2), each checked by the checker:
+#   - permissions: {} here; `contents: read` on the rack job; `id-token: write`
+#     only on the hosted pick job.
+#   - No secrets: nothing reads `secrets.*`, no credential input, no
+#     credential-named env, no NPM_TOKEN or npm.pkg.github.com, and the pick
+#     job fails the run unless the secrets context holds only github_token.
+#   - Events: same-repo pull_request and push only, and only when pick chose
+#     the rack.
+#   - Checkout keeps no credentials. GITHUB_TOKEN reaches Composer through
+#     COMPOSER_AUTH on the composer install step only (no scripts, no
+#     plugins); the E2E step unsets every credential-named variable before
+#     the site's server, wp-cli, the toolkit and Cypress start, and refuses a
+#     cypress.config.js holding a token value.
+#   - The input check, JS install and E2E step bodies are pinned in the
+#     checker (CHECK_BODY, JS_INSTALL_BODY, E2E_BODY), the input check comes
+#     before any use of an input as a path, and the artifact upload's `uses:`,
+#     `with:` and `if:` are pinned too (E2E_UPLOAD) with the upload last, so
+#     none of their checks can be dropped or reordered.
+#   - Every uses: pinned to a full commit SHA, only actions/checkout and
+#     actions/upload-artifact on the rack job, no `${{ }}` inside a run: body,
+#     no caches, no Codecov.
+#
+# Nothing here has run on GitHub or a rack runner yet (tested against fakes,
+# plus the step scripts run in the locally built wp-e2e image against a
+# fixture plugin: wp/workflows/README.md).
+
+name: rack-e2e
+
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        description: >-
+          The rows to run, as a JSON array of objects with wpVersion, php and theme, exactly as in nf-workflows'
+          templates/golden/e2e-matrix.json matrix.include (other keys are ignored), e.g.
+          '[{"wpVersion":"current","php":"8.1","theme":"twentytwentyfive"}]'. wpVersion is current, latest, previous,
+          minimum, x.y[.z] or WordPress/WordPress#x.y[.z] and must be baked into the image; php 8.0-8.5; theme
+          twentytwentythree, twentytwentyfour or twentytwentyfive. At most 10 rows. Anything else fails the job.
+        type: string
+        required: true
+      plugin-slug:
+        description: The plugin directory name the repo is installed as in the site, e.g. ninja-forms (a-z, 0-9, -).
+        type: string
+        required: true
+      working-directory:
+        description: The plugin's directory (package.json, cypress/), relative to the repo root (no .. and not absolute).
+        type: string
+        required: false
+        default: "."
+      spec:
+        description: Cypress --spec, relative to the working directory, e.g. cypress/e2e/**/*.test.js (A-Z a-z 0-9 . _ / * { } , - only).
+        type: string
+        required: false
+        default: "cypress/e2e/**/*.test.js"
+      browser:
+        description: >-
+          electron (Cypress's own, the default) or chrome-for-testing (the image's Chrome; Cypress finds nothing for chrome).
+          Chrome for Testing 158 with Cypress 14.5.4 stops at the second spec file of a run ("* is not a valid URL",
+          seen on the dev box 2026-11-21), so use it only with a spec that matches one file.
+        type: string
+        required: false
+        default: electron
+      max-parallel:
+        description: How many rows run at once (1-5; anything else means 3, as in the golden matrix). Each row holds an 8 GB machine.
+        type: number
+        required: false
+        default: 3
+      composer:
+        description: Run composer install --no-dev first (the plugin needs its vendor/ autoloader).
+        type: boolean
+        required: false
+        default: false
+      install-js:
+        description: Install the repo's JS dependencies from its lockfile (public npm registry only, no install scripts).
+        type: boolean
+        required: false
+        default: true
+      build-command:
+        description: Run with bash in the working directory after the JS install, e.g. "yarn build:all". Empty = no build.
+        type: string
+        required: false
+        default: ""
+      test-data:
+        description: >-
+          The baked test data collection to generate with the toolkit's data generator: auto (the slug without
+          ninja-forms-, else ninja-forms), none, or a collection name from the image's test data snapshot.
+        type: string
+        required: false
+        default: auto
+
+permissions: {}
+
+jobs:
+  # Hosted, a few seconds: refuses secrets, then asks the broker whether an
+  # idle img-wp-e2e rack runner exists. The fallback is never used for a job
+  # here (the rack job skips instead), but pick-runner needs one.
+  pick:
+    name: rack pick
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      source: ${{ steps.pick.outputs.source }}
+    steps:
+      - id: pick
+        uses: Saturday-Drive/sd-runner-rack/actions/pick-runner@84b6c8cbbb46142a1c7ee1ff69d1a29cbc034a7c # main 2026-11-20
+        with:
+          labels: '["self-hosted","sd-rack","linux","x64","img-wp-e2e"]'
+          fallback: '"ubuntu-latest"'
+          secrets-json: ${{ toJSON(secrets) }}
+
+  # The rack job only: one per matrix row.
+  e2e:
+    name: rack E2E (PHP ${{ matrix.php }}, WP ${{ matrix.wpVersion }}, ${{ matrix.theme }})
+    needs: pick
+    if: (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && needs.pick.outputs.source == 'rack'
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
+    permissions:
+      contents: read
+    timeout-minutes: 60 # fixed: a rack job holds a team machine (the checker allows 1-60)
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ (inputs.max-parallel >= 1 && inputs.max-parallel <= 5) && inputs.max-parallel || 3 }}
+      matrix:
+        include: ${{ fromJSON(inputs.matrix) }}
+    steps:
+      - name: Check out (no credentials kept)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Before anything uses them: every value this job turns into a path, a
+      # command word or a wp-e2e-setup argument, checked against what the
+      # image bakes. A wrong value is a workflow bug, so the job fails. Its
+      # outputs are the normalised PHP version and the artifact name.
+      - name: Check inputs
+        id: check
+        env:
+          WP_WANT: ${{ matrix.wpVersion }}
+          PHP_WANT: ${{ matrix.php }}
+          THEME: ${{ matrix.theme }}
+          JOB_TOTAL: ${{ strategy.job-total }}
+          PLUGIN_SLUG: ${{ inputs.plugin-slug }}
+          WORKDIR: ${{ inputs.working-directory }}
+          SPEC: ${{ inputs.spec }}
+          BROWSER: ${{ inputs.browser }}
+          TEST_DATA: ${{ inputs.test-data }}
+        run: |
+          [[ "$JOB_TOTAL" =~ ^[0-9]+$ ]] && [ "$JOB_TOTAL" -le 10 ] || { echo "::error::at most 10 matrix rows (got $JOB_TOTAL)"; exit 1; }
+          php="$PHP_WANT"
+          # fromJSON turns a JSON 8.0 into 8.
+          if [[ "$php" =~ ^[0-9]$ ]]; then php="$php.0"; fi
+          [[ "$php" =~ ^8\.[0-9]$ ]] || { echo "::error::bad PHP version '$PHP_WANT' (want 8.X)"; exit 1; }
+          [[ "$WP_WANT" =~ ^(current|latest|previous|minimum|[0-9]+\.[0-9]+(\.[0-9]+)?|WordPress/WordPress#[0-9]+\.[0-9]+(\.[0-9]+)?)$ ]] || { echo "::error::bad wpVersion '$WP_WANT' (want current, latest, previous, minimum, X.Y[.Z] or WordPress/WordPress#X.Y[.Z])"; exit 1; }
+          case "$THEME" in
+            twentytwentythree|twentytwentyfour|twentytwentyfive) ;;
+            *) echo "::error::theme '$THEME' is not one every baked WordPress bundles (twentytwentythree, twentytwentyfour, twentytwentyfive)"; exit 1 ;;
+          esac
+          [[ "$PLUGIN_SLUG" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || { echo "::error::plugin-slug '$PLUGIN_SLUG' must be a-z, 0-9 and -"; exit 1; }
+          case "$WORKDIR" in
+            /*|..|../*|*/..|*/../*) echo "::error::working-directory must be relative, without .."; exit 1 ;;
+          esac
+          [[ "$WORKDIR" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::working-directory has unexpected characters"; exit 1; }
+          [ -d "$WORKDIR" ] || { echo "::error::no directory $WORKDIR"; exit 1; }
+          case "$SPEC" in
+            /*|..|../*|*/..|*/../*) echo "::error::spec must be relative, without .."; exit 1 ;;
+          esac
+          [[ "$SPEC" =~ ^[A-Za-z0-9._/*{},-]+$ ]] || { echo "::error::spec has unexpected characters"; exit 1; }
+          [[ "$BROWSER" =~ ^(chrome-for-testing|electron)$ ]] || { echo "::error::browser must be chrome-for-testing or electron, got '$BROWSER'"; exit 1; }
+          [[ "$TEST_DATA" =~ ^(auto|none|[a-z0-9][a-z0-9-]{0,63})$ ]] || { echo "::error::test-data must be auto, none or a collection name"; exit 1; }
+          # What the image bakes: PHP, WordPress (no download fallback).
+          [ -r /opt/php/versions ] || { echo "::error::/opt/php/versions missing: not the wp-e2e flavor"; exit 1; }
+          grep -qxF "$php" /opt/php/versions || { echo "::error::PHP $php is not in this image: $(tr '\n' ' ' < /opt/php/versions)"; exit 1; }
+          [ -r /opt/wp/versions ] || { echo "::error::/opt/wp/versions missing: not the wp-e2e flavor"; exit 1; }
+          wp="${WP_WANT#WordPress/WordPress#}"
+          if [ "$wp" = current ]; then wp=latest; fi
+          awk -v w="$wp" '$1 == w || $2 == w { found = 1 } END { exit !found }' /opt/wp/versions || { echo "::error::WordPress $WP_WANT is not baked into this image (it has: $(awk '{printf "%s (%s) ", $2, $1}' /opt/wp/versions))"; exit 1; }
+          echo "php=$php" >> "$GITHUB_OUTPUT"
+          echo "artifact=cypress-php$php-wp${wp//[^A-Za-z0-9.-]/-}-$THEME-$BROWSER" >> "$GITHUB_OUTPUT"
+
+      # The wp-e2e flavor is built on php: every version under
+      # /opt/php/<ver>/bin. Composer and the build use the row's PHP.
+      - name: PHP from the image
+        env:
+          PHP_VERSION: ${{ steps.check.outputs.php }}
+        run: |
+          [ -x "/opt/php/$PHP_VERSION/bin/php" ] || { echo "::error::/opt/php/$PHP_VERSION/bin/php missing"; exit 1; }
+          echo "/opt/php/$PHP_VERSION/bin" >> "$GITHUB_PATH"
+
+      # The only step that sees a token: the job's own GITHUB_TOKEN
+      # (read-only, this repo, ends with the job), against GitHub's anonymous
+      # API rate limit from a home IP. --no-dev: the site needs the plugin's
+      # autoloader, not its test tools; --no-scripts --no-plugins: no repo or
+      # dependency code runs while the token is in the environment. No
+      # Composer cache in this lane.
+      - name: composer install (no dev)
+        if: inputs.composer
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
+        run: composer install --prefer-dist --no-dev --no-interaction --no-progress --no-scripts --no-plugins
+
+      # The repo's JS dependencies, from its lockfile, from the public npm
+      # registry only (through the rack's npm mirror, the image's settings),
+      # with no install scripts and no token. The E2E toolkit is a private git
+      # dependency in Ninja Forms repos: the image has the reviewed snapshot,
+      # so it is dropped from package.json first (as
+      # Saturday-Drive/action-nf-install-toolkit's removeOnly does for
+      # builds), and linked in from the image in the E2E step. Its yarn.lock
+      # entry stays (yarn never fetches an entry nothing asks for; editing
+      # the lock makes --frozen-lockfile refuse) and is the one entry the
+      # registry check skips. --frozen-lockfile: the lockfile is the pin, so
+      # a lock out of step with package.json fails rather than resolving
+      # anew. The body is pinned in the checker (JS_INSTALL_BODY).
+      - name: JS dependencies (public registry, no install scripts)
+        if: inputs.install-js
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          YARN_CACHE_FOLDER: /tmp/sdrr-yarn-cache
+          COREPACK_ENABLE_NETWORK: "0"
+        run: |
+          set -euo pipefail
+          [ -f package.json ] || { echo "::error::install-js is on, but there is no package.json"; exit 1; }
+          # yarn and npm read rc files from every parent too: check up to the workspace root.
+          d="$PWD"
+          while :; do
+            for f in .npmrc .yarnrc .yarnrc.yml; do
+              [ ! -e "$d/$f" ] || { echo "::error::$d/$f in the repo: the rack installs only from the public registry, with the image's settings"; exit 1; }
+            done
+            if [ "$d" = "${GITHUB_WORKSPACE:-$PWD}" ] || [ "$d" = / ]; then break; fi
+            d="$(dirname "$d")"
+          done
+          node -e 'const fs = require("fs"); const p = JSON.parse(fs.readFileSync("package.json", "utf8")); for (const k of ["dependencies", "devDependencies", "optionalDependencies"]) if (p[k]) delete p[k]["@ninja-forms/e2e-testing-toolkit"]; fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");'
+          if [ -f yarn.lock ]; then
+            if grep -q $'\r' yarn.lock; then echo "::error::yarn.lock has CR line endings: refusing to read it"; exit 1; fi
+            awk '/^[^ #]/ { n = split($0, h, ", "); t = 1; for (i = 1; i <= n; i++) if (h[i] !~ /^"?@ninja-forms\/e2e-testing-toolkit@/) t = 0 } /^$/ { t = 0 } !t && /^  resolved / && $2 !~ /^"https:\/\/registry\.(yarnpkg\.com|npmjs\.org)\// { print NR ": " $0; bad = 1 } END { exit bad }' yarn.lock || { echo "::error::yarn.lock resolves the packages above outside the public npm registry (the rack has no token for them)"; exit 1; }
+            yarn install --frozen-lockfile --ignore-scripts --non-interactive --no-progress
+          elif [ -f package-lock.json ]; then
+            node -e 'const l = JSON.parse(require("fs").readFileSync("package-lock.json", "utf8")); if (!(l.lockfileVersion >= 2)) { console.log("::error::package-lock.json lockfileVersion " + l.lockfileVersion + ": only version 2 or 3 is read"); process.exit(1); } const bad = Object.entries(l.packages || {}).filter(([, v]) => v.resolved && !/^https:\/\/registry\.npmjs\.org\//.test(v.resolved)); for (const [k, v] of bad) console.log(k + " " + v.resolved); process.exit(bad.length ? 1 : 0);' || { echo "::error::package-lock.json resolves the packages above outside the public npm registry (the rack has no token for them)"; exit 1; }
+            npm ci --ignore-scripts --no-audit --no-fund
+          else
+            echo "::error::no yarn.lock or package-lock.json: the rack installs JS dependencies only from a lockfile"; exit 1
+          fi
+
+      - name: Build
+        if: inputs.build-command != ''
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: bash -c "$BUILD_COMMAND"
+
+      # The site, the test data, the toolkit and Cypress in one shell, so the
+      # environment wp-e2e-setup exports (and the server it starts) is
+      # exactly what Cypress sees. wp-e2e-setup (images/wp-e2e/wp-e2e-setup)
+      # serves the baked WordPress on 127.0.0.1:8888 only, as the job user,
+      # from the job's SSD scratch; on failure its output ends with `false`,
+      # so the eval fails; the checks after it catch a setup that died
+      # without printing anything. Then: the checkout becomes the plugin, the
+      # baked test data is generated (no sync_config, no download), the
+      # toolkit's setup writes cypress.config.js for this external site with
+      # every token variable unset (the step refuses a config holding a
+      # GITHUB_TOKEN value), the toolkit's packages are linked into
+      # node_modules where the repo has none of its own (cypress-plugin-tab,
+      # the support files' imports), and the baked Cypress runs. The wp-cli
+      # prefix is `env -C <core> `: wp-cli runs directly, from the WordPress
+      # root, so a spec's wp-env style relative path (wp-content/plugins/...)
+      # resolves as it does in wp-env's cli container. The body is pinned in
+      # the checker (E2E_BODY).
+      - name: WordPress (baked), test data and Cypress
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          WP_WANT: ${{ matrix.wpVersion }}
+          PHP_VERSION: ${{ steps.check.outputs.php }}
+          THEME: ${{ matrix.theme }}
+          PLUGIN_SLUG: ${{ inputs.plugin-slug }}
+          SPEC: ${{ inputs.spec }}
+          BROWSER: ${{ inputs.browser }}
+          TEST_DATA: ${{ inputs.test-data }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          command -v wp-e2e-setup >/dev/null || { echo "::error::wp-e2e-setup missing: not the wp-e2e flavor"; exit 1; }
+          [ -x "${SDRR_WP_E2E_TOOLKIT:-/nonexistent}/node_modules/.bin/cypress" ] || { echo "::error::no E2E toolkit with Cypress in the image: not the wp-e2e flavor"; exit 1; }
+          [ -d "${SDRR_WP_E2E_DATA:-/nonexistent}" ] || { echo "::error::no E2E test data in the image: not the wp-e2e flavor"; exit 1; }
+          # Nothing named like a credential (the checker's CRED_NAME words, in
+          # any case, so the job token's and CYPRESS_licenseKey too) reaches
+          # the site's PHP server, wp-cli, the toolkit or Cypress: unset
+          # before anything starts.
+          for v in $(compgen -e); do
+            if [[ "${v,,}" =~ token|secret|passw|key|auth|credential|(^|_)pat(_|$) ]]; then unset "$v"; fi
+          done
+          # Only what wp-e2e-setup exports may pass the checks below.
+          unset WP_CORE_DIR SDRR_WP_DB_SOCKET WP_VERSION SDRR_WP_E2E_URL SDRR_WP_PLUGINS_DIR WP_CLI_CONFIG_PATH SDRR_WP_CLI_PREFIX
+          eval "$(wp-e2e-setup "$WP_WANT" "$PHP_VERSION" --theme "$THEME")"
+          [ -n "${WP_VERSION:-}" ] || { echo "::error::no WP_VERSION exported: the WordPress setup failed"; exit 1; }
+          [ "${SDRR_WP_E2E_URL:-}" = "http://127.0.0.1:8888" ] || { echo "::error::the site is not at http://127.0.0.1:8888 (got '${SDRR_WP_E2E_URL:-}')"; exit 1; }
+          [ -f "${WP_CORE_DIR:-/nonexistent}/wp-config.php" ] || { echo "::error::WP_CORE_DIR has no wp-config.php"; exit 1; }
+          [ -d "${SDRR_WP_PLUGINS_DIR:-/nonexistent}" ] || { echo "::error::no plugins directory at '${SDRR_WP_PLUGINS_DIR:-}'"; exit 1; }
+          [ -f "${WP_CLI_CONFIG_PATH:-/nonexistent}" ] || { echo "::error::no wp-cli.yml at '${WP_CLI_CONFIG_PATH:-}'"; exit 1; }
+          echo "WordPress $WP_VERSION (asked for $WP_WANT) on PHP $PHP_VERSION at $SDRR_WP_E2E_URL"
+          # The checkout is the plugin under test.
+          [ ! -e "$SDRR_WP_PLUGINS_DIR$PLUGIN_SLUG" ] || { echo "::error::the site already has a plugin named $PLUGIN_SLUG"; exit 1; }
+          ln -s "$PWD" "$SDRR_WP_PLUGINS_DIR$PLUGIN_SLUG"
+          wp plugin activate "$PLUGIN_SLUG"
+          # The baked test data, generated by the toolkit's data generator.
+          collection="$TEST_DATA"
+          if [ "$collection" = auto ]; then
+            collection="${PLUGIN_SLUG#ninja-forms-}"
+            [ -d "$SDRR_WP_E2E_DATA/$collection" ] || collection=ninja-forms
+          fi
+          if [ "$collection" != none ]; then
+            [ -d "$SDRR_WP_E2E_DATA/$collection" ] || { echo "::error::no test data collection '$collection' in the image"; exit 1; }
+            mkdir -p "${SDRR_WP_PLUGINS_DIR}nf-e2e-data-generator/src/Config"
+            cp "$SDRR_WP_E2E_TOOLKIT/templates/nf-e2e-data-generator.php" "${SDRR_WP_PLUGINS_DIR}nf-e2e-data-generator/"
+            cp -R "$SDRR_WP_E2E_DATA/." "${SDRR_WP_PLUGINS_DIR}nf-e2e-data-generator/src/Config/"
+            wp plugin activate nf-e2e-data-generator
+            wp nf-e2e generate "$collection"
+          fi
+          wp rewrite flush
+          node "$SDRR_WP_E2E_TOOLKIT/bin/cli.js" setup --non-interactive --skip-wp-env --external-url "$SDRR_WP_E2E_URL" --wp-user admin --wp-password password --wp-cli-prefix "env -C $WP_CORE_DIR " --plugins-path "$SDRR_WP_PLUGINS_DIR"
+          if grep -niE "token[^:]*: *[\`'\"][^\`'\"]" cypress.config.js | cut -d: -f1; then echo "::error::cypress.config.js holds a token value (on the lines above): refusing to run"; exit 1; fi
+          grep -qF "baseUrl: '$SDRR_WP_E2E_URL'" cypress.config.js || { echo "::error::cypress.config.js does not point at $SDRR_WP_E2E_URL"; exit 1; }
+          grep -qF "precli: 'env -C $WP_CORE_DIR '" cypress.config.js || { echo "::error::cypress.config.js does not run wp-cli in the job's site"; exit 1; }
+          # The toolkit's packages, where the repo has none of its own.
+          mkdir -p node_modules
+          for p in "$SDRR_WP_E2E_TOOLKIT"/node_modules/* "$SDRR_WP_E2E_TOOLKIT"/node_modules/@*/*; do
+            n="${p#"$SDRR_WP_E2E_TOOLKIT/node_modules/"}"
+            if [ ! -e "node_modules/$n" ]; then mkdir -p "node_modules/$(dirname "$n")"; ln -s "$p" "node_modules/$n"; fi
+          done
+          [ "$(node -p 'require("cypress/package.json").version')" = "$(node -p 'require(process.env.SDRR_WP_E2E_TOOLKIT + "/node_modules/cypress/package.json").version')" ] || { echo "::error::the repo's own cypress package is not the image's version (the baked binary is the only one)"; exit 1; }
+          CYPRESS_pluginSlug="$PLUGIN_SLUG" "$SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress" run --browser "$BROWSER" --spec "$SPEC" --config video=false,screenshotOnRunFailure=true
+
+      # Screenshots of failed tests and the site's logs, also when the tests
+      # failed (but not when the inputs were refused: then the paths below
+      # weren't checked). Nothing in them is secret: the rack job has none,
+      # and the step above refused a token in cypress.config.js.
+      - name: Upload Cypress screenshots and the site's logs
+        if: always() && steps.check.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.check.outputs.artifact }}
+          path: |
+            ${{ inputs.working-directory }}/cypress/screenshots
+            ${{ inputs.working-directory }}/cypress/videos
+            /tmp/sdrr-wp/server.log
+            /tmp/sdrr-wp/core/wp-content/debug.log
+          if-no-files-found: ignore
+          retention-days: 7
