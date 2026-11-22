@@ -29,6 +29,25 @@ test("a job container's args pass the checker", () => {
   assert.equal(scratchFor("sdrr-job-0-abc123", "/var/lib/sdrr/scratch/"), "/var/lib/sdrr/scratch/0-abc123");
 });
 
+test("#48 review: no core dumps — exactly --ulimit core=0, once (negative cases)", () => {
+  const good = jobContainerArgs(SPEC);
+  const i = good.indexOf("--ulimit");
+  assert.ok(i > 0 && good[i + 1] === "core=0", good.join(" "));
+  assert.deepEqual(containerArgsProblems(good, OPTS), []);
+  const at = (v: string) => good.map((a, j) => (j === i + 1 ? v : a));
+  const cases: Array<[string, string[], RegExp]> = [
+    ["missing", [...good.slice(0, i), ...good.slice(i + 2)], /missing --ulimit/],
+    ["core unlimited", at("core=-1"), /ulimit \(exactly core=0/],
+    ["core big", at("core=1000000"), /ulimit \(exactly core=0/],
+    ["another ulimit instead", at("nofile=1048576:1048576"), /ulimit \(exactly core=0/],
+    ["twice", beforeImage(good, "--ulimit", "nofile=1024"), /--ulimit given 2 times/],
+  ];
+  for (const [what, args, want] of cases) {
+    const p = containerArgsProblems(args, OPTS);
+    assert.ok(p.some((x) => want.test(x)), `${what}: ${JSON.stringify(p)}`);
+  }
+});
+
 test("#40: the runner config mount is exactly this job's own scratch cfg, read-write, once (negative cases)", () => {
   const good = jobContainerArgs(SPEC);
   const cfg = "/var/lib/sdrr/scratch/0-abc123/cfg:/home/runner/_cfg";

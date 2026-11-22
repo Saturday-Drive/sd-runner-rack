@@ -177,6 +177,11 @@ export function jobContainerArgs(s: JobContainerSpec): string[] {
     "--pids-limit", String(s.pidsLimit), "--memory", s.memory, "--memory-swap", s.memory, "--cpus", s.cpus,
     "--user", s.user ?? RUNNER_USER,
     "--log-driver", "none",
+    // No core dumps: a crashing job process (a browser renderer, say) would
+    // otherwise write hundreds of MB into scratch, and under plain runc a host
+    // core_pattern pipe handler runs as host root on the crash. Rack runtimes
+    // never use plain runc; this is defence in depth (#48 review).
+    "--ulimit", "core=0",
   ];
   for (const [sub, dst] of SCRATCH_MOUNTS) args.push("-v", `${posix.join(scratch, sub)}:${dst}`);
   if (s.probeDir) args.push("-v", `${s.probeDir}:${PROBE_MOUNT}:ro`);
@@ -195,7 +200,7 @@ const ALLOWED_FLAGS: ReadonlyMap<string, boolean> = new Map([
   ["-d", false], ["--rm", false], ["--read-only", false],
   ["--name", true], ["--runtime", true], ["--network", true], ["--hostname", true], ["--dns", true], ["--dns-search", true],
   ["--cap-drop", true], ["--security-opt", true], ["--ipc", true], ["--cgroupns", true], ["--pids-limit", true],
-  ["--memory", true], ["--memory-swap", true], ["--cpus", true], ["--user", true], ["--log-driver", true],
+  ["--memory", true], ["--memory-swap", true], ["--cpus", true], ["--user", true], ["--log-driver", true], ["--ulimit", true],
   ["-v", true], ["-e", true],
 ]);
 /** Flags that may appear more than once. Every other allowed flag must appear EXACTLY once. */
@@ -278,6 +283,7 @@ export function containerArgsProblems(args: readonly string[], opts: { scratchRo
   one("--cpus", "cpus", (v) => CPUS_RE.test(v));
   one("--user", "user", (v) => /^(\d+):(\d+)$/.test(v) && Number(v.split(":")[0]) > 60000 && Number(v.split(":")[1]) > 60000);
   one("--log-driver", "log-driver", (v) => v === "none");
+  one("--ulimit", "ulimit (exactly core=0: no core dumps)", (v) => v === "core=0");
 
   // Mounts: EXACTLY this job's own scratch subdirectories (rw), plus the probe (ro) when expected.
   const want = new Set<string>();
