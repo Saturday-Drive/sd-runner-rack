@@ -27,6 +27,18 @@ export interface FakeUser { login: string; member: boolean; admin: boolean; invi
 
 export const INSTALLATION_TOKEN = "fake-installation-token-1";
 
+/**
+ * What generate-jitconfig returns: shaped like GitHub's (#40: base64 JSON of
+ * the runner's three config files, each base64 of a JSON object), with fake
+ * values, so the agent's strict decoder accepts it end to end.
+ */
+const b64 = (s: string) => btoa(s);
+export const FAKE_JIT_CONFIG = b64(JSON.stringify({
+  ".runner": b64(JSON.stringify({ agentId: 1, agentName: "fake", poolId: 1, serverUrl: "https://example.invalid/", workFolder: "_work" })),
+  ".credentials": b64(JSON.stringify({ scheme: "OAuth", data: { clientId: "fake-client" } })),
+  ".credentials_rsaparams": b64(JSON.stringify({ d: "fake-jit-rsa-marker", modulus: "AQAB" })),
+}));
+
 export class FakeGitHub {
   readonly violations: string[] = [];
   readonly calls: string[] = [];
@@ -205,7 +217,7 @@ export class FakeGitHub {
       if (b.runner_group_id !== this.group.id) return this.violation(`JIT into group ${b.runner_group_id}`);
       if ([...this.runners.values()].some((r) => r.name === b.name)) return j(409, { message: "Already exists" });
       const r = this.addRunner({ name: b.name, status: "offline", busy: false, labels: b.labels });
-      return j(201, { runner: wire(r), encoded_jit_config: "ZmFrZS1qaXQtY29uZmln" });
+      return j(201, { runner: wire(r), encoded_jit_config: FAKE_JIT_CONFIG });
     }
     if (path === "/orgs/Saturday-Drive/actions/runners" && method === "GET") {
       const page = Number(url.searchParams.get("page") ?? "1");

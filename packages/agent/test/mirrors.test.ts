@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PATHS } from "@sdrr/shared";
 import { containerArgsProblems, jobContainerArgs, registryEnvProblem } from "@sdrr/isolation";
-import { AGENT_ENFORCED_QUOTAS, DEFAULT_NETWORK, JOB_ENV, mirrorCatalog, mirrorRunArgs, notRunnable, purgePlan, renderConfig, volumeName, type MirrorSpec } from "@sdrr/mirrors";
+import { AGENT_ENFORCED_QUOTAS, DEFAULT_NETWORK, JOB_ENV, mirrorArgsProblems, mirrorCatalog, mirrorRunArgs, notRunnable, purgePlan, renderConfig, volumeName, type MirrorSpec } from "@sdrr/mirrors";
 import { Agent, type AgentDeps } from "../src/agent.ts";
 import { Docker } from "../src/docker.ts";
 import { ENFORCED_BY_AGENT, MirrorManager, MirrorsBusy, QUOTA_POLL_MS, SMALL_TIER_MIRRORS, checkQuota, measureVolume, mirrorOptions, mirrorSpecHash, realMirrorFiles, startMirror, type MirrorDeps, type MirrorFiles } from "../src/mirrors.ts";
@@ -311,7 +311,7 @@ test("job env: a mirror that's up keeps the baked mirror URL; one that isn't, or
   }
   const args = jobContainerArgs({
     name: "sdrr-job-0-abc123", runtime: "gvisor", image: `ghcr.io/saturday-drive/sdrr-base@sha256:${"a".repeat(64)}`, scratchRoot: "/var/lib/sdrr/scratch",
-    memory: "4g", cpus: "2", pidsLimit: 4096, dnsIp: "10.214.0.53", passEnv: ["SDRR_JIT_CONFIG"], registryEnv: all, cmd: ["true"],
+    memory: "4g", cpus: "2", pidsLimit: 4096, dnsIp: "10.214.0.53", registryEnv: all, cmd: ["true"],
   });
   assert.deepEqual(containerArgsProblems(args, { scratchRoot: "/var/lib/sdrr/scratch", dnsIp: "10.214.0.53" }), []);
 });
@@ -459,6 +459,24 @@ test("ensure on a fresh machine: writes each runnable mirror's config, then star
     assert.deepEqual(run.filter((x, i) => !(x === "--label" || run[i - 1] === "--label")), mirrorRunArgs(m, OPTS(m)), `${name}: the hardened args, unchanged`);
   }
   assert.ok(mirrorCatalog().filter((m) => !names.includes(m.name)).every((m) => !files.store.has(confPath(m.name))), "nothing written for mirrors that may not run");
+});
+
+test("#45 follow-up: startMirror checks the FINAL run list (with the spec label) and refuses it when the checker does (negative case)", async () => {
+  const { d, exec } = fakeEngine();
+  const seen: string[][] = [];
+  // The real checker passes the final list, label included...
+  const real: typeof mirrorArgsProblems = (args, m, o) => { seen.push([...args]); return mirrorArgsProblems(args, m, o); };
+  assert.equal(await startMirror({ ...d, argsProblems: real }, specOf("dns"), OPTS(specOf("dns")), mirrorCatalog(), "now"), null);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]![2], "--label");
+  assert.match(seen[0]![3]!, /^sdrr\.spec=[0-9a-f]{64}$/);
+  assert.deepEqual(runOf(exec.calls, "dns"), seen[0], "what ran is exactly what was checked");
+  // ...and a refusal there starts nothing (not even the rm of the old container).
+  const { d: d2, exec: exec2 } = fakeEngine();
+  const why = await startMirror({ ...d2, argsProblems: () => ["--privileged is not allowed"] }, specOf("dns"), OPTS(specOf("dns")), mirrorCatalog(), "now");
+  assert.match(why ?? "", /refused to start it: weaker container args: --privileged is not allowed/);
+  assert.equal(runCalls(exec2.calls).length, 0);
+  assert.ok(!dockerCalls(exec2.calls).some((a) => a[0] === "rm"));
 });
 
 test("a running mirror is kept only on its exact spec: an image pin bump, a hardening change or a new config recreates it (volume kept)", async () => {

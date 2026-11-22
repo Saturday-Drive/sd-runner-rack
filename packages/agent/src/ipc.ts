@@ -31,15 +31,16 @@ import { chmodSync, chownSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
 import {
-  IPC_MAX_LINE, fromBase64Url, ipcChallengeText, ipcLine, looksLikeSecret, parseNetMessage, parseRootMessage, toBase64Url, utf8,
+  BAD_JIT_CONFIG, IPC_MAX_LINE, JitConfigError, fromBase64Url, ipcChallengeText, ipcLine, looksLikeSecret, parseNetMessage, parseRootMessage, runnerJitOf, toBase64Url, utf8,
   type AgentStatus, type HeartbeatRequest, type HeartbeatResponse, type IpcError, type JitResponse, type LogsRequest, type NetMessage,
-  type RootMessage,
+  type RootMessage, type RunnerJit,
 } from "@sdrr/shared";
 import { printable } from "@sdrr/isolation";
 import { BrokerError } from "./broker.ts";
 
 /** How long the peer has to answer the challenge. */
 export const HELLO_TIMEOUT_MS = 5_000;
+
 /** How long root waits for one answer (a /jit can wait on GitHub). */
 export const REQUEST_TIMEOUT_MS = 90_000;
 /** How many timed-out request ids root remembers, so their late answers are discarded instead of dropping the link (#40 B5). */
@@ -240,13 +241,15 @@ export class NetLink {
 
   /** A net-side error as the agent's broker error (same code/status), or a plain error when the broker never answered. */
   private static fail(e: IpcError): never {
+    // The net side refused the JIT config: a fault (unhealthy), not "unreachable".
+    if (e.code === BAD_JIT_CONFIG) throw new JitConfigError(e.message);
     if (e.status === null) throw new Error(e.message);
     const be = new BrokerError(e.status, e.code, "");
     be.message = e.message;
     throw be;
   }
 
-  async jit(slot: number): Promise<JitResponse> {
+  async jit(slot: number): Promise<RunnerJit> {
     const m = await this.request((id) => ({ v: 1, type: "request", id, op: "jit", slot }), "jit");
     if (m.type === "response" && m.ok && m.op === "jit") return m.jit;
     return m.type === "response" && !m.ok ? NetLink.fail(m.error) : NetLink.fail({ code: "bad_response", status: null, message: "unexpected answer" });
@@ -288,6 +291,8 @@ export interface NetSideDeps {
 
 /** A thrown error as an IPC error: the broker's code and status when it answered, else a client-side code and no status. */
 export function ipcErrorOf(e: unknown): IpcError {
+  // A JIT config the net side refused (decodeJitConfig: names and counts only, never content).
+  if (e instanceof JitConfigError) return { code: BAD_JIT_CONFIG, status: null, message: safeIpcMessage(e.message) };
   if (e instanceof BrokerError) return { code: /^[a-z_]{1,40}$/.test(e.code) ? e.code : "http_error", status: e.status >= 100 && e.status <= 599 ? e.status : null, message: safeIpcMessage(e.message) };
   return { code: "unreachable", status: null, message: safeIpcMessage(String((e as Error)?.message ?? e)) };
 }
@@ -330,7 +335,10 @@ async function sign(privateKey: string, text: string): Promise<string> {
 async function handle(d: NetSideDeps, m: Extract<RootMessage, { type: "request" }>): Promise<NetMessage> {
   try {
     switch (m.op) {
-      case "jit": return { v: 1, type: "response", id: m.id, ok: true, op: "jit", jit: await d.broker.jit(m.slot) };
+      // The net side decodes and checks the JIT config (runnerJitOf ->
+      // decodeJitConfig); root gets only the three files as opaque blobs. A
+      // config it refuses is answered bad_jit_config: nothing of it is sent.
+      case "jit": return { v: 1, type: "response", id: m.id, ok: true, op: "jit", jit: runnerJitOf(await d.broker.jit(m.slot)) };
       case "heartbeat": return { v: 1, type: "response", id: m.id, ok: true, op: "heartbeat", heartbeat: await d.broker.heartbeat(m.body) };
       case "logs": await d.broker.logs(d.readEntry(m.entry)); return { v: 1, type: "response", id: m.id, ok: true, op: "logs" };
       case "status": d.writeStatus(m.body); return { v: 1, type: "response", id: m.id, ok: true, op: "status" };

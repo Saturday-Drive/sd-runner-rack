@@ -17,7 +17,10 @@ on:
     # wp/e2e/toolkit and wp/e2e/data are build inputs of the wp-e2e flavor.
     # The wp/workflows files are what test-wp-e2e runs rack-e2e.yml's steps
     # with (pull requests only: they aren't build inputs, so no publish).
-    paths: ["images/**", "packages/mirrors/**", ".github/workflows/images.yml", "wp/workflows/rack-e2e.yml", "wp/workflows/rack-e2e-steps.ts", "wp/workflows/check-rack-workflow.ts", "wp/workflows/test-rack-e2e-image.sh", "wp/workflows/fixtures/**", "wp/e2e/toolkit/**", "wp/e2e/data/**"]
+    # The image tests run the REAL job container args (images/job-run-args.ts:
+    # packages/isolation, the agent's scratch writer, the shared decoder), so
+    # a change there re-runs them too.
+    paths: ["images/**", "packages/mirrors/**", "packages/isolation/**", "packages/shared/**", "packages/agent/**", ".github/workflows/images.yml", "wp/workflows/rack-e2e.yml", "wp/workflows/rack-e2e-steps.ts", "wp/workflows/check-rack-workflow.ts", "wp/workflows/test-rack-e2e-image.sh", "wp/workflows/fixtures/**", "wp/e2e/toolkit/**", "wp/e2e/data/**"]
   push:
     branches: [main]
     # The pin files are excluded (a later "!" pattern wins over an earlier
@@ -75,6 +78,13 @@ jobs:
           bash images/test-wp-e2e-setup.sh
           bash images/test-plugin-pins.sh
 
+      # images/job-run-args.ts (the real job container args for the runtime
+      # tests) runs the workspace code, so the workspaces come first.
+      - name: Workspaces, and the job args helper's own test
+        run: |
+          npm ci --ignore-scripts
+          bash images/test-job-run-args.sh
+
       - name: Build the flavors (verifies every download during the build)
         run: |
           for t in base node php; do
@@ -97,9 +107,7 @@ jobs:
           docker pull epicwink/proxpi@sha256:c1c21a5dba50385918116bea30a96fd7227193deef85fdde2d015897dcf4eb5c
 
       - name: Mirror tests, including real containers on an internal network
-        run: |
-          npm ci --ignore-scripts
-          npm test -w @sdrr/mirrors
+        run: npm test -w @sdrr/mirrors
 
   # The wp flavor in its own job, so a wp failure (a codeload tarball whose
   # bytes changed, a smoke-test download) can't hold back the security
@@ -114,6 +122,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Node 22.18+ and the workspaces for images/job-run-args.ts (the runtime test's real job args).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+      - run: npm ci --ignore-scripts
 
       - name: Build the wp flavor (verifies every download, WordPress included)
         run: |
@@ -147,6 +161,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Node 22.18+ for images/job-run-args.ts (the runtime tests' real job
+      # args) and for rack-e2e-steps.ts (TypeScript), and the workspaces.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+      - run: npm ci --ignore-scripts
+
       # The reviewed snapshots go in as named build contexts (images/flavors.Dockerfile, wp-e2e-toolkit).
       - name: Build the wp-e2e flavor (verifies every download, Cypress and Chrome included)
         run: |
@@ -172,9 +193,6 @@ jobs:
       # TypeScript) inside the image as a job, against a fixture plugin,
       # offline: the JS install, wp-e2e-setup, the toolkit's setup and real
       # Cypress runs, the refusals, and a failing spec failing the job.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22.23.5
       - name: The rack E2E lane's steps in the image (wp/workflows/rack-e2e.yml)
         run: bash wp/workflows/test-rack-e2e-image.sh sdrr-flavor/wp-e2e:dev
 

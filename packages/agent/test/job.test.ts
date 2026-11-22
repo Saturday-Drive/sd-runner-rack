@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { BROKER_ERROR_CODES, ERROR_HTTP_STATUS, isRetryableBrokerError, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "@sdrr/shared";
+import { BROKER_ERROR_CODES, ERROR_HTTP_STATUS, isRetryableBrokerError, type HeartbeatRequest, type HeartbeatResponse, type RunnerJit, runnerJitOf } from "@sdrr/shared";
 import {
   Agent, BACKOFF_MIN_MS, PAUSED_POLL_MS, REFUSED_POLL_MS, REFUSED_RETRY_MS, SLOT_OUT_OF_RANGE, WAITING_POLL_MS, afterOutcome, brokerErrorAction, jittered, type AgentDeps,
 } from "../src/agent.ts";
@@ -25,10 +25,10 @@ import { BASE_IMAGE, DOCKER_FORWARD_DROP, MIRROR_IMAGES, NODE_IMAGE, RACK_NETWOR
 import { decideForwardDrop } from "../src/forward.ts";
 import { readFileSync } from "node:fs";
 import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
-import { TEST_VERSIONS, dockerCalls, fakeExec, manifestWith, quietLog, withTmp } from "./helpers.ts";
+import { TEST_VERSIONS, dockerCalls, fakeExec, fakeJitConfig, manifestWith, quietLog, withTmp } from "./helpers.ts";
 
 const GIB = 2 ** 30;
-const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-7", labels: ["self-hosted", "sd-rack", "linux", "x64"], encoded_jit_config: "eyJqaXQiOjF9", expires_at: "2026-11-19T12:00:00Z" };
+const JIT: RunnerJit = runnerJitOf({ runner_name: "sdrr-abcdefghij-0-7", labels: ["self-hosted", "sd-rack", "linux", "x64"], encoded_jit_config: fakeJitConfig(), expires_at: "2026-11-19T12:00:00Z" });
 
 const CONFIG: JobConfig = {
   runtime: "gvisor", runnerDeadline: null, probeNode: "/usr/local/bin/node", dnsIp: "10.214.0.53",
@@ -55,7 +55,7 @@ async function scratchLeft(root: string): Promise<string[]> {
 }
 
 /** Wire a job environment on a temp dir. */
-async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { jit?: (slot: number) => Promise<JitResponse>; free?: () => number } = {}) {
+async function setup(dir: string, k: HostKnobs = {}, over: Partial<JobDeps> & { jit?: (slot: number) => Promise<RunnerJit>; free?: () => number } = {}) {
   const host = fakeHost(k);
   const docker = new Docker(host.exec);
   const log = quietLog();
@@ -93,7 +93,13 @@ test("happy path: rules + self-test pass, one JIT, hardened container, diag spoo
   assert.deepEqual(jitCalls, [0]);
   const job = [...host.containers].find(([n]) => !n.startsWith("sdrr-job-st-"))!;
   assert.deepEqual(containerArgsProblems(job[1], { scratchRoot: join(dir, "scratch"), dnsIp: CONFIG.dnsIp }), []);
-  assert.ok(job[1].includes(BASE_IMAGE) && job[1].includes("SDRR_JIT_CONFIG"));
+  assert.ok(job[1].includes(BASE_IMAGE));
+  // #40: the runner found its three config files in _cfg (0600), and its command is the listener, no --jitconfig.
+  const cfg = host.runnerConfigs.get(job[0])!;
+  assert.deepEqual(Object.keys(cfg).sort(), [".credentials", ".credentials_rsaparams", ".runner"]);
+  for (const [f, { mode }] of Object.entries(cfg)) assert.equal(mode, 0o600, f);
+  assert.match(cfg[".credentials_rsaparams"]!.text, /fake-rsa-private-part/);
+  assert.deepEqual(job[1].slice(job[1].indexOf(BASE_IMAGE) + 1), ["/home/runner/bin/Runner.Listener", "run"]);
   // The self-test ran BEFORE the job, in its own container, with the probe mounted read-only.
   const names = [...host.containers.keys()];
   assert.ok(names[0]!.startsWith("sdrr-job-st-") && names[1] === job[0]);
@@ -233,22 +239,74 @@ test("a docker run that fails half-way still removes the container name and the 
   assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
 }));
 
-test("B1: the JIT config is never in any argv; it reaches only the docker CLI child's environment", () => withTmp(async (dir) => {
-  const secret = "eyJqaXQiOiJzZWNyZXQtdmFsdWUtMTIzNDU2In0";
-  const { d, host } = await setup(dir, {}, { jit: async () => ({ ...JIT, encoded_jit_config: secret }) });
+test("#40: the JIT config is in no argv and no environment; the runner gets it only as its three files in _cfg", () => withTmp(async (dir) => {
+  const marker = "rsa-secret-marker-0123456789";
+  const secret = fakeJitConfig(marker);
+  const rj = runnerJitOf({ runner_name: JIT.runner_name, labels: JIT.labels, expires_at: JIT.expires_at, encoded_jit_config: secret });
+  const { d, host } = await setup(dir, {}, { jit: async () => rj });
   assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");
-  // No argument of ANY command the agent ran contains the value (or a recognisable part of it).
+  // No argument or env value of ANY command the agent ran contains the config, a recognisable part of it, or a file from it.
   for (const c of host.exec.calls) {
-    for (const a of [c.cmd, ...c.args]) assert.ok(!a.includes(secret) && !a.includes(secret.slice(5, 25)), `${c.cmd} argv leaks it: ${a}`);
+    for (const a of [c.cmd, ...c.args, ...Object.values(c.opts?.env ?? {}).map(String)]) {
+      assert.ok(!a.includes(secret.slice(10, 40)) && !a.includes(marker), `${c.cmd} leaks it: ${a.slice(0, 80)}`);
+    }
+    assert.ok(!Object.keys(c.opts?.env ?? {}).includes("SDRR_JIT_CONFIG"), `${c.cmd} gets SDRR_JIT_CONFIG`);
   }
-  // The job's docker run names it with a bare -e, and the value is in that child's env only.
-  const run = host.exec.calls.find((c) => c.cmd === "docker" && c.args[2] === "run" && !c.args.includes("sdrr-job-st-id1x"))!;
-  assert.equal(run.args[run.args.indexOf("SDRR_JIT_CONFIG") - 1], "-e");
-  assert.equal(run.opts?.env?.SDRR_JIT_CONFIG, secret);
-  // No other command's environment gets it.
-  assert.equal(host.exec.calls.filter((c) => c.opts?.env?.SDRR_JIT_CONFIG !== undefined).length, 1);
-  // Nothing logged carries it.
-  assert.ok(!(d.log as ReturnType<typeof quietLog>).lines.some((l) => l.includes(secret)));
+  // The runner did get it: the files as decoded, owned by the runner, 0600.
+  const job = [...host.runnerConfigs.keys()].find((n) => !n.startsWith("sdrr-job-st-"))!;
+  assert.match(host.runnerConfigs.get(job)![".credentials_rsaparams"]!.text, new RegExp(marker));
+  // Nothing logged carries it, and the scratch (with _cfg) is gone afterwards.
+  assert.ok(!(d.log as ReturnType<typeof quietLog>).lines.some((l) => l.includes(marker) || l.includes(secret.slice(10, 40))));
+  assert.deepEqual(await scratchLeft(join(dir, "scratch")), []);
+}));
+
+test("#40 review: writing the runner config failing is unhealthy: no job container, no scratch left (negative case)", () => withTmp(async (dir) => {
+  const chown = (p: string) => { if (p.includes("/cfg/")) throw new Error("EPERM: chown failed"); };
+  const { d, host } = await setup(dir, {}, { scratch: { root: join(dir, "scratch"), chown, log: quietLog() } });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.equal(r.kind, "unhealthy");
+  assert.ok(r.kind === "unhealthy" && r.problems.some((p) => /couldn't run: EPERM/.test(p)), JSON.stringify(r));
+  assert.ok(![...host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), "no job container was started");
+  assert.deepEqual(await scratchLeft(join(dir, "scratch")), []);
+  assert.equal(d.registry.containers.size + d.registry.scratch.size, 0);
+}));
+
+test("#40: root checks only the runner config's IPC shape; a bad one starts no runner: unhealthy, before any scratch or container (negative cases)", () => withTmp(async (dir) => {
+  const cfg = JIT.runner_config;
+  for (const [what, bad] of [
+    ["an extra name", { ...cfg, ".env": "e30=" }],
+    ["a missing name", { ".runner": cfg[".runner"], ".credentials": cfg[".credentials"] }],
+    ["an oversize blob", { ...cfg, ".runner": Buffer.alloc(8193, 0x41).toString("base64") }],
+    ["not bytes (a number)", { ...cfg, ".credentials": 5 }],
+    ["not canonical base64", { ...cfg, ".credentials": "leak-marker-zz" }],
+    ["an empty blob", { ...cfg, ".credentials": "" }],
+  ] as const) {
+    const sub = join(dir, what.replace(/[^a-z]+/g, "-"));
+    mkdirSync(sub);
+    const { d, host } = await setup(sub, {}, { jit: async () => ({ ...JIT, runner_config: bad as unknown as RunnerJit["runner_config"] }) });
+    const r = await runOneJob(d, CONFIG, 0);
+    assert.equal(r.kind, "unhealthy", what);
+    assert.ok(r.kind === "unhealthy" && /no runner started/.test(r.problems[0]!) && !r.problems[0]!.includes("leak-marker"), `${what}: ${JSON.stringify(r)}`);
+    assert.ok(![...host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")), `${what}: a job container was started`);
+    assert.deepEqual(await scratchLeft(join(sub, "scratch")), [], what);
+  }
+  // The blobs are written unread: content that is no JSON at all still lands byte for byte (root never parses it).
+  const raw = Buffer.from([0xff, 0x00, 0x7b]).toString("base64");
+  mkdirSync(join(dir, "raw-bytes"));
+  const { d, host } = await setup(join(dir, "raw-bytes"), {}, { jit: async () => ({ ...JIT, runner_config: { ...cfg, ".runner": raw } }) });
+  assert.equal((await runOneJob(d, CONFIG, 0)).kind, "done");
+  const job = [...host.runnerConfigs.keys()].find((n) => !n.startsWith("sdrr-job-st-"))!;
+  assert.deepEqual([...host.runnerConfigs.get(job)![".runner"]!.bytes], [0xff, 0x00, 0x7b]);
+}));
+
+test("#40: a JIT config the net side refused (bad_jit_config) is a fault: unhealthy, no runner", () => withTmp(async (dir) => {
+  const { JitConfigError } = await import("@sdrr/shared");
+  const { d, host } = await setup(dir, {}, { jit: async () => { throw new JitConfigError("the JIT config must hold exactly .runner, .credentials, .credentials_rsaparams; 1 other file(s)"); } });
+  const r = await runOneJob(d, CONFIG, 0);
+  assert.equal(r.kind, "broker_error");
+  assert.ok(r.kind === "broker_error" && r.code === "bad_jit_config" && r.status === null, JSON.stringify(r));
+  assert.equal(brokerErrorAction("bad_jit_config", null), "fault");
+  assert.ok(![...host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")));
 }));
 
 test("B1: Docker.raw refuses to start if a secret value would land on the command line", async () => {
@@ -459,7 +517,7 @@ test("mirror overrides: the job container gets the registry env the mirrors say;
 // ---------------------------------------------------------------- broker errors on /jit (shared contract)
 
 /** An Agent over the job setup: a real preflight against the fake host, /jit answering `jit`. */
-async function agentOver(dir: string, jit: (slot: number) => Promise<JitResponse>, heartbeat: (r: HeartbeatRequest) => Promise<HeartbeatResponse> = async () => ({ status: "approved", paused_by_watchdog: false }), over: Partial<JobDeps> = {}, k: HostKnobs = {}) {
+async function agentOver(dir: string, jit: (slot: number) => Promise<RunnerJit>, heartbeat: (r: HeartbeatRequest) => Promise<HeartbeatResponse> = async () => ({ status: "approved", paused_by_watchdog: false }), over: Partial<JobDeps> = {}, k: HostKnobs = {}) {
   const s = await setup(dir, k, { jit, ...over });
   const statuses: Status[] = [];
   const beats: HeartbeatRequest[] = [];
@@ -890,10 +948,10 @@ test("B1: jobStarted is true only for a runner Worker_*.log in a real diag dir (
 
 
 /** The broker's side of the old loop: heartbeats move approved <-> unhealthy (an alert each time), /jit is forbidden while unhealthy, mints are counted. */
-function brokerLoop(answer: (slot: number) => JitResponse | Error) {
+function brokerLoop(answer: (slot: number) => RunnerJit | Error) {
   const b = brokerHealth();
   const mints: number[] = [];
-  const jit = async (slot: number): Promise<JitResponse> => {
+  const jit = async (slot: number): Promise<RunnerJit> => {
     if (b.status() !== "approved") throw new BrokerError(403, "forbidden", `machine is ${b.status()}; only approved machines get JIT configs`);
     const a = answer(slot);
     if (a instanceof Error) throw a;
@@ -905,7 +963,7 @@ function brokerLoop(answer: (slot: number) => JitResponse | Error) {
 
 test("B2: a runner refused after its mint (labels for another RAM tier) holds its slot: no health flap, no alert storm, no runner minted every minute", () => withTmp(async (dir) => {
   let clock = T0;
-  const small: JitResponse = { ...JIT, labels: ["self-hosted", "sd-rack-small", "linux", "x64"] }; // enrolled small, now measured sd-rack
+  const small: RunnerJit = { ...JIT, labels: ["self-hosted", "sd-rack-small", "linux", "x64"] }; // enrolled small, now measured sd-rack
   const loop = brokerLoop(() => small);
   const { agent, statuses, beats, host } = await agentOver(dir, loop.jit, loop.heartbeat, { now: () => clock });
   const jobRuns = () => [...host.containers.keys()].filter((n) => !n.startsWith("sdrr-job-st-")).length;

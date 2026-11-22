@@ -1,7 +1,8 @@
 /**
  * Per-job scratch space (docs/SANDBOX.md "Job scratch space on the SSD, never
  * in RAM"): a fresh directory under /var/lib/sdrr/scratch/<job> for the
- * runner's _work, _diag and /tmp, deleted with the container.
+ * runner's _work, _diag, /tmp and _cfg (its config files from the JIT
+ * config, writeRunnerConfig), deleted with the container.
  *
  * Ported from bench/lib/core.ts (makeScratch, scratchPath, readScratchJson,
  * copyJobLog, removeScratch; reviewed there). The job owns everything in its
@@ -25,8 +26,12 @@ import { rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { SCRATCH_MOUNTS, printable } from "@sdrr/isolation";
 
-/** Subdirectories of a job's scratch that the job writes (mounted rw). */
-export const WRITABLE = ["work", "work/_home", "work/_tool", "diag", "tmp"] as const;
+/**
+ * Subdirectories of a job's scratch that the job writes (mounted rw). `cfg`
+ * holds the runner's config files (writeRunnerConfig); the tool cache is the
+ * image's read-only /opt/hostedtoolcache, never scratch (#40).
+ */
+export const WRITABLE = ["work", "work/_home", "diag", "tmp", "cfg"] as const;
 
 export interface ScratchOwner { uid: number; gid: number }
 export interface ScratchDeps {
@@ -224,6 +229,31 @@ export function collectDiag(scratch: string, log: (m: string) => void, maxTotal:
     left -= r.data.length;
   }
   return out;
+}
+
+/**
+ * Write the runner's config files (blobs the net side decoded with
+ * decodeJitConfig; root checked only their shape, runnerConfigBytes) into a FRESH
+ * job scratch's `cfg`, mounted at /home/runner/_cfg, where the image's
+ * links point (#40). Called after makeScratch and before `docker run`, so
+ * no job code has run yet and nothing can have swapped a path; still
+ * `cfg` must be a plain directory (no symlink) and each file is created new
+ * (O_EXCL | O_NOFOLLOW), 0600, then handed to the runner's uid: the runner
+ * reads them, and rewrites .runner when GitHub renames the runner
+ * (actions/runner v2.338.2 src/Runner.Listener/JobDispatcher.cs 975-993).
+ * On the SSD with the rest of the scratch (never tmpfs), deleted with it.
+ * Throws on any problem; the caller then starts no runner.
+ */
+export function writeRunnerConfig(scratch: string, files: ReadonlyArray<{ name: string; bytes: Uint8Array }>, owner: ScratchOwner, deps: ScratchDeps): void {
+  const dir = scratchPath(scratch, "cfg", "dir", deps.log);
+  if (!dir) throw new Error(`${scratch}/cfg is missing or not a plain directory`);
+  if (readdirSync(dir).length) throw new Error(`${dir} is not empty: a runner config is written only into a fresh scratch`);
+  for (const f of files) {
+    if (!/^\.[a-z_]{1,40}$/.test(f.name)) throw new Error("bad runner config file name");
+    const path = join(dir, f.name);
+    writeNewFile(path, Buffer.from(f.bytes), 0o600);
+    if (deps.chown) deps.chown(path, owner.uid, owner.gid);
+  }
 }
 
 /** Write a new root-only file, never through a symlink, never over an existing file. */

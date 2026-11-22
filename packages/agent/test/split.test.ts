@@ -18,7 +18,7 @@ import assert from "node:assert/strict";
 import { createConnection } from "node:net";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { IPC_MAX_LINE, generateMachineKey, rackConfigHash, type AgentStatus, type HeartbeatRequest, type JitResponse, type LogsRequest } from "@sdrr/shared";
+import { IPC_MAX_LINE, JitConfigError, generateMachineKey, runnerJitOf, rackConfigHash, type AgentStatus, type HeartbeatRequest, type JitResponse, type LogsRequest } from "@sdrr/shared";
 import { accountProblems } from "../src/account.ts";
 import { BrokerError } from "../src/broker.ts";
 import { buildAgentConfig, loadAgentConfig, loadMachineKey, parseLocalConfig, LOCAL_FIELDS } from "../src/config.ts";
@@ -32,7 +32,7 @@ import { Agent, OUTDATED_POLL_MS, afterOutcome, type AgentDeps } from "../src/ag
 import { readSpoolEntry } from "../src/spool.ts";
 import { agentVersionAt } from "../src/version.ts";
 import { BASE_IMAGE } from "./fakehost.ts";
-import { TEST_VERSIONS, fakeAccounts, fakeExec, fakeKeyFile, quietLog, seedAccounts, withTmp } from "./helpers.ts";
+import { TEST_VERSIONS, fakeAccounts, fakeExec, fakeJitConfig, fakeKeyFile, quietLog, seedAccounts, withTmp } from "./helpers.ts";
 import { MIRRORS } from "../../isolation/test/fixtures.ts";
 
 const RACK = {
@@ -144,7 +144,8 @@ test("machine key: 0600 and owned by the net user; root's sdrr remove may read i
 
 // ---------------------------------------------------------------- the agent socket
 
-const JIT_SECRET = "U0RSUi1KSVQtU0VDUkVULXNob3VsZC1uZXZlci1sZWFr"; // a sentinel JIT config
+const JIT_MARKER = "split-sentinel-rsa-marker"; // inside the fake config's .credentials_rsaparams
+const JIT_SECRET = fakeJitConfig(JIT_MARKER); // a well-formed fake JIT config
 const JIT: JitResponse = { runner_name: "sdrr-abcdefghij-0-1", labels: ["self-hosted", "sd-rack"], encoded_jit_config: JIT_SECRET, expires_at: "2026-11-19T12:10:00Z" };
 const HB: HeartbeatRequest = { healthy: true, isolation: "ok", detail: "", runner_version: "2.338.2", flavors: ["base"] };
 
@@ -182,7 +183,10 @@ test("socket: root's NetLink and the net side speak jit, heartbeat, logs and sta
     assert.equal(statSync(join(dir, "r")).mode & 0o777, 0o750);
     assert.equal(statSync(l.sock).mode & 0o777, 0o660);
     await until(() => l.link.connected);
-    assert.deepEqual(await l.link.jit(0), JIT);
+    // Root gets the three files as blobs, never the encoded config (#40: the net side decodes it).
+    const got = await l.link.jit(0);
+    assert.deepEqual(got, runnerJitOf(JIT));
+    assert.ok(!JSON.stringify(got).includes(JIT_SECRET) && !("encoded_jit_config" in got));
     assert.deepEqual(await l.link.heartbeat(HB), { status: "approved", paused_by_watchdog: false });
     const entry = "1763550000000-sdrr-abcdefghij-0-1.tar.gz";
     writeFileSync(join(l.spool, entry), Buffer.from("gz bytes"));
@@ -447,7 +451,7 @@ test("B5: a late answer to a timed-out request is discarded; the link stays up a
     await until(() => l.rootLog.lines.some((x) => /a late answer to jit request \d+ \(it had timed out\): discarded/.test(x)));
     assert.equal(l.link.connected, true, "the link survived the late answer");
     assert.deepEqual(await l.link.heartbeat(HB), { status: "approved", paused_by_watchdog: false });
-    assert.deepEqual(await l.link.jit(0), JIT, "and later jit requests are answered");
+    assert.deepEqual(await l.link.jit(0), runnerJitOf(JIT), "and later jit requests are answered");
     for (const line of l.rootLog.lines) assert.ok(!line.includes(JIT_SECRET), line);
   } finally { await l.stop(); }
 }));
@@ -486,7 +490,7 @@ test("B5: still dropped (negative cases): an answer to an id never asked, a late
   const cases: Array<[string, (r: { id: number; op: string }) => Array<Record<string, unknown>>, number, RegExp]> = [
     ["never asked", (r) => [{ id: r.id + 1000, ...HB_OK }], 0, /an answer to no request/],
     ["late, another op", (r) => [{ id: r.id, ...HB_OK }], 250, /answered heartbeat to a timed-out jit request/],
-    ["late, twice", (r) => [{ id: r.id, op: "jit", ok: true, jit: JIT }, { id: r.id, op: "jit", ok: true, jit: JIT }], 250, /an answer to no request/],
+    ["late, twice", (r) => [{ id: r.id, op: "jit", ok: true, jit: runnerJitOf(JIT) }, { id: r.id, op: "jit", ok: true, jit: runnerJitOf(JIT) }], 250, /an answer to no request/],
   ];
   for (const [name, answer, delay, why] of cases) {
     const sock = join(dir, name.replace(/[^a-z]/g, ""), "s");
@@ -500,6 +504,57 @@ test("B5: still dropped (negative cases): an answer to an id never asked, a late
       await until(() => log.lines.some((l) => why.test(l)) || !link.connected);
       await until(() => !link.connected);
       assert.ok(log.lines.some((l) => why.test(l)), `${name}: ${log.lines.join(" | ")}`);
+    } finally { peer.destroy(); await link.close(); }
+  }
+}));
+
+// ---------------------------------------------------------------- #40: who decodes the JIT config
+
+test("#40 net side: a malformed JIT config is refused there (bad_jit_config): nothing of it reaches root, no content logged (negative cases)", () => withTmp(async (dir) => {
+  const b64 = (s: string) => Buffer.from(s).toString("base64");
+  const good = JSON.parse(Buffer.from(JIT_SECRET, "base64").toString()) as Record<string, string>;
+  const cases: Array<[string, string]> = [
+    ["not JSON", b64("leak-marker-net")],
+    ["a fourth file", b64(JSON.stringify({ ...good, ".env": b64("{}") }))],
+    ["a file missing", b64(JSON.stringify({ ".runner": good[".runner"], ".credentials": good[".credentials"] }))],
+    ["a file that isn't JSON", b64(JSON.stringify({ ...good, ".credentials": b64("leak-marker-net") }))],
+  ];
+  for (const [name, bad] of cases) {
+    const sub = join(dir, name.replace(/[^a-z]/g, ""));
+    const l = await linked(sub, { broker: { jit: async () => ({ ...JIT, encoded_jit_config: bad }) } });
+    try {
+      await until(() => l.link.connected);
+      await assert.rejects(l.link.jit(0), (e: unknown) => e instanceof JitConfigError && !String((e as Error).message).includes("leak-marker") && !String((e as Error).message).includes(bad.slice(0, 20)), name);
+      for (const line of [...l.rootLog.lines, ...l.netLog.lines]) assert.ok(!line.includes("leak-marker") && !line.includes(bad.slice(4, 30)), `${name}: ${line}`);
+      assert.ok(l.link.connected, `${name}: an error answer keeps the link`);
+    } finally { await l.stop(); }
+  }
+}));
+
+test("#40 root side: a jit answer whose runner config isn't exactly three named blobs of 1..8 KiB is refused by the protocol (negative cases)", () => withTmp(async (dir) => {
+  const key = await generateMachineKey();
+  const good = runnerJitOf(JIT);
+  const cfg = good.runner_config as Record<string, unknown>;
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ["the right shape (control)", { jit: good }],
+    ["an extra name", { jit: { ...good, runner_config: { ...cfg, ".env": "e30=" } } }],
+    ["a missing name", { jit: { ...good, runner_config: { ".runner": cfg[".runner"], ".credentials": cfg[".credentials"] } } }],
+    ["an oversize blob", { jit: { ...good, runner_config: { ...cfg, ".runner": Buffer.alloc(8193, 0x41).toString("base64") } } }],
+    ["not bytes", { jit: { ...good, runner_config: { ...cfg, ".credentials": { nested: true } } } }],
+    ["not canonical base64", { jit: { ...good, runner_config: { ...cfg, ".credentials": "abc" } } }],
+    ["the encoded config instead", { jit: JIT }],
+  ];
+  for (const [name, answer] of cases) {
+    const sock = join(dir, name.replace(/[^a-z]/g, ""), "s");
+    const log = quietLog();
+    const link = new NetLink({ socketPath: sock, machineId: "abcdefghij", publicKey: key.publicKey, gid: null, log, helloTimeoutMs: 1000, requestTimeoutMs: 1000 });
+    await link.listen();
+    const peer = await authedPeer(sock, key, (r) => [{ id: r.id, op: "jit", ok: true, ...answer }], 0);
+    try {
+      await until(() => link.connected);
+      if (name.includes("control")) { assert.deepEqual(await link.jit(0), good); continue; }
+      await assert.rejects(link.jit(0), name);
+      await until(() => !link.connected);
     } finally { peer.destroy(); await link.close(); }
   }
 }));

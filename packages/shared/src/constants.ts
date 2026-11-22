@@ -105,9 +105,10 @@ export const RUNNER_USER = "61001:61001";
 export const SIGNATURE_WINDOW_S = 300;
 
 /**
- * The environment variable that carries a JIT config from the agent to the
- * docker CLI and into the job container (never argv: docs/ARCHITECTURE.md
- * "Job lifecycle" step 4). The only variable the container spec passes
- * through by name.
+ * The environment variable that USED to carry a JIT config into the job
+ * container (until #40). Nothing passes it any more: the agent writes the
+ * runner's config files into the job's `_cfg` scratch (the net side decodes them,
+ * docs/ARCHITECTURE.md "Job lifecycle" step 4). Kept so the container
+ * checker refuses it by name and the redaction still catches the old form.
  */
 export const JIT_CONFIG_ENV = "SDRR_JIT_CONFIG";

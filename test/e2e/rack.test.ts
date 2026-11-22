@@ -32,6 +32,7 @@ import {
 } from "@sdrr/agent";
 import { main } from "@sdrr/cli";
 import { ORIGIN, World } from "../../broker/test/helpers/world.ts";
+import { FAKE_JIT_CONFIG } from "../../broker/test/helpers/fake-github.ts";
 import { HOST_FACTS, PERSON, TEST_STEPS_WITH_NFT, fakeMachine, machineExec, rackSettings, type FakeMachineOptions } from "../../packages/cli/test/machine.ts";
 import { DOCKER_FORWARD_DROP, nftChains } from "../../packages/agent/test/fakehost.ts";
 import { FOREIGN_FORWARD_DROP } from "@sdrr/isolation";
@@ -40,7 +41,8 @@ import { canRead } from "../../packages/cli/src/machine.ts";
 import type { HostKnobs } from "../../packages/agent/test/fakehost.ts";
 import { FAKE_NET_UID, fakeKeyFile, quietLog, seedAccounts, withTmp } from "../../packages/agent/test/helpers.ts";
 
-const FAKE_JIT = "ZmFrZS1qaXQtY29uZmln"; // what FakeGitHub's generate-jitconfig returns
+const FAKE_JIT = FAKE_JIT_CONFIG; // what FakeGitHub's generate-jitconfig returns
+const FAKE_JIT_FILE_MARKER = "fake-jit-rsa-marker"; // inside its .credentials_rsaparams
 // A token-shaped string, built at runtime (never a literal credential in the repo).
 const LEAKED = ["ghs", "E2eLeak0".repeat(5)].join("_");
 
@@ -204,11 +206,15 @@ test("e2e: enroll -> pending -> approve -> one job end to end -> status -> pause
   const runs = allRuns.filter((c) => !c.args.join(" ").includes("sdrr-mirror-"));
   assert.equal(runs.length, 2, "the self-test container, then the job container");
   assert.match(runs[0]!.args.join(" "), /--name sdrr-job-st-/);
-  // The JIT config reached docker ONLY through the environment, never any argv.
+  // #40: the JIT config reached the runner ONLY as its three files in _cfg: in no argv and no environment.
   const job = runs[1]!;
-  assert.equal(job.opts?.env?.[JIT_CONFIG_ENV], FAKE_JIT);
-  assert.ok(job.args.includes(JIT_CONFIG_ENV), "passed by name: -e SDRR_JIT_CONFIG");
-  for (const c of exec.calls) assert.ok(!c.args.some((a) => a.includes(FAKE_JIT)), `JIT config in argv: ${c.cmd} ${c.args.slice(0, 4).join(" ")}`);
+  const jobName0 = job.args[job.args.indexOf("--name") + 1]!;
+  assert.deepEqual(Object.keys(host.runnerConfigs.get(jobName0) ?? {}).sort(), [".credentials", ".credentials_rsaparams", ".runner"]);
+  assert.match(host.runnerConfigs.get(jobName0)![".credentials_rsaparams"]!.text, new RegExp(FAKE_JIT_FILE_MARKER));
+  assert.ok(!job.args.includes(JIT_CONFIG_ENV) && job.opts?.env?.[JIT_CONFIG_ENV] === undefined, "no SDRR_JIT_CONFIG at all");
+  for (const c of exec.calls) {
+    assert.ok(![...c.args, ...Object.values(c.opts?.env ?? {}).map(String)].some((a) => a.includes(FAKE_JIT) || a.includes(FAKE_JIT_FILE_MARKER)), `JIT config in argv or env: ${c.cmd} ${c.args.slice(0, 4).join(" ")}`);
+  }
   // The container is removed (verified), and nothing of the job is left but the spooled _diag.
   const jobName = job.args[job.args.indexOf("--name") + 1]!;
   assert.ok(exec.calls.some((c) => c.cmd === "docker" && c.args.slice(2).join(" ") === `rm -f ${jobName}`));
@@ -226,9 +232,9 @@ test("e2e: enroll -> pending -> approve -> one job end to end -> status -> pause
   assert.match(text, /runner ok/);
   assert.ok(!text.includes(LEAKED), "the token never reaches the broker's storage");
 
-  // The JIT config crossed the socket only: no file under the machine root holds it, no log line on either side.
+  // The JIT config crossed the socket only, and its files lived only in the job's scratch: nothing under the machine root holds either now, no log line on either side.
   const walk = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : e.isFile() ? [join(d, e.name)] : []));
-  for (const f of walk(root)) assert.ok(!readFileSync(f).includes(FAKE_JIT), `${f} holds the JIT config`);
+  for (const f of walk(root)) assert.ok(!readFileSync(f).includes(FAKE_JIT) && !readFileSync(f).includes(FAKE_JIT_FILE_MARKER), `${f} holds the JIT config or one of its files (the job's _cfg goes with its scratch)`);
   for (const line of [...log.lines, ...net.log.lines]) assert.ok(!line.includes(FAKE_JIT), line);
 
   // 6. Heartbeat: approved, healthy, with the versions the broker compares (current).

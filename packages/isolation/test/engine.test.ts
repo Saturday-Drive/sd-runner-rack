@@ -107,10 +107,14 @@ test("S7 (#40): daemon.json must be exactly rackDaemonConfig(): unknown keys and
     assert.ok(p.some((x) => want.test(x)), `${what}: ${JSON.stringify(p)}`);
     assert.ok(daemonConfigProblems(cfg).length > 0, `${what}: refused without the runtime argument too`);
   }
-  // A key the rack writes but whose absence can't weaken a job may be missing (engine.ts says why per key).
+  // #45 follow-up: EVERY key the rack writes must be there, not only the ones whose absence is unsafe.
+  for (const k of Object.keys(good)) {
+    const { [k]: _gone, ...rest } = good;
+    assert.ok(daemonConfigProblems(rest, "gvisor").length > 0, `${k} missing is refused`);
+  }
   for (const k of ["log-driver", "userland-proxy", "live-restore", "pidfile", "exec-root", "containerd-plugins-namespace"]) {
     const { [k]: _gone, ...rest } = good;
-    assert.deepEqual(daemonConfigProblems(rest, "gvisor"), [], `${k} missing`);
+    assert.deepEqual(daemonConfigProblems(rest, "gvisor"), [`daemon.json must be exactly what the rack writes; missing keys: ${k}`], k);
   }
 });
 
@@ -121,6 +125,8 @@ test("S7 (#40): networkProblems checks the IPAM gateway the rules and the self-t
   for (const bad of ["10.213.0.254", "10.213.0.2", "", null]) {
     assert.ok(networkProblems(net(bad), jobs!).some((p) => /sdrr0: gateway is .*expected "10\.213\.0\.1"/.test(p)), String(bad));
   }
+  // #45 follow-up: no Gateway recorded is refused too (it used to pass).
+  assert.deepEqual(networkProblems(net(), jobs!), ['sdrr0: gateway is not recorded, expected "10.213.0.1"']);
 });
 
 test("systemd unit: own config file, root-only run dir, no socket activation", () => {
@@ -136,9 +142,9 @@ test("networks: bridge names fixed, ICC off, no Docker masquerade; inspect probl
   assert.equal(svc!.name, "sdrr-svc");
   const args = networkCreateArgs(jobs!);
   assert.ok(args.includes("com.docker.network.bridge.name=sdrr0") && args.includes("com.docker.network.bridge.enable_icc=false"));
-  const good = { Driver: "bridge", EnableIPv6: false, Options: { "com.docker.network.bridge.name": "sdrr0", "com.docker.network.bridge.enable_icc": "false" }, IPAM: { Config: [{ Subnet: "10.213.0.0/24" }] } };
+  const good = { Driver: "bridge", EnableIPv6: false, Options: { "com.docker.network.bridge.name": "sdrr0", "com.docker.network.bridge.enable_icc": "false" }, IPAM: { Config: [{ Subnet: "10.213.0.0/24", Gateway: "10.213.0.1" }] } };
   assert.deepEqual(networkProblems(good, jobs!), []);
-  assert.equal(networkProblems({ ...good, EnableIPv6: true, Options: { "com.docker.network.bridge.name": "x" }, IPAM: { Config: [{ Subnet: "172.30.0.0/16" }] } }, jobs!).length, 4);
+  assert.equal(networkProblems({ ...good, EnableIPv6: true, Options: { "com.docker.network.bridge.name": "x" }, IPAM: { Config: [{ Subnet: "172.30.0.0/16", Gateway: "10.213.0.1" }] } }, jobs!).length, 4);
 });
 
 test("printable strips terminal escapes and control chars, keeps the end", () => {

@@ -50,7 +50,7 @@ import { posix } from "node:path";
 import { NETWORK, PATHS, memoryTier } from "@sdrr/shared";
 import { DOCKER_RUNTIME_NAME, printable, type RackRuntime } from "@sdrr/isolation";
 import {
-  AGENT_ENFORCED_QUOTAS, containerName, jobEnvOverrides, mirrorRunArgs, notRunnable, purgePlan, renderConfig, runPurge, volumeName,
+  AGENT_ENFORCED_QUOTAS, containerName, jobEnvOverrides, mirrorArgsProblems, mirrorRunArgs, notRunnable, purgePlan, renderConfig, runPurge, volumeName,
   type MirrorRunOptions, type MirrorSpec, type NetworkPlan, type PurgeStep,
 } from "@sdrr/mirrors";
 import type { Docker } from "./docker.ts";
@@ -88,6 +88,8 @@ export interface MirrorDeps {
    * caller can't forget it (fail closed). A throw counts as "no".
    */
   rulesOk: () => Promise<{ ok: boolean; problems: string[] }>;
+  /** The mirror args checker run on the final `docker run` list (default mirrorArgsProblems; tests replace it to make it refuse). */
+  argsProblems?: typeof mirrorArgsProblems;
   /** The sdrr-svc plan the configs are rendered for (the published rack's network: config/publish-rack.ts). */
   net: NetworkPlan;
   /** Where ensure() reads and writes each mirror's generated config. */
@@ -311,8 +313,14 @@ export async function startMirror(d: MirrorDeps, m: MirrorSpec, o: MirrorRunOpti
     try { await d.docker.pull(image); } catch (e) { return `couldn't pull its image ${image}: ${printable(String((e as Error).message ?? e), 200)}`; }
   }
   // Any old container (exited, or on an older spec) goes; its volume stays.
+  // The list that really runs (with the spec label) is checked again (#45
+  // follow-up): mirrorRunArgs checked its own output, not this one.
+  const final = ["run", "-d", "--label", `${SPEC_LABEL}=${spec}`, ...args.slice(2)];
+  const problems = (d.argsProblems ?? mirrorArgsProblems)(final, m, o);
+  if (final.filter((a) => a === "--label").length !== 1) problems.push("--label: exactly one, the agent's spec label");
+  if (problems.length) return `refused to start it: weaker container args: ${printable(problems.join("; "), 300)}`;
   await d.docker.raw(["rm", "-f", containerName(m)], 60_000);
-  const r = await d.docker.raw(["run", "-d", "--label", `${SPEC_LABEL}=${spec}`, ...args.slice(2)], 300_000);
+  const r = await d.docker.raw(final, 300_000);
   if (r.code !== 0) return `couldn't start it: ${printable(r.stderr.trim(), 300)}`;
   d.log(`mirror ${m.name}: started (spec ${spec.slice(0, 12)})`);
   return null;
@@ -538,8 +546,8 @@ export class MirrorManager {
   private async checkQuotasNow(): Promise<QuotaOutcome[]> {
     const out: QuotaOutcome[] = [];
     // A mirror the options turn OFF (a low-memory machine) must not keep
-    // running unwatched from before (containers restart unless-stopped):
-    // stop it. Checked every round, so the first round after start-up too.
+    // running unwatched from before (one started before the options changed;
+    // mirrors never restart by themselves, --restart no): stop it. Checked every round, so the first round after start-up too.
     for (const m of this.catalog) {
       if (this.d.options(m).enabled !== false || !(await containerRunning(this.d, m))) continue;
       const ok = await stopMirror(this.d, m);

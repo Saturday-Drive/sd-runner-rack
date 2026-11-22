@@ -20,7 +20,7 @@ import { readFileSync, statfsSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { printable } from "@sdrr/isolation";
 import { DEFAULT_NETWORK, mirrorCatalog } from "@sdrr/mirrors";
-import { IPC_SOCKET, MIN_RAM_GIB, NET_USER, PATHS, flavorRamProblem, imagesFor, rackLabelFor, slotsFor, type AgentStatus, type AgentVersions, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "@sdrr/shared";
+import { IPC_SOCKET, MIN_RAM_GIB, NET_USER, PATHS, flavorRamProblem, imagesFor, rackLabelFor, slotsFor, type AgentStatus, type AgentVersions, type HeartbeatRequest, type HeartbeatResponse, type RunnerJit } from "@sdrr/shared";
 import { accountProblems, groupEntry } from "./account.ts";
 import { Agent, type AgentDeps } from "./agent.ts";
 import { checkRules } from "./checks.ts";
@@ -73,7 +73,7 @@ export function slotCount(memTotalGib: number, configured: number, log: (m: stri
 
 /** Root's only way to the broker and the status file: the net process, over the agent socket (ipc.ts NetLink). */
 export interface NetSide {
-  jit(slot: number): Promise<JitResponse>;
+  jit(slot: number): Promise<RunnerJit>;
   heartbeat(r: HeartbeatRequest): Promise<HeartbeatResponse>;
   /** Upload one spool entry by file name. */
   logs(entry: string): Promise<void>;

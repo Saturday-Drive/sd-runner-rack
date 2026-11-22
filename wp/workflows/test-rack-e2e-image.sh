@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # rack-e2e.yml's own run: steps, inside the built wp-e2e image, run as a rack
-# job is (read-only root, no capabilities, no-new-privileges, NO network,
-# uid 61000, fresh scratch on disk), against wp/workflows/fixtures/e2e-plugin:
+# job is: in the REAL job container args (images/job-run-args.ts: read-only
+# root, no capabilities, uid 61001, the job's limits and env; NO network, the
+# engine's default runtime), fresh scratch on disk, against wp/workflows/fixtures/e2e-plugin:
 # Check inputs, PHP from the image, the JS install (the fixture's private git
 # toolkit dependency dropped, nothing downloaded), then the E2E step:
 # wp-e2e-setup, the checkout as the plugin, the toolkit's setup for an
@@ -25,6 +26,8 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 command -v docker >/dev/null 2>&1 || { echo "docker missing: skipped"; exit 0; }
 docker image inspect "$IMG" >/dev/null 2>&1 || { echo "$IMG not built: skipped"; exit 0; }
 SCRATCH="$(disk_scratch)" || { echo "no writable non-tmpfs directory for job scratch (set SDRR_TEST_SCRATCH)"; exit 1; }
+command -v node >/dev/null 2>&1 || { echo "node (22.18+) is needed for images/job-run-args.ts and rack-e2e-steps.ts"; exit 1; }
+JOBROOT="$(mktemp -d -p "$SCRATCH")"
 pass=0 fail=0
 ok()  { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; }
@@ -33,29 +36,35 @@ bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; }
 # The checkout is fixtures/$FIXTURE (default e2e-plugin); a spec-edit is
 # appended to its $EDIT_SPEC (default cypress/e2e/fixture.test.js).
 job() {
-	local ctx="$1" edit="${2:-}" s rc
-	s="$(mktemp -d -p "$SCRATCH")"
-	mkdir -p "$s/work" "$s/diag" "$s/cfg" "$s/tmp"; chmod 0777 "$s"/*
+	local ctx="$1" edit="${2:-}" s rc id a
+	# The REAL job container's args (images/job-run-args.ts: jobContainerArgs,
+	# checked; offline, the engine's default runtime): uid 61001, the job's
+	# memory, pids and /dev/shm, its env (tool cache, HOME), its four scratch
+	# mounts. 6g is what `memory: auto` gives one slot on the 8 GB class, and
+	# `cpus: auto` gives one slot every core (hostfacts.ts jobLimits).
+	jobs_n=$((${jobs_n:-0} + 1)); id="t-$jobs_n-$$"; s="$JOBROOT/$id"
+	mapfile -t a < <(SDRR_TEST_MEMORY="${SDRR_TEST_MEMORY:-6g}" SDRR_TEST_CPUS="${SDRR_TEST_CPUS:-$(nproc)}" node "$ROOT/images/job-run-args.ts" args "$JOBROOT" "$id" "$IMG" \
+		env SDRR_STEPS_DIR=/home/runner/_work/.steps \
+		GITHUB_TOKEN=ghs_FAKE_RUNNER_TOKEN CYPRESS_GITHUB_TOKEN=ghs_FAKE_CYPRESS_TOKEN \
+		ACTIONS_RUNTIME_TOKEN=FAKE_RUNTIME_TOKEN NPM_TOKEN=npm_FAKE \
+		bash /home/runner/_work/driver.sh)
+	[ "${#a[@]}" -gt 20 ] || { echo "no job args from images/job-run-args.ts"; return 99; }
 	cp -R "$HERE/fixtures/${FIXTURE:-e2e-plugin}" "$s/work/repo"
 	[ -z "$edit" ] || printf '%s\n' "$edit" >> "$s/work/repo/${EDIT_SPEC:-cypress/e2e/fixture.test.js}"
 	chmod -R a+rwX "$s/work/repo"
 	node "$HERE/rack-e2e-steps.ts" "$ctx" > "$s/work/driver.sh" || { echo "driver not generated"; return 99; }
-	docker run --rm --pull never --network none --read-only --cap-drop ALL \
-		--security-opt no-new-privileges --pids-limit 1024 --user 61000:61000 \
-		-v "$s/work:/home/runner/_work" -v "$s/diag:/home/runner/_diag" \
-		-v "$s/cfg:/home/runner/_cfg" -v "$s/tmp:/tmp" \
-		-e SDRR_STEPS_DIR=/home/runner/_work/.steps \
-		-e GITHUB_TOKEN=ghs_FAKE_RUNNER_TOKEN -e CYPRESS_GITHUB_TOKEN=ghs_FAKE_CYPRESS_TOKEN \
-		-e ACTIONS_RUNTIME_TOKEN=FAKE_RUNTIME_TOKEN -e NPM_TOKEN=npm_FAKE \
-		"$IMG" bash /home/runner/_work/driver.sh 2>&1
+	# The steps get fake token variables (as a runner might have them in its
+	# environment) through `env` in the command: the container's own
+	# environment stays exactly the job's.
+	docker "${a[@]}" 2>&1
 	rc=$?
 	# What the steps left in the checkout, for the checks below.
 	[ ! -f "$s/work/repo/cypress.config.js" ] || { echo "--- cypress.config.js env:"; grep -E "precli|baseUrl|TOKEN|absolutePath" "$s/work/repo/cypress.config.js"; }
 	# The site's debug.log, for the add-on checks (PHP warnings from the update check).
 	[ ! -s "$s/tmp/sdrr-wp/core/wp-content/debug.log" ] || { echo "--- debug.log:"; cat "$s/tmp/sdrr-wp/core/wp-content/debug.log"; }
 	echo "--- package.json devDependencies: $(node -p 'JSON.stringify(require(process.argv[1]).devDependencies ?? {})' "$s/work/repo/package.json")"
-	docker run --rm --pull never --network none --user 0:0 -v "$s:/s" "$IMG" sh -c 'rm -rf /s/*' >/dev/null 2>&1
-	rmdir "$s"/* "$s" 2>/dev/null
+	docker run --rm --pull never --network none --user 0:0 -v "$s:/s" "$IMG" sh -c 'rm -rf /s/* /s/.[!.]*' >/dev/null 2>&1
+	rm -rf "$s"
 	return $rc
 }
 
@@ -72,7 +81,7 @@ ctx() { # <file> <wpVersion> <php> <theme> <browser> [spec]; $SLUG, $EXCLUDE, $E
 EOF
 }
 
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+T="$(mktemp -d)"; trap 'rm -rf "$T"; rmdir "$JOBROOT" 2>/dev/null' EXIT
 # The baked plugin versions (images/wp-e2e/plugins.txt).
 NF_VERSION="$(awk '$1 == "ninja-forms" { print $2 }' "$ROOT/images/wp-e2e/plugins.txt")"
 MP_VERSION="$(awk '$1 == "mailpoet" { print $2 }' "$ROOT/images/wp-e2e/plugins.txt")"
@@ -128,7 +137,7 @@ EXTRA=mailpoet BAKED="ninja-forms $NF_VERSION, mailpoet $MP_VERSION" EDIT_SPEC=c
 ctx "$T/ctx.json" current 8.3 twentytwentyfive electron 'cypress/e2e/**/*.js'
 sed -i 's/"exclude-spec": "[^"]*"/"exclude-spec": ""/' "$T/ctx.json"
 out="$(job "$T/ctx.json")"; rc=$?
-printf '%s\n' "$out" | grep -E '^==|verify-licenses|addon.test|of 2 failed|baked plugins' | sed "s/^/[add-on, no exclude-spec] /"
+printf '%s\n' "$out" | grep -E '^==|verify-licenses|addon.test|of 2 failed|baked plugins|Renderer process|[0-9]+\) |Error:' | sed "s/^/[add-on, no exclude-spec] /"
 [ "$rc" != 0 ] && ok || bad "add-on without exclude-spec: the job passed (the licence spec didn't run?)"
 out_contains "$out" "1 of 2 failed" && ok || bad "add-on without exclude-spec: not '1 of 2 failed' (util-addon.js run as a spec, or the licence spec skipped)"
 unset FIXTURE SLUG EXCLUDE

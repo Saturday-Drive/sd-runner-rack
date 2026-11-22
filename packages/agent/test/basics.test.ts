@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TIMEOUT_CODE, realExec, must, CommandFailed } from "../src/sys.ts";
 import { DOCKER_CLI_CONFIG, DOCKER_HOST, Docker, parseExitCode } from "../src/docker.ts";
-import { collectDiag, makeScratch, readScratchJson, removeScratch, scratchPath, writeNewFile } from "../src/scratch.ts";
+import { collectDiag, makeScratch, readScratchJson, removeScratch, scratchPath, writeNewFile, writeRunnerConfig } from "../src/scratch.ts";
 import { redact } from "../src/redact.ts";
 import { tar, tarGz } from "../src/tar.ts";
 import { dockerCalls, fakeExec, quietLog, withTmp } from "./helpers.ts";
@@ -71,13 +71,38 @@ test("docker wait: 0 stays 0, garbage or CLI errors are failures, timeout is 'ti
 test("scratch: fresh per job, never reused, the writable dirs exist", () => withTmp((dir) => {
   const log = quietLog();
   const s = makeScratch(join(dir, "scratch"), "0-abc123", { uid: 61001, gid: 61001 }, { chown: null, log });
-  for (const sub of ["work", "work/_home", "work/_tool", "diag", "tmp"]) assert.ok(statSync(join(s, sub)).isDirectory(), sub);
+  for (const sub of ["work", "work/_home", "diag", "tmp", "cfg"]) assert.ok(statSync(join(s, sub)).isDirectory(), sub);
   assert.throws(() => makeScratch(join(dir, "scratch"), "0-abc123", { uid: 61001, gid: 61001 }, { chown: null, log }), /EEXIST/);
   assert.throws(() => makeScratch(join(dir, "scratch"), "../evil", { uid: 1, gid: 1 }, { chown: null, log }), /bad scratch id/);
   const owned: string[] = [];
   makeScratch(join(dir, "scratch"), "1-def456", { uid: 61001, gid: 61001 }, { chown: (p, u, g) => { owned.push(`${p}:${u}:${g}`); }, log });
   assert.ok(owned.every((o) => o.endsWith(":61001:61001")) && owned.length === 6);
   assert.ok(removeScratch(s, log) && !existsSync(s));
+}));
+
+test("#40 writeRunnerConfig: the files land in cfg, 0600, owned by the runner; never through a link, into a used dir or under an odd name (negative cases)", () => withTmp((dir) => {
+  const log = quietLog();
+  const owner = { uid: 61001, gid: 61001 };
+  const files = [{ name: ".runner", bytes: Buffer.from("{\"a\":1}") }, { name: ".credentials", bytes: Buffer.from("{}") }];
+  const owned: string[] = [];
+  const s = makeScratch(join(dir, "scratch"), "0-abc123", owner, { chown: null, log });
+  writeRunnerConfig(s, files, owner, { chown: (p, u, g) => { owned.push(`${p}:${u}:${g}`); }, log });
+  assert.equal(readFileSync(join(s, "cfg", ".runner"), "utf8"), "{\"a\":1}");
+  for (const f of [".runner", ".credentials"]) assert.equal(statSync(join(s, "cfg", f)).mode & 0o777, 0o600, f);
+  assert.deepEqual(owned, [`${join(s, "cfg", ".runner")}:61001:61001`, `${join(s, "cfg", ".credentials")}:61001:61001`]);
+  // A second write (cfg no longer fresh) is refused.
+  assert.throws(() => writeRunnerConfig(s, files, owner, { chown: null, log }), /not empty/);
+  // cfg replaced by a link: refused, nothing written at the target.
+  const s2 = makeScratch(join(dir, "scratch"), "1-def456", owner, { chown: null, log });
+  const target = join(dir, "elsewhere");
+  mkdirSync(target);
+  rmSync(join(s2, "cfg"), { recursive: true });
+  symlinkSync(target, join(s2, "cfg"));
+  assert.throws(() => writeRunnerConfig(s2, files, owner, { chown: null, log }), /not a plain directory/);
+  assert.equal(readdirSync(target).length, 0);
+  // A name that isn't a plain dot-file is refused.
+  const s3 = makeScratch(join(dir, "scratch"), "2-ghi789", owner, { chown: null, log });
+  assert.throws(() => writeRunnerConfig(s3, [{ name: "../../etc/x", bytes: Buffer.from("{}") }], owner, { chown: null, log }), /bad runner config file name/);
 }));
 
 test("scratch reads never follow a job-planted symlink (negative cases)", () => withTmp((dir) => {

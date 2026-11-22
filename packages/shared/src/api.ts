@@ -35,6 +35,7 @@ import { FLAVORS, type Flavor } from "./constants.ts";
 import { MACHINE_ID_RE, type HardwareFacts } from "./labels.ts";
 import { array, bool, int, literal, nullable, num, object, objectWithOptional, str, type Validator } from "./validate.ts";
 import { AGENT_VERSION_RE, COMMIT_RE, RACK_HASH_RE } from "./rack-config.ts";
+import { decodeJitConfig, runnerConfigWire, runnerConfigWireV, type RunnerConfigWire } from "./jit.ts";
 
 // ---------------------------------------------------------------- shared pieces
 
@@ -190,7 +191,8 @@ export interface JitResponse {
   /**
    * GitHub's encoded_jit_config: single use. It must never appear in any
    * process's argv on the host (readable by every local user via /proc):
-   * the agent passes it to the job container through the environment only.
+   * the agent decodes it (decodeJitConfig) and writes the runner's config
+   * files into the job's own `_cfg` scratch; no argv, no environment.
    */
   encoded_jit_config: string;
   /**
@@ -206,6 +208,31 @@ export const jitResponse: Validator<JitResponse> = object({
   encoded_jit_config: str({ min: 1, max: 16384, pattern: /^[A-Za-z0-9+/=_-]+$/ }),
   expires_at: isoTime,
 });
+
+/**
+ * What root gets for a /jit (over the agent socket, ipc.ts): the broker's
+ * runner name, labels and deadline as validated, and instead of the encoded
+ * JIT config the runner's three config files as opaque bytes. The NET side
+ * decodes the config (decodeJitConfig) and refuses a bad one; root only
+ * checks this shape and writes the bytes unread (#40).
+ */
+export interface RunnerJit {
+  runner_name: string;
+  labels: string[];
+  expires_at: string;
+  runner_config: RunnerConfigWire;
+}
+export const runnerJit: Validator<RunnerJit> = object({
+  runner_name: runnerNameV,
+  labels: array(label, { min: 1, max: 32, unique: true }),
+  expires_at: isoTime,
+  runner_config: runnerConfigWireV,
+});
+
+/** Net side: a validated /jit answer as what root gets. Throws JitConfigError (nothing is sent to root) on a config decodeJitConfig refuses. */
+export function runnerJitOf(j: JitResponse): RunnerJit {
+  return { runner_name: j.runner_name, labels: [...j.labels], expires_at: j.expires_at, runner_config: runnerConfigWire(decodeJitConfig(j.encoded_jit_config)) };
+}
 
 // ---------------------------------------------------------------- GET /health
 
