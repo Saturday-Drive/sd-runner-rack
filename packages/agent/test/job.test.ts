@@ -309,12 +309,10 @@ test("#40: a JIT config the net side refused (bad_jit_config) is a fault: unheal
   assert.ok(![...host.containers.keys()].some((n) => !n.startsWith("sdrr-job-st-")));
 }));
 
-test("B1: Docker.raw refuses to start if a secret value would land on the command line", async () => {
-  const exec = (await import("./helpers.ts")).fakeExec();
-  const docker = new Docker(exec);
-  await assert.rejects(docker.run(["run", "-e", "SDRR_JIT_CONFIG=abc123secret", "img"], { SDRR_JIT_CONFIG: "abc123secret" }), /secret env value is on the command line/);
-  assert.equal(exec.calls.length, 0, "nothing ran");
-});
+// B1's old value check in Docker.raw went with its secretEnv parameter (#46 review): the
+// docker CLI gets no environment at all now (basics.test.ts "#46 review: Docker.run and raw
+// take no environment"), and a JIT config on the command line or in a job's environment is
+// refused by containerArgsProblems (packages/isolation/test/container.test.ts).
 
 // ---------------------------------------------------------------- S6: the engine is re-checked before every job
 

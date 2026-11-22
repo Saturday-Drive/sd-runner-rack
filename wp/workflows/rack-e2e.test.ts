@@ -578,6 +578,9 @@ test("the E2E step: a failed or wrong setup stops it before Cypress; a good one 
     assert.match(cyEnv, /^CYPRESS_pluginSlug=ninja-forms$/m);
     // What Cypress needs from the image's environment stays.
     assert.match(cyEnv, /^CYPRESS_CACHE_FOLDER=\/opt\/cypress-cache$/m);
+    // Electron (the default) runs without cross-document view transitions (SANDBOX.md: its
+    // renderer crashes on WordPress 7's wp-admin navigations); nothing else is passed to it.
+    assert.deepEqual(cyEnv.split("\n").filter((l) => l.startsWith("ELECTRON_EXTRA_LAUNCH_ARGS=")), ["ELECTRON_EXTRA_LAUNCH_ARGS=--disable-blink-features=ViewTransitionOnNavigation"]);
 
     // An add-on with its own collection; test-data none; an add-on without one falls back to ninja-forms.
     r = run({ "plugin-slug": "ninja-forms-stripe" });
@@ -612,6 +615,15 @@ test("the E2E step: a failed or wrong setup stops it before Cypress; a good one 
     r = run({ "test-data": "none" });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.doesNotMatch(readFileSync(f.log, "utf8"), /nf-e2e-data-generator|nf-e2e generate/);
+    // Chrome for Testing gets no Electron switches, and a value from the job's environment
+    // never reaches Cypress for either browser (Electron gets exactly the step's own).
+    const electronArgs = () => readFileSync(join(d, "cypress-env.txt"), "utf8").split("\n").filter((l) => l.startsWith("ELECTRON_EXTRA_LAUNCH_ARGS="));
+    r = run({ browser: "chrome-for-testing" }, { ELECTRON_EXTRA_LAUNCH_ARGS: "--no-sandbox --enable-blink-features=ViewTransitionOnNavigation" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(electronArgs(), [], "chrome-for-testing: no ELECTRON_EXTRA_LAUNCH_ARGS");
+    r = run({}, { ELECTRON_EXTRA_LAUNCH_ARGS: "--no-sandbox --enable-blink-features=ViewTransitionOnNavigation" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(electronArgs(), ["ELECTRON_EXTRA_LAUNCH_ARGS=--disable-blink-features=ViewTransitionOnNavigation"], "electron: the job's value replaced");
     // A failing Cypress run fails the step.
     r = run({}, { FAKE_CYPRESS_RC: "3" });
     assert.equal(r.status, 3);

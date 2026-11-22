@@ -412,6 +412,16 @@ jobs:
           # file's, so the toolkit's own three excludes go in with it.
           config=video=false,screenshotOnRunFailure=true
           if [ -n "$EXCLUDE_SPEC" ]; then config="{\"video\":false,\"screenshotOnRunFailure\":true,\"excludeSpecPattern\":[\"cypress/**/util-*.js\",\"cypress/**/*-config.js\",\"cypress/support/**\",\"$EXCLUDE_SPEC\"]}"; fi
+          # Electron only: no cross-document view transitions. WordPress 7.0+
+          # turns them on in wp-admin (wp-admin/css/view-transitions.css:
+          # @view-transition { navigation: auto }), and Cypress 14.5.4's
+          # Electron 33 (Chromium 130) then crashes its renderer at random on
+          # a wp-admin navigation: SIGTRAP from a CHECK in
+          # blink::LayoutView::AddChild, building the ::view-transition tree
+          # (docs/SANDBOX.md). Only that browser feature is switched off, the
+          # site is unchanged; Chrome for Testing keeps it.
+          unset ELECTRON_EXTRA_LAUNCH_ARGS
+          if [ "$BROWSER" = electron ]; then export ELECTRON_EXTRA_LAUNCH_ARGS=--disable-blink-features=ViewTransitionOnNavigation; fi
           CYPRESS_pluginSlug="$PLUGIN_SLUG" "$SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress" run --browser "$BROWSER" --spec "$SPEC" --config "$config"
 
       # Screenshots of failed tests and the site's logs, also when the tests

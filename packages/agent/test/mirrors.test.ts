@@ -561,10 +561,10 @@ test("ensure() and the quota watchdog never interleave (one chain): a quota roun
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   const raw = eng.d.docker.raw.bind(eng.d.docker);
-  eng.d.docker.raw = async (args, t, s) => {
+  eng.d.docker.raw = async (args, t) => {
     if (args[0] === "run") { order.push("ensure:run"); await gate; }
     if (args[0] === "volume" && args[1] === "inspect") order.push("quota:measure");
-    return raw(args, t, s);
+    return raw(args, t);
   };
   const mm = await settled(eng.d);
   order.length = 0;
@@ -672,7 +672,7 @@ test("#27: purgeAll wipes every mirror under the lock, then starts what may run 
   const mm = new MirrorManager(eng.d, mirrorCatalog()); // a fresh CLI process: no quota round yet
   let sawLock = false;
   const raw = eng.d.docker.raw.bind(eng.d.docker);
-  eng.d.docker.raw = async (args, t, s) => { if (args[0] === "volume" && args[1] === "rm") sawLock = eng.lockFs.files.has("/run/sdrr/mirrors.lock"); return raw(args, t, s); };
+  eng.d.docker.raw = async (args, t) => { if (args[0] === "volume" && args[1] === "rm") sawLock = eng.lockFs.files.has("/run/sdrr/mirrors.lock"); return raw(args, t); };
   assert.deepEqual(await mm.purgeAll(), { purged: true, failed: [] });
   assert.ok(sawLock, "volumes are removed while the lock is held");
   assert.equal(eng.lockFs.files.size, 0, "released afterwards");
