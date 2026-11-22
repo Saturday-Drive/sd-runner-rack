@@ -40,9 +40,10 @@ job() {
 	# The REAL job container's args (images/job-run-args.ts: jobContainerArgs,
 	# checked; offline, the engine's default runtime): uid 61001, the job's
 	# memory, pids and /dev/shm, its env (tool cache, HOME), its four scratch
-	# mounts. 6g is what `memory: auto` gives one slot on the 8 GB class.
+	# mounts. 6g is what `memory: auto` gives one slot on the 8 GB class, and
+	# `cpus: auto` gives one slot every core (hostfacts.ts jobLimits).
 	jobs_n=$((${jobs_n:-0} + 1)); id="t-$jobs_n-$$"; s="$JOBROOT/$id"
-	mapfile -t a < <(SDRR_TEST_MEMORY="${SDRR_TEST_MEMORY:-6g}" node "$ROOT/images/job-run-args.ts" args "$JOBROOT" "$id" "$IMG" \
+	mapfile -t a < <(SDRR_TEST_MEMORY="${SDRR_TEST_MEMORY:-6g}" SDRR_TEST_CPUS="${SDRR_TEST_CPUS:-$(nproc)}" node "$ROOT/images/job-run-args.ts" args "$JOBROOT" "$id" "$IMG" \
 		env SDRR_STEPS_DIR=/home/runner/_work/.steps \
 		GITHUB_TOKEN=ghs_FAKE_RUNNER_TOKEN CYPRESS_GITHUB_TOKEN=ghs_FAKE_CYPRESS_TOKEN \
 		ACTIONS_RUNTIME_TOKEN=FAKE_RUNTIME_TOKEN NPM_TOKEN=npm_FAKE \
