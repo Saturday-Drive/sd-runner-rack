@@ -204,7 +204,8 @@ test("redact: tokens, JWTs, auth headers, SAS signatures, secret fields, long bl
 test("#46 review: redact removes RSA key parameters (.credentials_rsaparams fields), leaves ordinary log lines alone", () => {
   // Fake, deterministic base64 of the lengths a 2048-bit key has: modulus/d 344,
   // p/q/dp/dq/inverseQ 172 (under the 200-character blob rule, so this rule is what catches them).
-  const b64 = (seed: string, n: number) => Buffer.from(seed.repeat(n)).toString("base64").slice(0, n);
+  // Base64 text with + and / in it (so the escaped forms below really escape something).
+  const b64 = (seed: string, n: number) => (Buffer.from(seed.repeat(n)).toString("base64") + "+/").repeat(2).replace(/(.{7})/g, "$1+").slice(0, n);
   const v = { modulus: b64("m", 344), exponent: b64("e", 24), d: b64("d", 344), p: b64("p", 172), q: b64("q", 172), dp: b64("P", 172), dq: b64("Q", 172), inverseQ: b64("i", 171) + "=" };
   const json = JSON.stringify(v);
   const lines = [
@@ -213,13 +214,17 @@ test("#46 review: redact removes RSA key parameters (.credentials_rsaparams fiel
     JSON.stringify({ msg: json }), // escaped quotes: a JSON string inside a JSON log line
     `{"D": "${v.d.slice(0, 120)}`, // other case, cut-off line
     `{"dq":"${b64("x", 40).replace(/\+/g, "-").replace(/\//g, "_")}"}`, // base64url
+    JSON.stringify(v).replace(/\+/g, "\\u002B"), // System.Text.Json's escaping of +
+    JSON.stringify(v).replace(/\//g, "\\/"), // PHP json_encode's escaping of /
+    JSON.stringify({ outer: JSON.stringify({ msg: json }) }), // JSON in JSON in JSON: \\\"p\\\"
   ];
   for (const line of lines) {
     const out = redact(line);
     for (const [k, val] of Object.entries(v)) {
       for (const piece of [val.slice(0, 40), val.slice(-40, -2)]) assert.ok(!out.includes(piece), `${k} leaked from: ${line.slice(0, 40)}`);
     }
-    assert.ok(!/[A-Za-z0-9+/_-]{40,}/.test(out), `no long base64 left: ${out.slice(0, 120)}`);
+    // Nothing of a value is left, escapes included (12+ value characters in a row, \\u002B or \\/ counting as one).
+    assert.ok(!/(?:[A-Za-z0-9+/_-]|\\+u002[bB]|\\+\/){12,}/.test(out.replace(/REDACTED:field/g, "")), `no base64 left: ${out.slice(0, 160)}`);
     assert.match(out, /\[REDACTED:field\]/);
   }
   // The field names stay (so a log still says what was there).
