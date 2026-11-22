@@ -86,6 +86,8 @@ test("root's shape check (runnerConfigWireV) refuses anything but exactly three 
     ["url-safe base64", { ...wire, ".runner": "_-__" }],
     ["unpadded base64", { ...wire, ".runner": "e30" }],
     ["base64 with junk", { ...wire, ".runner": "e30=\n" }],
+    ["non-canonical padding bits (one =)", { ...wire, ".runner": "e31=" }],
+    ["non-canonical padding bits (two =)", { ...wire, ".runner": "QR==" }],
   ];
   for (const [what, v] of cases) {
     assert.equal(runnerConfigWireV(v).ok, false, what);

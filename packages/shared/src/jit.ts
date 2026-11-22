@@ -132,8 +132,12 @@ export function runnerConfigWire(files: ReadonlyArray<{ name: RunnerConfigFile; 
 
 /** Longest wire value: canonical base64 of RUNNER_CONFIG_FILE_MAX bytes. */
 const WIRE_MAX = Math.ceil(RUNNER_CONFIG_FILE_MAX / 3) * 4;
-/** Canonical, padded standard base64: one exact byte string per value. */
-const CANONICAL_B64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+/**
+ * Canonical, padded standard base64: the alphabet, the padding, and the
+ * unused bits before the padding zero (so each byte string has exactly one
+ * spelling: "e30=" yes, "e31=" no).
+ */
+const CANONICAL_B64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
 
 /**
  * Root side, the IPC message's shape only: an object with exactly the three

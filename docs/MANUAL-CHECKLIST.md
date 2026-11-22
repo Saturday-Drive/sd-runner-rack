@@ -865,11 +865,11 @@ $D ps --filter name=sdrr-job- --format '{{.Names}}  {{.Status}}  {{.Command}}'
 j="$($D ps --filter name=sdrr-job- --format '{{.Names}}' | grep -v -- '-st-' | head -1)"; echo "$j"
 sudo ls -ln "/var/lib/sdrr/scratch/${j#sdrr-job-}/cfg"
 sudo grep -h -E 'Unhandled exception|connectionData|Listening for Jobs|Connected to GitHub|Session' "/var/lib/sdrr/scratch/${j#sdrr-job-}/diag/"Runner_*.log | tail -20
-sudo journalctl -u sdrr-agent --since -15min -o cat | grep -E 'warm runner|refused|JIT config|exit'
+sudo journalctl -u sdrr-agent -u sdrr-agent-net --since -15min -o cat | grep -E 'warm runner|refused|JIT config|bad_jit_config|exit'
 ```
 
-**Expect:** one `sdrr-job-<slot>-<id>` container `Up` with the command `"/home/runner/bin/Runner.Listener run"` (no `run.sh`, no `--jitconfig`); `cfg` holds exactly `.runner`, `.credentials` and `.credentials_rsaparams`, mode `-rw-------`, owner `61001 61001`; the runner log shows it connected and listening, and no `Unhandled exception`; the journal says `warm runner sdrr-<id>-0-1 (base) started` and no `refused`. In the org's runner group page the runner shows **Idle**.
-If instead the container keeps being replaced every few seconds: the journal's `done ... exit <n>` and the `Runner_*.log` say why (an `Unhandled exception` at start means the config files are wrong; a `refused: the JIT config must hold exactly ...` means GitHub's JIT config has other files than the three, which refuses every job: report it).
+**Expect:** one `sdrr-job-<slot>-<id>` container `Up` with the command `"/home/runner/bin/Runner.Listener run"` (no `run.sh`, no `--jitconfig`); `cfg` holds exactly `.runner`, `.credentials` and `.credentials_rsaparams`, mode `-rw-------`, owner `61001 61001`; the runner log shows it connected and listening, and no `Unhandled exception`; the journal says `warm runner sdrr-<id>-0-1 (base) started`, with no `refused` and no `bad_jit_config`. In the org's runner group page the runner shows **Idle**.
+If instead the container keeps being replaced every few seconds: the journal's `done ... exit <n>` and the `Runner_*.log` say why (an `Unhandled exception` at start means the config files are wrong; a net-side `jit failed: bad_jit_config: the JIT config must hold exactly ...` (and root's `broker error (not retryable, reported)` with the same text) means GitHub's JIT config has other files than the three, which refuses every job: report it).
 🔶 → ✅ for "the runner starts from the agent's `_cfg` files" (ARCHITECTURE job lifecycle step 4, SANDBOX "Each job's container") only when all of this holds.
 
 Then, in a scratch private repo in the group (or a branch of a pilot repo), run:
