@@ -232,8 +232,8 @@ export function collectDiag(scratch: string, log: (m: string) => void, maxTotal:
 }
 
 /**
- * Write the runner's config files (decodeJitConfig in @sdrr/shared: exactly
- * .runner, .credentials and .credentials_rsaparams, checked) into a FRESH
+ * Write the runner's config files (blobs the net side decoded with
+ * decodeJitConfig; root checked only their shape, runnerConfigBytes) into a FRESH
  * job scratch's `cfg`, mounted at /home/runner/_cfg, where the image's
  * links point (#40). Called after makeScratch and before `docker run`, so
  * no job code has run yet and nothing can have swapped a path; still

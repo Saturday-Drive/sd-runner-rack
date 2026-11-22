@@ -8,8 +8,9 @@
  *      free disk, and run the QUICK discovery self-test in a real job
  *      container. Any failure: unhealthy, and /jit is never called.
  *   3. POST /jit (signed). The broker decides group, name and labels.
- *   4. The JIT config is decoded and checked (decodeJitConfig: exactly the
- *      runner's three config files; anything else: refused, no runner). A
+ *   4. The net side decoded and checked the JIT config (decodeJitConfig) and
+ *      sends only the runner's three files as blobs; root checks their shape
+ *      (runnerConfigBytes; anything else: unhealthy, no runner). A
  *      fresh scratch dir, the three files written into its `cfg` (0600, the
  *      runner's uid; mounted at /home/runner/_cfg, where the image links
  *      them), and a fresh hardened container (checked flag by flag before it
@@ -34,11 +35,11 @@
  * Log upload happens elsewhere, in the background (spool.ts).
  */
 
-import type { Flavor, JitResponse } from "@sdrr/shared";
+import type { Flavor, RunnerJit } from "@sdrr/shared";
 import {
   containerArgsProblems, jobContainerArgs, printable, type HostFacts, type Mirror, type RackRuntime, type RulesetSpec,
 } from "@sdrr/isolation";
-import { JitConfigError, RUNNER_USER, decodeJitConfig, labelFlavor, labelRamProblems, richestFlavor } from "@sdrr/shared";
+import { BAD_JIT_CONFIG, JitConfigError, RUNNER_USER, labelFlavor, labelRamProblems, richestFlavor, runnerConfigBytes } from "@sdrr/shared";
 import { checkEngine, checkRules, ensureRules, runSelftest, type CheckResult, type SelftestDeps } from "./checks.ts";
 import type { ForwardDecision } from "./forward.ts";
 import { BrokerError } from "./broker.ts";
@@ -94,7 +95,7 @@ export interface JobConfig {
 export interface JobDeps {
   exec: Exec;
   docker: Docker;
-  broker: { jit(slot: number): Promise<JitResponse> };
+  broker: { jit(slot: number): Promise<RunnerJit> };
   registry: Registry;
   images: ImageManager;
   scratch: ScratchDeps & { root: string };
@@ -321,10 +322,13 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
   const pf = await d.preflightLock(() => preflight(d, c));
   if (!pf.ok) return pf.waiting !== undefined && !pf.problems.length ? { kind: "waiting", reason: pf.waiting } : { kind: "unhealthy", problems: pf.problems };
 
-  let jit: JitResponse;
+  let jit: RunnerJit;
   try { jit = await d.broker.jit(slot); } catch (e) {
     const be = e instanceof BrokerError ? e : null;
-    return { kind: "broker_error", error: printable(String((e as Error).message ?? e), 300), code: be ? be.code : null, status: be ? be.status : null };
+    // The net side refused the JIT config (decodeJitConfig): a fault, so the
+    // machine is reported unhealthy and backs off (agent.ts brokerErrorAction).
+    const code = be ? be.code : e instanceof JitConfigError ? BAD_JIT_CONFIG : null;
+    return { kind: "broker_error", error: printable(String((e as Error).message ?? e), 300), code, status: be ? be.status : null };
   }
 
   if (!jit.labels.includes(c.rackLabel)) {
@@ -344,13 +348,14 @@ export async function runOneJob(d: JobDeps, c: JobConfig, slot: number): Promise
   // heartbeat) and the machine disagree, so no runner starts on it.
   const notReady = labelledFlavors(jit.labels).filter((f) => !d.images.ready(f as Flavor));
   if (notReady.length) return { kind: "refused", problems: [`runner labels ask for ${notReady.map((f) => `img-${f}`).join(", ")}, but that image isn't ready here (the broker labels from the last heartbeat): no runner started`] };
-  // The runner's config files, checked before anything is created (fail
-  // closed: exactly the three files, each a JSON object). The messages name
-  // files and counts only, never content.
-  let runnerConfig: ReturnType<typeof decodeJitConfig>;
-  try { runnerConfig = decodeJitConfig(jit.encoded_jit_config); } catch (e) {
-    const why = e instanceof JitConfigError ? e.message : "the JIT config couldn't be decoded";
-    return { kind: "refused", problems: [`${why}: no runner started for ${jit.runner_name}`] };
+  // The runner's config files as bytes. The net side already decoded and
+  // checked the JIT config; root only re-checks the IPC shape (exactly the
+  // three names, 1..8 KiB each) and never parses their content. Failing
+  // that is an isolation-side fault (unhealthy), never a guess.
+  let runnerConfig: ReturnType<typeof runnerConfigBytes>;
+  try { runnerConfig = runnerConfigBytes(jit.runner_config); } catch (e) {
+    const why = e instanceof JitConfigError ? e.message : "the runner config couldn't be read";
+    return { kind: "unhealthy", problems: [`${why}: no runner started for ${jit.runner_name}`] };
   }
 
   const id = `${slot}-${d.newId()}`;

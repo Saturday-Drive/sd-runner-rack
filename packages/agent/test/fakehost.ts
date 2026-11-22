@@ -119,7 +119,7 @@ function mountSource(runArgs: string[], dst: string): string | null {
 export function fakeHost(k: HostKnobs = {}) {
   const containers = new Map<string, string[]>(); // name -> run args
   /** What each job container's runner found in _cfg when it started (file -> text, mode). */
-  const runnerConfigs = new Map<string, Record<string, { text: string; mode: number }>>();
+  const runnerConfigs = new Map<string, Record<string, { text: string; mode: number; bytes: Buffer }>>();
   const killed: string[] = [];
   const alive = new Set<string>(); // containers `docker ps -a` would list
   const present = new Set(k.presentImages ?? [BASE_IMAGE, NODE_IMAGE, ...MIRROR_IMAGES]);
@@ -208,10 +208,10 @@ export function fakeHost(k: HostKnobs = {}) {
       // Like Runner.Listener at start (#40): the three config files from the
       // _cfg mount, or abort with 134 before anything else (HostContext).
       const cfg = mountSource(runArgs, "/home/runner/_cfg");
-      const files: Record<string, { text: string; mode: number }> = {};
+      const files: Record<string, { text: string; mode: number; bytes: Buffer }> = {};
       for (const f of [".runner", ".credentials", ".credentials_rsaparams"]) {
         const p = cfg ? join(cfg, f) : null;
-        if (p && existsSync(p)) files[f] = { text: readFileSync(p, "utf8"), mode: statSync(p).mode & 0o7777 };
+        if (p && existsSync(p)) files[f] = { text: readFileSync(p, "utf8"), mode: statSync(p).mode & 0o7777, bytes: readFileSync(p) };
       }
       runnerConfigs.set(name, files);
       if (Object.keys(files).length !== 3) return { code: 0, stdout: "134\n", stderr: "" };

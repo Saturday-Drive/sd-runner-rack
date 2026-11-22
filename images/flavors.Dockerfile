@@ -179,8 +179,8 @@ RUN set -eux; \
     # (actions/runner v2.338.2 src/Runner.Common/HostContext.cs 222 ->
     # 302-304: .NET's File.Exists is true for these links while their target
     # is missing, so it aborts). With a read-only root they live in the _cfg
-    # scratch mount behind these links. So the agent decodes the JIT config
-    # itself, writes every file into _cfg, and starts `bin/Runner.Listener
+    # scratch mount behind these links. So the agent (its net side decodes
+    # the JIT config, root writes the files unread) puts every file into _cfg, and starts `bin/Runner.Listener
     # run` WITHOUT --jitconfig, and never run.sh (it copies run-helper.sh into
     # this read-only directory and exits): the one-time config never appears
     # on a command line or in an environment. A missing file makes the

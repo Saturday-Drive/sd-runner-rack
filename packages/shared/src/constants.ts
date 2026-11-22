@@ -107,7 +107,7 @@ export const SIGNATURE_WINDOW_S = 300;
 /**
  * The environment variable that USED to carry a JIT config into the job
  * container (until #40). Nothing passes it any more: the agent writes the
- * runner's config files into the job's `_cfg` scratch (decodeJitConfig,
+ * runner's config files into the job's `_cfg` scratch (the net side decodes them,
  * docs/ARCHITECTURE.md "Job lifecycle" step 4). Kept so the container
  * checker refuses it by name and the redaction still catches the old form.
  */

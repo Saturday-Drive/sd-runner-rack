@@ -129,7 +129,8 @@ test("status file: versions are optional, but strict when present", () => {
 
 // ---------------------------------------------------------------- IPC
 
-const JIT = { runner_name: "sdrr-abcdefgh23-0-1", labels: ["self-hosted"], encoded_jit_config: "ZmFrZS1qaXQ=", expires_at: "2026-11-19T12:10:00Z" };
+// What root gets for a /jit since #40: the three runner files as blobs (the net side decoded the config).
+const JIT = { runner_name: "sdrr-abcdefgh23-0-1", labels: ["self-hosted"], expires_at: "2026-11-19T12:10:00Z", runner_config: { ".runner": "e30=", ".credentials": "e30=", ".credentials_rsaparams": "e30=" } };
 
 test("ipc: every root message kind parses; unknown ops, extra fields and bad values are refused", () => {
   const good = [
@@ -166,6 +167,8 @@ test("ipc: net answers are validated (a JitResponse the contract refuses is refu
   const bad: unknown[] = [
     { v: 1, type: "response", id: 1, ok: true, op: "jit", jit: { ...JIT, runner_name: "not-ours" } },
     { v: 1, type: "response", id: 1, ok: true, op: "jit", jit: { ...JIT, extra: 1 } },
+    { v: 1, type: "response", id: 1, ok: true, op: "jit", jit: { ...JIT, encoded_jit_config: "ZmFrZS1qaXQ=" } },
+    { v: 1, type: "response", id: 1, ok: true, op: "jit", jit: { ...JIT, runner_config: { ...JIT.runner_config, ".env": "e30=" } } },
     { v: 1, type: "response", id: 1, ok: true, op: "jit" },
     { v: 1, type: "response", id: 1, ok: true, op: "heartbeat", heartbeat: { status: "approved" } },
     { v: 1, type: "response", id: 1, ok: false, error: { code: "x", status: 409, message: `token ${leak}` } },

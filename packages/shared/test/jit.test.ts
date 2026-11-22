@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { JitConfigError, RUNNER_CONFIG_FILES, RUNNER_CONFIG_FILE_MAX, decodeJitConfig } from "../src/index.ts";
+import { JitConfigError, RUNNER_CONFIG_FILES, RUNNER_CONFIG_FILE_MAX, decodeJitConfig, runnerConfigBytes, runnerConfigWire, runnerConfigWireV, runnerJitOf } from "../src/index.ts";
 
 const b64 = (s: string) => btoa(s);
 const SECRET = "c2VjcmV0LXZhbHVlLW5ldmVyLWxvZ2dlZA";
@@ -52,5 +52,43 @@ test("anything else is refused, and the error never carries a value (negative ca
       assert.ok(!(e as Error).message.includes(SECRET) && !(e as Error).message.includes("passwd"), `${what}: the message carries content`);
       return true;
     }, what);
+  }
+});
+
+test("the wire form (net -> root): the net side's files round-trip byte for byte; runnerJitOf never carries the encoded config", () => {
+  const files = decodeJitConfig(enc(FILES));
+  const wire = runnerConfigWire(files);
+  assert.deepEqual(Object.keys(wire).sort(), [...RUNNER_CONFIG_FILES].sort());
+  assert.ok(runnerConfigWireV(wire).ok);
+  const back = runnerConfigBytes(wire);
+  for (let i = 0; i < 3; i++) assert.deepEqual([...back[i]!.bytes], [...files[i]!.bytes]);
+  // Root writes whatever bytes it got: content that isn't JSON passes the shape check (root never parses it).
+  assert.ok(runnerConfigWireV({ ...wire, ".runner": btoa("\xff\x00{") }).ok);
+  const rj = runnerJitOf({ runner_name: "sdrr-abcdefghij-0-1", labels: ["sd-rack"], expires_at: "2026-11-19T12:10:00Z", encoded_jit_config: enc(FILES) });
+  assert.ok(!("encoded_jit_config" in rj) && !JSON.stringify(rj).includes(enc(FILES).slice(0, 40)));
+  // The net side refuses a bad config before anything could be sent.
+  assert.throws(() => runnerJitOf({ runner_name: "sdrr-abcdefghij-0-1", labels: ["sd-rack"], expires_at: "2026-11-19T12:10:00Z", encoded_jit_config: enc({ ...FILES, ".env": b64("{}") }) }), JitConfigError);
+});
+
+test("root's shape check (runnerConfigWireV) refuses anything but exactly three named blobs of 1..8 KiB (negative cases)", () => {
+  const wire = runnerConfigWire(decodeJitConfig(enc(FILES)));
+  const max = btoa("a".repeat(RUNNER_CONFIG_FILE_MAX));
+  assert.ok(runnerConfigWireV({ ...wire, ".runner": max }).ok, "exactly 8 KiB is fine");
+  const cases: Array<[string, unknown]> = [
+    ["not an object", "x"], ["an array", [wire]], ["null", null],
+    ["an extra name", { ...wire, ".env": "e30=" }],
+    ["a missing name", { ".runner": wire[".runner"], ".credentials": wire[".credentials"] }],
+    ["a renamed one", { ".runner": wire[".runner"], ".credentials": wire[".credentials"], ".rsa": wire[".credentials_rsaparams"] }],
+    ["an oversize blob (8 KiB + 1)", { ...wire, ".runner": btoa("a".repeat(RUNNER_CONFIG_FILE_MAX + 1)) }],
+    ["an empty blob", { ...wire, ".runner": "" }],
+    ["not bytes (a number)", { ...wire, ".runner": 5 }],
+    ["not bytes (an object)", { ...wire, ".runner": { a: 1 } }],
+    ["url-safe base64", { ...wire, ".runner": "_-__" }],
+    ["unpadded base64", { ...wire, ".runner": "e30" }],
+    ["base64 with junk", { ...wire, ".runner": "e30=\n" }],
+  ];
+  for (const [what, v] of cases) {
+    assert.equal(runnerConfigWireV(v).ok, false, what);
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) assert.throws(() => runnerConfigBytes(v as never), JitConfigError, what);
   }
 });

@@ -24,7 +24,8 @@
  *   node images/job-run-args.ts fake-jit <scratch-root> <id> [marker]
  *       a syntactically valid but FAKE JIT config (dummy runner settings, a
  *       fresh throwaway RSA key), decoded and written into <id>/cfg by the
- *       agent's own code (decodeJitConfig, writeRunnerConfig), as the agent
+ *       agent's own code on both sides (the net side's runnerJitOf, i.e.
+ *       decodeJitConfig, then root's runnerConfigBytes and writeRunnerConfig), as the agent
  *       does before `docker run` (0600; not root here, so the caller hands
  *       them to the runner uid 61001, as the agent's chown does). Prints
  *       the encoded (fake) config, for the --jitconfig negative tests.
@@ -36,7 +37,7 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { containerArgsProblems, jobContainerArgs } from "../packages/isolation/src/container.ts";
-import { decodeJitConfig } from "../packages/shared/src/index.ts";
+import { runnerConfigBytes, runnerJitOf } from "../packages/shared/src/index.ts";
 import { writeRunnerConfig } from "../packages/agent/src/scratch.ts";
 
 const DNS = "10.214.0.53";
@@ -103,7 +104,9 @@ function fakeJitConfig(marker = "sdrr-fake-jit"): string {
     process.stdout.write(`${out.join("\n")}\n`);
   } else if (mode === "fake-jit") {
     const encoded = fakeJitConfig(rest[0] ?? randomBytes(4).toString("hex"));
-    writeRunnerConfig(dir, decodeJitConfig(encoded), { uid: 61001, gid: 61001 }, { chown: null, log: (m) => process.stderr.write(`${m}\n`) });
+    // As in the agent: the net side decodes (runnerJitOf), root writes the blobs unread.
+    const rj = runnerJitOf({ runner_name: "sdrr-abcdefghij-0-1", labels: ["sd-rack"], expires_at: "2026-11-19T12:10:00Z", encoded_jit_config: encoded });
+    writeRunnerConfig(dir, runnerConfigBytes(rj.runner_config), { uid: 61001, gid: 61001 }, { chown: null, log: (m) => process.stderr.write(`${m}\n`) });
     // Fake, so it may be printed: the negative tests hand it to --jitconfig.
     process.stdout.write(`${encoded}\n`);
   } else die(`unknown mode ${mode}`);

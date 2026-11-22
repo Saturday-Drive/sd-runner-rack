@@ -12,21 +12,34 @@
  * (src/Runner.Common/HostContext.cs 222 -> LoadDefaultUserAgents 302-346)
  * because .NET's File.Exists is true for a link whose target is missing: it
  * aborts before `--jitconfig` is handled (reproduced in the built image,
- * images/test-flavors-runtime.sh). So the root agent decodes the config with
- * this function and writes the files into the job's `_cfg` scratch before
- * the runner starts; nothing secret is ever on a command line or in an
- * environment.
+ * images/test-flavors-runtime.sh). So the files are written into the job's
+ * `_cfg` scratch before the runner starts; nothing secret is ever on a
+ * command line or in an environment.
  *
- * Fail closed: exactly RUNNER_CONFIG_FILES, each a non-empty base64 value
- * that decodes to a JSON object (the runner parses every one as JSON), each
- * at most RUNNER_CONFIG_FILE_MAX bytes. Errors never carry the content.
+ * Who does what (the privilege split: root never parses a broker response):
+ *   - the NET side (sdrr-agent-net) decodes GitHub's config with
+ *     decodeJitConfig, the one validator: exactly RUNNER_CONFIG_FILES, each a
+ *     non-empty base64 value that decodes to a JSON object (the runner parses
+ *     every one as JSON), each at most RUNNER_CONFIG_FILE_MAX bytes. Errors
+ *     never carry the content. A config it refuses is never sent to root.
+ *     It then sends root the three files as opaque byte blobs
+ *     (runnerConfigWire: the IPC's own base64 of the bytes, re-encoded by
+ *     the net side), never the encoded config itself;
+ *   - ROOT checks only the IPC message's shape (runnerConfigWireV: exactly
+ *     those three names, each canonical base64 of 1..RUNNER_CONFIG_FILE_MAX
+ *     bytes) and turns the transport base64 back into bytes
+ *     (runnerConfigBytes). It never parses the files' content: it writes
+ *     them unread (the agent's writeRunnerConfig).
  * 🔶 That GitHub's real JIT config holds exactly these three files is
  * checked at the first real runner start (docs/MANUAL-CHECKLIST.md 12.1);
  * a fourth file would refuse every job (safe, and loud).
  *
- * Runtime-neutral (atob, TextDecoder): the agent uses it, tests and the
- * flavor contract (images/flavors.json `jitConfigFiles`) check against it.
+ * Runtime-neutral (atob, btoa, TextDecoder): both agent processes use it;
+ * tests and the flavor contract (images/flavors.json `jitConfigFiles`) check
+ * against it.
  */
+
+import { err, ok, type Validator } from "./validate.ts";
 
 /** The files a JIT config must hold, in the order they're written. Same as images/flavors.json `jitConfigFiles`. */
 export const RUNNER_CONFIG_FILES = [".runner", ".credentials", ".credentials_rsaparams"] as const;
@@ -35,6 +48,13 @@ export type RunnerConfigFile = (typeof RUNNER_CONFIG_FILES)[number];
 export const RUNNER_CONFIG_FILE_MAX = 8192;
 
 export class JitConfigError extends Error {}
+
+/**
+ * The agent-socket error code for a JIT config the net side refused. Not a
+ * broker code: root reports it as a fault (unhealthy, backed off), never as
+ * "unreachable", so a format change at GitHub is loud.
+ */
+export const BAD_JIT_CONFIG = "bad_jit_config";
 
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
@@ -84,6 +104,66 @@ export function decodeJitConfig(encoded: string): Array<{ name: RunnerConfigFile
     if (!bytes || bytes.length === 0) throw new JitConfigError(`JIT config file ${name} is not base64`);
     if (bytes.length > RUNNER_CONFIG_FILE_MAX) throw new JitConfigError(`JIT config file ${name} is over ${RUNNER_CONFIG_FILE_MAX} bytes`);
     if (!jsonObject(bytes)) throw new JitConfigError(`JIT config file ${name} is not a JSON object`);
+    return { name, bytes };
+  });
+}
+
+// ---------------------------------------------------------------- the IPC wire form
+
+/**
+ * The runner config as it crosses the agent socket: each file's BYTES as
+ * standard padded base64 (the IPC is JSON lines, so bytes need a text form;
+ * the net side encodes them itself). Root never sees the encoded JIT config.
+ */
+export type RunnerConfigWire = Record<RunnerConfigFile, string>;
+
+function toB64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+/** Net side: decodeJitConfig's checked files as their wire form. */
+export function runnerConfigWire(files: ReadonlyArray<{ name: RunnerConfigFile; bytes: Uint8Array }>): RunnerConfigWire {
+  const out: Partial<RunnerConfigWire> = {};
+  for (const f of files) out[f.name] = toB64(f.bytes);
+  return out as RunnerConfigWire;
+}
+
+/** Longest wire value: canonical base64 of RUNNER_CONFIG_FILE_MAX bytes. */
+const WIRE_MAX = Math.ceil(RUNNER_CONFIG_FILE_MAX / 3) * 4;
+/** Canonical, padded standard base64: one exact byte string per value. */
+const CANONICAL_B64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * Root side, the IPC message's shape only: an object with exactly the three
+ * names, each canonical base64 of 1..RUNNER_CONFIG_FILE_MAX bytes. Nothing
+ * about the content is looked at.
+ */
+export const runnerConfigWireV: Validator<RunnerConfigWire> = (v, path) => {
+  const p = path ?? "runner_config";
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return err(`${p}: must be an object`);
+  const keys = Object.keys(v);
+  const want: readonly string[] = RUNNER_CONFIG_FILES;
+  if (keys.length !== want.length || !want.every((k) => keys.includes(k))) return err(`${p}: must hold exactly ${want.join(", ")}`);
+  for (const k of want) {
+    const s = (v as Record<string, unknown>)[k];
+    const bad = `${p}.${k}: must be base64 of 1..${RUNNER_CONFIG_FILE_MAX} bytes`;
+    if (typeof s !== "string" || s.length === 0 || s.length > WIRE_MAX || !CANONICAL_B64.test(s)) return err(bad);
+    const n = (s.length / 4) * 3 - (s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0);
+    if (n < 1 || n > RUNNER_CONFIG_FILE_MAX) return err(bad);
+  }
+  return ok(v as RunnerConfigWire);
+};
+
+/** Root side: the wire form back to bytes (shape-checked again), in RUNNER_CONFIG_FILES order. No content parsing. */
+export function runnerConfigBytes(w: RunnerConfigWire): Array<{ name: RunnerConfigFile; bytes: Uint8Array }> {
+  const r = runnerConfigWireV(w);
+  if (!r.ok) throw new JitConfigError(r.error);
+  return RUNNER_CONFIG_FILES.map((name) => {
+    const bin = atob(w[name]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return { name, bytes };
   });
 }

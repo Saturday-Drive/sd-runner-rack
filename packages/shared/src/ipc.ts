@@ -24,19 +24,26 @@
  * closed).
  *
  *   root asks            net answers
- *   jit {slot}           a validated JitResponse, or a broker error
+ *   jit {slot}           a RunnerJit: the broker's name, labels and deadline,
+ *                        and the runner's three config files as opaque byte
+ *                        blobs (the net side decoded and checked the JIT
+ *                        config, decodeJitConfig; root checks only this
+ *                        shape and writes the bytes unread), or an error
  *   heartbeat {body}     a validated HeartbeatResponse, or an error
  *   logs {entry}         ok once the broker stored that spool entry (the net
  *                        side reads it from the spool, which it can read but
  *                        not write; root deletes it afterwards)
  *   status {body}        ok once the status file is written
  *
- * The JIT config crosses ONLY this socket: never argv, a file or a log line.
+ * The runner's credentials from the JIT config cross ONLY this socket (as
+ * those three blobs; the encoded config itself never reaches root): never
+ * argv, an environment or a log line. Root's only file of them is the job's
+ * own `_cfg` scratch.
  *
  * Runtime-neutral (validators only): the socket code is in packages/agent.
  */
 
-import { heartbeatRequest, heartbeatResponse, jitResponse, type HeartbeatRequest, type HeartbeatResponse, type JitResponse } from "./api.ts";
+import { heartbeatRequest, heartbeatResponse, runnerJit, type HeartbeatRequest, type HeartbeatResponse, type RunnerJit } from "./api.ts";
 import { agentStatus, looksLikeSecret, type AgentStatus } from "./agent-status.ts";
 import { MACHINE_ID_RE } from "./labels.ts";
 import { err, int, literal, nullable, object, str, type Result, type Validator } from "./validate.ts";
@@ -73,7 +80,7 @@ export interface IpcError { code: string; status: number | null; message: string
 
 export type NetMessage =
   | { v: 1; type: "hello"; machine_id: string; signature: string }
-  | { v: 1; type: "response"; id: number; ok: true; op: "jit"; jit: JitResponse }
+  | { v: 1; type: "response"; id: number; ok: true; op: "jit"; jit: RunnerJit }
   | { v: 1; type: "response"; id: number; ok: true; op: "heartbeat"; heartbeat: HeartbeatResponse }
   | { v: 1; type: "response"; id: number; ok: true; op: "logs" | "status" }
   | { v: 1; type: "response"; id: number; ok: false; error: IpcError };
@@ -109,7 +116,7 @@ const ROOT_SHAPES: Record<string, Validator<unknown>> = {
 
 const NET_SHAPES: Record<string, Validator<unknown>> = {
   hello: object({ v: v1, type: literal("hello"), machine_id: str({ pattern: MACHINE_ID_RE }), signature: str({ min: 86, max: 86, pattern: /^[A-Za-z0-9_-]+$/ }) }),
-  jit: object({ v: v1, type: literal("response"), id: reqId, ok: literal(true), op: literal("jit"), jit: jitResponse }),
+  jit: object({ v: v1, type: literal("response"), id: reqId, ok: literal(true), op: literal("jit"), jit: runnerJit }),
   heartbeat: object({ v: v1, type: literal("response"), id: reqId, ok: literal(true), op: literal("heartbeat"), heartbeat: heartbeatResponse }),
   done: object({ v: v1, type: literal("response"), id: reqId, ok: literal(true), op: literal("logs", "status") }),
   error: object({ v: v1, type: literal("response"), id: reqId, ok: literal(false), error: ipcError }),
