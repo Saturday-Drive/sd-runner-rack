@@ -556,6 +556,10 @@ export const E2E_BODY: readonly string[] = [
   "[ \"$(node -p 'require(\"cypress/package.json\").version')\" = \"$(node -p 'require(process.env.SDRR_WP_E2E_TOOLKIT + \"/node_modules/cypress/package.json\").version')\" ] || { echo \"::error::the repo's own cypress package is not the image's version (the baked binary is the only one)\"; exit 1; }",
   "config=video=false,screenshotOnRunFailure=true",
   "if [ -n \"$EXCLUDE_SPEC\" ]; then config=\"{\\\"video\\\":false,\\\"screenshotOnRunFailure\\\":true,\\\"excludeSpecPattern\\\":[\\\"cypress/**/util-*.js\\\",\\\"cypress/**/*-config.js\\\",\\\"cypress/support/**\\\",\\\"$EXCLUDE_SPEC\\\"]}\"; fi",
+  // Electron only: no cross-document view transitions (its Chromium 130
+  // crashes the renderer on WordPress 7's wp-admin navigations; SANDBOX.md).
+  "unset ELECTRON_EXTRA_LAUNCH_ARGS",
+  "if [ \"$BROWSER\" = electron ]; then export ELECTRON_EXTRA_LAUNCH_ARGS=--disable-blink-features=ViewTransitionOnNavigation; fi",
   "CYPRESS_pluginSlug=\"$PLUGIN_SLUG\" \"$SDRR_WP_E2E_TOOLKIT/node_modules/.bin/cypress\" run --browser \"$BROWSER\" --spec \"$SPEC\" --config \"$config\"",
 ];
 

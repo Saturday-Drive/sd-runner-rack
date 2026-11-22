@@ -103,6 +103,11 @@ check_job() { # <name> <spec files that must run> <ctx args...>
 		out_contains "$out" "$step" && ok || bad "$name: no '$step'"
 	done
 	out_contains "$out" "All specs passed!" && ok || bad "$name: the fixture specs didn't pass"
+	# First time: the toolkit's config retries a failed test twice (runMode 2),
+	# which once hid a fixture test that failed every first attempt.
+	# Any retry here is a failure of this check, never a pass.
+	if out_contains "$out" "(Attempt 1 of"; then bad "$name: a test passed only on a Cypress retry"; else ok; fi
+	if out_contains "$out" "Renderer process just crashed"; then bad "$name: the Electron renderer crashed"; else ok; fi
 	out_contains "$out" "($nspecs of $nspecs)" && ok || bad "$name: not $nspecs spec file(s) run"
 	out_contains "$out" "precli: 'env -C /tmp/sdrr-wp/core '" && ok || bad "$name: cypress.config.js precli"
 	out_contains "$out" "baseUrl: 'http://127.0.0.1:8888'" && ok || bad "$name: cypress.config.js baseUrl"
