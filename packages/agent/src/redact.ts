@@ -26,6 +26,14 @@ const RULES: Array<[RegExp, string]> = [
   [/([?&](?:sig|se|sv|sp|skoid|sktid|skt|ske|sks|skv)=)[^&\s"']+/gi, "sas"],
   // Known secret-bearing JSON/env fields.
   [/("(?:AccessToken|accessToken|access_token|token|Token|jitconfig|encoded_jit_config|ACTIONS_RUNTIME_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN|privateKey|private_key)"\s*:\s*")[^"]+(")/g, "field"],
+  // RSA key parameters as JSON fields (the runner's .credentials_rsaparams:
+  // modulus, exponent, d, p, q, dp, dq, inverseQ), in case that file or a
+  // dump of it ever reaches a log. Only with a long base64/base64url value
+  // (20+ characters), so `"p": "page-2"` stays; p, q, dp, dq of a 2048-bit
+  // key are ~172 characters, under the 200 of the blob rule below. Also
+  // matched with escaped quotes (a JSON string inside a JSON log line) and
+  // with the closing quote cut off (a truncated line).
+  [/(\\?"(?:modulus|exponent|d|p|q|dp|dq|inverseQ)\\?"\s*:\s*\\?")[A-Za-z0-9+/_-]{20,}={0,2}(\\?"?)/gi, "field"],
   [/\b((?:ACTIONS_RUNTIME_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN|GITHUB_TOKEN|SDRR_JIT_CONFIG)\s*[=:]\s*)\S+/g, "env"],
   // Long base64 blobs (an encoded JIT config is several hundred chars).
   [/\b[A-Za-z0-9+/]{200,}={0,2}/g, "blob"],

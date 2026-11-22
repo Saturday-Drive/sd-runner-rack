@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { RUNNER_CONFIG_FILES } from "@sdrr/shared";
 import { SCRATCH_MOUNTS, printable } from "@sdrr/isolation";
 
 /**
@@ -242,13 +243,24 @@ export function collectDiag(scratch: string, log: (m: string) => void, maxTotal:
  * reads them, and rewrites .runner when GitHub renames the runner
  * (actions/runner v2.338.2 src/Runner.Listener/JobDispatcher.cs 975-993).
  * On the SSD with the rest of the scratch (never tmpfs), deleted with it.
+ * The names must be exactly RUNNER_CONFIG_FILES, each once (checked here
+ * too, before anything is written, so the writer stands on its own and
+ * doesn't rely on its callers' decodeJitConfig/runnerConfigBytes checks).
  * Throws on any problem; the caller then starts no runner.
  */
 export function writeRunnerConfig(scratch: string, files: ReadonlyArray<{ name: string; bytes: Uint8Array }>, owner: ScratchOwner, deps: ScratchDeps): void {
+  const want: readonly string[] = RUNNER_CONFIG_FILES;
+  const names = files.map((f) => f.name);
+  // Exactly the three names, each once: same count, no duplicate, nothing else.
+  // The error names no file content, only that the set is wrong.
+  if (names.length !== want.length || new Set(names).size !== names.length || !names.every((n) => want.includes(n))) {
+    throw new Error(`bad runner config file names: want exactly ${want.join(", ")}, each once`);
+  }
   const dir = scratchPath(scratch, "cfg", "dir", deps.log);
   if (!dir) throw new Error(`${scratch}/cfg is missing or not a plain directory`);
   if (readdirSync(dir).length) throw new Error(`${dir} is not empty: a runner config is written only into a fresh scratch`);
   for (const f of files) {
+    // Belt and braces: the set check above already allows only the three dot-file names.
     if (!/^\.[a-z_]{1,40}$/.test(f.name)) throw new Error("bad runner config file name");
     const path = join(dir, f.name);
     writeNewFile(path, Buffer.from(f.bytes), 0o600);
