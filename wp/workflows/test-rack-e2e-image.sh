@@ -137,7 +137,7 @@ EXTRA=mailpoet BAKED="ninja-forms $NF_VERSION, mailpoet $MP_VERSION" EDIT_SPEC=c
 ctx "$T/ctx.json" current 8.3 twentytwentyfive electron 'cypress/e2e/**/*.js'
 sed -i 's/"exclude-spec": "[^"]*"/"exclude-spec": ""/' "$T/ctx.json"
 out="$(job "$T/ctx.json")"; rc=$?
-printf '%s\n' "$out" | grep -E '^==|verify-licenses|addon.test|of 2 failed|baked plugins' | sed "s/^/[add-on, no exclude-spec] /"
+printf '%s\n' "$out" | grep -E '^==|verify-licenses|addon.test|of 2 failed|baked plugins|Renderer process|[0-9]+\) |Error:' | sed "s/^/[add-on, no exclude-spec] /"
 [ "$rc" != 0 ] && ok || bad "add-on without exclude-spec: the job passed (the licence spec didn't run?)"
 out_contains "$out" "1 of 2 failed" && ok || bad "add-on without exclude-spec: not '1 of 2 failed' (util-addon.js run as a spec, or the licence spec skipped)"
 unset FIXTURE SLUG EXCLUDE
