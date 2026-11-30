@@ -71,6 +71,10 @@ const outboundHosts: string[] = [];
 before(async () => {
   const app = await rsaKeyPair();
   gh = new FakeGitHub(app.publicKey, APP_ID);
+  // The live group serves exactly the committed file's repos, so this follows
+  // config/runner-group.json (nf-four only since 2026-11-30) instead of a fixed list.
+  const committed = JSON.parse(readFileSync(join(REPO, "config", "runner-group.json"), "utf8")) as { repositories: string[] };
+  gh.groupRepos = committed.repositories.map((full_name) => ({ full_name, private: true }));
   gh.jwks = [{ ...(await oidcSigningKey()).jwk, kid: "k1", alg: "RS256", use: "sig" }];
   gh.users.set("tok-member", { login: "alice", member: true, admin: false });
   gh.users.set("tok-admin", { login: "nico", member: true, admin: true });

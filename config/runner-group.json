@@ -1,11 +1,14 @@
 {
-  "$comment": "Expected state of the sd-runner-rack runner group. Change only by reviewed PR, together with the group in the GitHub UI (docs/ADMIN-SETUP.md section 3). The broker watchdog compares the live group with this file every 5 minutes and stops minting JIT configs on any drift. group_id stays null until an admin creates the group and records its id: null means not configured, so the rack stays paused.",
+  "$comment": "Expected state of the sd-runner-rack runner group. Change only by reviewed PR, together with the group in the GitHub UI (docs/ADMIN-SETUP.md section 3). The broker watchdog compares the live group with this file every 5 minutes and stops minting JIT configs on any drift. group_id 10 and restricted_workflows were read from the live group on 2026-11-30 (gh api /orgs/Saturday-Drive/actions/runner-groups); the refs are copied exactly as GitHub stores them. nf-four only for now (Nico, 2026-11-30); ninja-forms joins by a later PR.",
   "name": "sd-runner-rack",
-  "group_id": null,
+  "group_id": 10,
   "visibility": "selected",
   "allows_public_repositories": false,
   "repositories": [
-    "Saturday-Drive/nf-four",
-    "Saturday-Drive/ninja-forms"
+    "Saturday-Drive/nf-four"
+  ],
+  "restricted_workflows": [
+    "Saturday-Drive/nf-four/.github/workflows/build-prerelease.yml@refs/heads/develop",
+    "Saturday-Drive/nf-four/.github/workflows/ci.yml@refs/heads/develop"
   ]
 }

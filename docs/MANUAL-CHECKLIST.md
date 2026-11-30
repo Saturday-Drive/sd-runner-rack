@@ -88,7 +88,7 @@ Org **Settings → Developer settings → GitHub Apps → New GitHub App**:
 
 Settings → Actions → Runner groups → **New runner group**:
 - Name `sd-runner-rack`
-- Repository access: **Selected repositories**: `nf-four` and `ninja-forms` (the pilot repos already listed in `config/runner-group.json`)
+- Repository access: **Selected repositories**: `nf-four` only (the pilot repo listed in `config/runner-group.json`, Nico 2026-11-30; `ninja-forms` joins later by PR)
 - **Allow public repositories: unchecked** (the default)
 
 Create it as a person in the UI. The App and broker never create or edit runner groups.
@@ -100,7 +100,7 @@ gh api /orgs/Saturday-Drive/actions/runner-groups \
 gh api "/orgs/Saturday-Drive/actions/runner-groups/<id>/repositories" --jq '.repositories[] | {full_name, private}'
 ```
 
-**Expect:** `visibility: "selected"`, `allows_public_repositories: false`, and exactly the two repos, both `private: true`.
+**Expect:** `visibility: "selected"`, `allows_public_repositories: false`, and exactly `nf-four`, `private: true`. Recorded so far (2026-11-30): id 10, `restricted_to_workflows: true`, `selected_workflows` nf-four's `ci.yml` and `build-prerelease.yml` at `@refs/heads/develop`.
 
 - [ ] Put the `id` in `config/runner-group.json` (`group_id`) **by PR**. Until the file and the group match, the watchdog keeps the rack paused: that's the design.
 - [ ] In the same PR, set `restricted_workflows`: the exact workflow refs the group is restricted to, or `false` plus `workflow_restriction_risk` (why the group isn't restricted: the accepted risk). With `group_id` set and neither, the broker refuses to start ([ADMIN-SETUP.md](ADMIN-SETUP.md#3-create-the-runner-group)).
@@ -938,7 +938,7 @@ npx wrangler r2 object delete "sdrr-broker-logs/<audit/... key>" --remote
 **Who:** each repo's maintainer, with a rack admin. **Where:** browser and the repos.
 
 - [ ] Each repo passes the [onboarding checklist](USING-THE-RACK.md#onboarding-checklist-required-before-a-repo-joins) (private, CODEOWNERS on `.github/workflows/`, read-only `GITHUB_TOKEN`, Actions can't approve PRs, actions pinned to SHAs, Dependabot, no script injection, no `pull_request_target`/`workflow_run` checking out PR code, no secrets in rack jobs).
-- [ ] Both are in `config/runner-group.json` **and** in the group in the UI (done in step 3.1); `/health` shows the watchdog `ok`.
+- [ ] Each is in `config/runner-group.json` **and** in the group in the UI (nf-four only for now) (done in step 3.1); `/health` shows the watchdog `ok`.
 - [ ] Their test jobs move to `runs-on: [self-hosted, sd-rack, linux, x64, img-node]` (or `img-php`), with the [hosted fallback](USING-THE-RACK.md#hosted-fallback) so a paused rack doesn't fail jobs after a day.
 - [ ] Their test suites pass on the rack (the SANDBOX runtime choice also depends on this).
 - [ ] **50 jobs in a row with nothing left behind** (M4 "done when"): after them, `$D ps -a` shows only warm runners, `ls /var/lib/sdrr/scratch` only their scratch, and `$D volume ls` no leftover job volumes.
