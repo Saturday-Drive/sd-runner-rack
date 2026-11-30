@@ -37,6 +37,8 @@ const flavorsText = read(FILES.flavors);
 const dockerfileText = read(FILES.dockerfile);
 /** broker/wrangler.toml as the step 4.1 PR leaves it: every placeholder filled. */
 const wranglerFilled = read(FILES.wrangler).replace(/"REPLACE_WITH_[A-Z0-9_]+"/g, '"123456"');
+/** broker/wrangler.toml as it was before the step 4.1 PR (2026-11-30): a placeholder left, so the broker can't have been deployed. */
+const wranglerUnfilled = read(FILES.wrangler).replace(/^GITHUB_APP_ID = "[^"]*"/m, 'GITHUB_APP_ID = "REPLACE_WITH_APP_ID"');
 const UNPUBLISHED = '{ "rack_config_version": 0 }\n';
 const URL_OK = "https://rack-broker.saturday-drive.dev";
 const LOCAL = { slots: 1, lan: { hosts: [], names: [] } };
@@ -197,9 +199,9 @@ test("publish: bad broker URLs are refused (negative cases)", async () => {
 });
 
 test("publish: refuses while wrangler.toml has placeholders, or a draft that drifted or holds what it mustn't (negative cases)", async () => {
-  const committedToml = read(FILES.wrangler);
+  assert.ok((await publish({ wranglerText: read(FILES.wrangler) })).ok, "the committed wrangler.toml is filled in (step 4.1): it doesn't block publishing");
   const cases: Array<[string, Partial<Parameters<typeof publishRack>[0]>, RegExp]> = [
-    ["the committed wrangler.toml (broker not deployable)", { wranglerText: committedToml }, /wrangler\.toml still has placeholders/],
+    ["an unfilled wrangler.toml (broker not deployable)", { wranglerText: wranglerUnfilled }, /wrangler\.toml still has placeholders/],
     ["a broker_url in the draft", { draftText: JSON.stringify({ ...draft, broker_url: URL_OK }) }, /may not hold broker_url/],
     ["a version in the draft", { draftText: JSON.stringify({ ...draft, rack_config_version: 5 }) }, /may not hold rack_config_version/],
     ["a machine value in the draft", { draftText: JSON.stringify({ ...draft, slots: 2 }) }, /may not hold slots/],
@@ -217,7 +219,7 @@ test("publish: refuses while wrangler.toml has placeholders, or a draft that dri
   }
 });
 
-test("publish CLI: writes nothing on a refusal (exit 1), usage is exit 2; on the committed tree it refuses (no broker yet)", () => {
+test("publish CLI: writes nothing on a refusal (exit 1), usage is exit 2; an unfilled wrangler.toml refuses", async () => {
   // --out to a scratch file: even if a refusal regressed, the real config/rack.json is never written.
   const dir = mkdtempSync(join(tmpdir(), "sdrr-publish-cli-"));
   const out = join(dir, "rack.json");
@@ -229,10 +231,17 @@ test("publish CLI: writes nothing on a refusal (exit 1), usage is exit 2; on the
       assert.equal(r.status, 1, `${url}: ${r.stderr}`);
       assert.match(r.stderr, /refused: .*Nothing was written/s);
     }
-    // A good URL, but the committed wrangler.toml still has placeholders: refused too.
-    const r = run("--broker-url", URL_OK);
-    assert.equal(r.status, 1);
-    assert.match(r.stderr, /wrangler\.toml still has placeholders/);
+    // A good URL, but a wrangler.toml that still has a placeholder (as before step 4.1): refused
+    // too. The committed file is filled in since 2026-11-30, so this runs on an unfilled copy.
+    const unfilled = join(dir, "wrangler.toml");
+    writeFileSync(unfilled, wranglerUnfilled);
+    const err: string[] = [];
+    const rackCopy = join(dir, "rack.copy.json");
+    copyFileSync(FILES.rack, rackCopy);
+    const rc = await main(["--broker-url", URL_OK], { out: () => {}, err: (s: string) => { err.push(s); } }, { ...FILES, wrangler: unfilled, rack: rackCopy });
+    assert.equal(rc, 1, err.join(""));
+    assert.match(err.join(""), /wrangler\.toml still has placeholders \(GITHUB_APP_ID\)/);
+    assert.equal(read(rackCopy), before, "the refusal wrote nothing");
     assert.equal(run().status, 2);
     assert.equal(run("--broker-url").status, 2);
     assert.equal(run("--broker-url", URL_OK, "--frob").status, 2);
