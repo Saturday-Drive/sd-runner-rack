@@ -647,17 +647,29 @@ expect "published: 1 counts" 0 "^yes$" "$RN" "REPO=$FIX; rack_published && echo 
 if grep -qE '"rack_config_version"[[:space:]]*:[[:space:]]*0\b' "$HERE/config/rack.json"; then
 	RH="$(new_root this-repo)"; beforeRH="$(snapshot "$RH")"
 	reset_logs
-	# The group-id line follows what HEAD records: named while group_id is null, gone once an
-	# admin has recorded the id (group 10 since #52). Read from HEAD, as setup.sh does, so an
-	# uncommitted edit can't make this pass locally and fail in CI.
-	HEAD_WANT="No system-wide Node.*isn't published yet.*Nothing on this machine was changed.*deploy the broker: broker/wrangler.toml still has placeholders \(database_id, GITHUB_APP_ID, GITHUB_INSTALLATION_ID, GITHUB_CLIENT_ID\).*publish config/rack.json \(it is rack_config_version 0\)"
-	if "${G[@]}" -C "$HERE" show HEAD:config/runner-group.json | grep -qE '"group_id"[[:space:]]*:[[:space:]]*null'; then
-		expect "this repo's HEAD: not published, exit 4" 4 "$HEAD_WANT.*group_id is null" "$RH" "REPO=$HERE; cmd_install"
+	# Each admin to-do line follows what HEAD records, read from HEAD as setup.sh does (an
+	# uncommitted edit can't make this pass locally and fail in CI): the wrangler.toml line is
+	# named while it has placeholders (filled since step 4.1), the group-id line while
+	# group_id is null (group 10 since #52). Once a step is done, its line must be gone.
+	head_has() { "${G[@]}" -C "$HERE" show "HEAD:$1" | sed 's/#.*$//' | grep -qE "$2"; }
+	HEAD_WANT="No system-wide Node.*isn't published yet.*Nothing on this machine was changed"
+	gone=()
+	if head_has broker/wrangler.toml 'REPLACE_WITH_'; then
+		HEAD_WANT="$HEAD_WANT.*deploy the broker: broker/wrangler.toml still has placeholders"
 	else
-		expect "this repo's HEAD: not published, exit 4" 4 "$HEAD_WANT" "$RH" "REPO=$HERE; cmd_install"
-		out="$(sx "$RH" "REPO=$HERE; cmd_install" 2>&1 </dev/null)"
-		grep -q "group_id is null" <<<"$out" && bad "this repo's HEAD records a group id, but setup still says group_id is null: $out" || ok
+		gone+=("wrangler.toml still has placeholders")
 	fi
+	HEAD_WANT="$HEAD_WANT.*publish config/rack.json \(it is rack_config_version 0\)"
+	if head_has config/runner-group.json '"group_id"[[:space:]]*:[[:space:]]*null'; then
+		HEAD_WANT="$HEAD_WANT.*group_id is null"
+	else
+		gone+=("group_id is null")
+	fi
+	expect "this repo's HEAD: not published, exit 4" 4 "$HEAD_WANT" "$RH" "REPO=$HERE; cmd_install"
+	out="$(sx "$RH" "REPO=$HERE; cmd_install" 2>&1 </dev/null)"
+	for g in "${gone[@]}"; do
+		grep -qF "$g" <<<"$out" && bad "this repo's HEAD has that step done, but setup still says '$g': $out" || ok
+	done
 	[ "$(snapshot "$RH")" = "$beforeRH" ] && [ ! -e "$T_LOG/sudo" ] && [ ! -e "$T_LOG/sdrr" ] && ok || bad "this repo's HEAD: something changed or ran"
 	# SDRR_SHOW=1 bash test-setup.sh prints what a person on a machine without Node sees.
 	[ -z "${SDRR_SHOW:-}" ] || sx "$RH" "REPO=$HERE; cmd_install" 2>&1 </dev/null | sed "s#$RH##g"

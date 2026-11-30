@@ -26,17 +26,31 @@ const TOML = readFileSync(join(BROKER, "wrangler.toml"), "utf8");
 /** The [vars] of the committed wrangler.toml, as the Worker would get them. */
 const committedVars = Object.fromEntries([...TOML.matchAll(/^([A-Z_]+) = "([^"]*)"/gm)].map((m) => [m[1]!, m[2]!]));
 
-/** The committed file with every placeholder filled in, as the step 4.1 PR would. */
-const filled = TOML.replace(/"REPLACE_WITH_[A-Z0-9_]+"/g, (m) => (m.includes("D1") ? '"0b3a9c7e-1f2d-4e5a-9b8c-7d6e5f4a3b2c"' : '"123456"'));
+/**
+ * The same file with the four ids put back to placeholders, as it was before
+ * step 4.1 (filled in 2026-11-30): the refusals are tested on this copy, since
+ * the committed file is now the deployable one.
+ */
+const unfilled = TOML
+  .replace(/^database_id = "[^"]*"/m, 'database_id = "REPLACE_WITH_D1_DATABASE_ID"')
+  .replace(/^GITHUB_APP_ID = "[^"]*"/m, 'GITHUB_APP_ID = "REPLACE_WITH_APP_ID"')
+  .replace(/^GITHUB_INSTALLATION_ID = "[^"]*"/m, 'GITHUB_INSTALLATION_ID = "REPLACE_WITH_INSTALLATION_ID"')
+  .replace(/^GITHUB_CLIENT_ID = "[^"]*"/m, 'GITHUB_CLIENT_ID = "REPLACE_WITH_APP_CLIENT_ID"');
+const unfilledVars = Object.fromEntries([...unfilled.matchAll(/^([A-Z_]+) = "([^"]*)"/gm)].map((m) => [m[1]!, m[2]!]));
 
-test("the committed wrangler.toml: only the App, installation, client and D1 ids are still placeholders; the org id is filled in", () => {
-  assert.deepEqual(wranglerPlaceholders(TOML).sort(), ["GITHUB_APP_ID", "GITHUB_CLIENT_ID", "GITHUB_INSTALLATION_ID", "database_id"]);
+test("the committed wrangler.toml: every id is filled in (step 4.1), and unfilled the same file names all four", () => {
+  assert.deepEqual(wranglerPlaceholders(TOML), [], "the committed file is deployable");
+  // The recorded ids (public values: docs/MANUAL-CHECKLIST.md steps 1, 2.1, 4.1).
+  assert.equal(committedVars.GITHUB_APP_ID, "5875240");
+  assert.equal(committedVars.GITHUB_INSTALLATION_ID, "187461667");
+  assert.equal(committedVars.GITHUB_CLIENT_ID, "Iv23licUIpuFC0Ci4nYc");
+  assert.match(TOML, /^database_id = "93129dea-3cbb-4822-9509-504bc8b609bc"/m);
+  assert.deepEqual(wranglerPlaceholders(unfilled).sort(), ["GITHUB_APP_ID", "GITHUB_CLIENT_ID", "GITHUB_INSTALLATION_ID", "database_id"]);
   // Saturday-Drive's public org id (`gh api /orgs/Saturday-Drive --jq .id`), so /capacity can check repository_owner_id.
   assert.equal(committedVars.GITHUB_ORG_ID, "67600703");
   assert.equal(parseOrgId(committedVars.GITHUB_ORG_ID), 67600703);
   // wrangler runs the check before it bundles.
   assert.match(TOML, /^\[build\]\ncommand = "node check-deploy\.ts"$/m);
-  assert.deepEqual(wranglerPlaceholders(filled), []);
 });
 
 test("wranglerPlaceholders: a placeholder in a value refuses, in a comment it doesn't; an odd line still refuses (negative cases)", () => {
@@ -48,17 +62,17 @@ test("wranglerPlaceholders: a placeholder in a value refuses, in a comment it do
   assert.deepEqual(wranglerPlaceholders('A = "has # hash REPLACE_WITH_A"\n'), ["A"], "a # inside a string isn't a comment");
 });
 
-test("check-deploy.ts: exits 1 on the committed file (naming each setting), 0 on a filled one", () => {
+test("check-deploy.ts: exits 0 on the committed (filled) file, 1 on an unfilled one (naming each setting)", () => {
   const run = (...a: string[]) => spawnSync(process.execPath, [join(BROKER, "check-deploy.ts"), ...a], { encoding: "utf8" });
-  const bad = run();
-  assert.equal(bad.status, 1, bad.stderr);
-  for (const k of ["GITHUB_APP_ID", "GITHUB_INSTALLATION_ID", "GITHUB_CLIENT_ID", "database_id"]) assert.match(bad.stderr, new RegExp(`refusing to deploy.*${k}`), k);
+  const good = run();
+  assert.equal(good.status, 0, good.stderr);
+  assert.match(good.stdout, /no placeholders/);
   const dir = mkdtempSync(join(tmpdir(), "sdrr-deploy-"));
   try {
-    writeFileSync(join(dir, "wrangler.toml"), filled);
-    const good = run(join(dir, "wrangler.toml"));
-    assert.equal(good.status, 0, good.stderr);
-    assert.match(good.stdout, /no placeholders/);
+    writeFileSync(join(dir, "wrangler.toml"), unfilled);
+    const bad = run(join(dir, "wrangler.toml"));
+    assert.equal(bad.status, 1, bad.stderr);
+    for (const k of ["GITHUB_APP_ID", "GITHUB_INSTALLATION_ID", "GITHUB_CLIENT_ID", "database_id"]) assert.match(bad.stderr, new RegExp(`refusing to deploy.*${k}`), k);
     const missing = run(join(dir, "nope.toml"));
     assert.equal(missing.status, 1, "an unreadable file is a refusal, not a pass");
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -80,8 +94,10 @@ test("envProblems: a placeholder in any var, or a missing required value, is a p
   const { env } = await goodEnv();
   const rec = env as unknown as Record<string, unknown>;
   assert.deepEqual(envProblems(rec), []);
-  // The committed vars as they are now: every placeholder is named.
-  const p = envProblems({ ...rec, ...committedVars });
+  // The committed vars are deployable: none of them is a problem.
+  assert.deepEqual(envProblems({ ...rec, ...committedVars }), []);
+  // Unfilled, every placeholder is named.
+  const p = envProblems({ ...rec, ...unfilledVars });
   for (const k of ["GITHUB_APP_ID", "GITHUB_INSTALLATION_ID", "GITHUB_CLIENT_ID"]) assert.ok(p.some((x) => x.startsWith(`${k} is still`)), k);
   assert.ok(!p.some((x) => x.startsWith("GITHUB_ORG_ID")), "the org id is filled in");
   // Optional vars count too, and missing required ones.
