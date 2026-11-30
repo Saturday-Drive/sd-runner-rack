@@ -128,9 +128,9 @@ export const PROXPI_IMAGE = {
  * doesn't start it.
  */
 export const OUR_IMAGE_DIGESTS = Object.freeze({
-  "sdrr-unbound": "sha256:c6f781817ad71b9fe892258aa5c5828daab9fbad227ff5c2743abbde0c489828",
-  "sdrr-verdaccio": "sha256:bf28aab7d1ef9fcfc5bdd8a4176cf83268964c0d605dd5c1394b1435ef6ee0c5",
-  "sdrr-apt-cacher-ng": "sha256:52d1bb611dfc0595d802bec8582777f9fae6a3dac52d29cc9c2fd4d505705953",
+  "sdrr-unbound": "sha256:0318d5dae57b1845dfde869e4d8e070ebaddec02e4d9ec4cc4a7e62ec366e12c",
+  "sdrr-verdaccio": "sha256:52fb52cc58eed82280f64106f532285624f3cdeac16ede738f029ceb50643692",
+  "sdrr-apt-cacher-ng": "sha256:c92d4713aa88ea3fb10835653eb8d1695e11d562dba4a888b6112866ab03f4fe",
   "sdrr-cache-mirror": null,
 } as const);
 

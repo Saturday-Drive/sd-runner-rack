@@ -3,9 +3,9 @@
   "min_agent_version": "0.0.0",
   "runtime": "gvisor",
   "images": {
-    "base": "ghcr.io/saturday-drive/sdrr-base@sha256:144d801dbd199f3e568d2ca6edaeaffe682db27144b24f372c61294052eca3aa",
-    "node": "ghcr.io/saturday-drive/sdrr-node@sha256:9afc5cdce90e488ecc4f2fecd1d9471909f7ccbe31be95788e01390be3b9cd2a",
-    "php": "ghcr.io/saturday-drive/sdrr-php@sha256:d3cbd709eb29b8c0d77988e1de509144130816a10c12db944956e149a5167fee"
+    "base": "ghcr.io/saturday-drive/sdrr-base@sha256:a06d46474f34d0a90b8084cf04ca44b4cc1ae04b8258792d5895642ec6ea0767",
+    "node": "ghcr.io/saturday-drive/sdrr-node@sha256:c455e35a30057a72eff04a4df77a52a3044b89a738b2b54ef9419d2f8a18e193",
+    "php": "ghcr.io/saturday-drive/sdrr-php@sha256:3b7ca4c8ec4e50504aaab1726345434983f2f0d17e57cf4d4555ce7324b1f911"
   },
   "runner_version": "2.338.2",
   "runner_deadline": null,
