@@ -259,12 +259,13 @@ test("publish CLI: on a deployable tree it writes version 1 and prints the hash 
   const dir = mkdtempSync(join(tmpdir(), "sdrr-publish-"));
   try {
     const files = { ...FILES, rack: join(dir, "rack.json"), wrangler: join(dir, "wrangler.toml") };
-    copyFileSync(FILES.rack, files.rack);
+    // The first publish, from version 0 (the committed file is published since 2026-11-30).
+    writeFileSync(files.rack, UNPUBLISHED);
     writeFileSync(files.wrangler, wranglerFilled);
     const out: string[] = [], err: string[] = [];
     const io = { out: (s: string) => { out.push(s); }, err: (s: string) => { err.push(s); } };
     assert.equal(await main(["--broker-url", URL_OK, "--dry-run"], io, files), 0, err.join(""));
-    assert.equal(read(files.rack), read(FILES.rack), "--dry-run writes nothing");
+    assert.equal(read(files.rack), UNPUBLISHED, "--dry-run writes nothing");
     assert.equal(await main([`--broker-url=${URL_OK}`], io, files), 0, err.join(""));
     const text = read(files.rack);
     assert.equal(text, out[0], "the dry run printed exactly what was then written");

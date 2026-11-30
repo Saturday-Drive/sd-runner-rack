@@ -37,6 +37,8 @@ const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (p: string) => readFileSync(join(REPO, p), "utf8");
 const TEXTS = Object.fromEntries(Object.entries(PIN_FILES).map(([k, p]) => [k, read(p)])) as PinTexts;
 const INPUTS = { dockerfile: read(INPUT_FILES.dockerfile), wrangler: read(INPUT_FILES.wrangler) };
+/** config/rack.json as it was before step 6.5 (published 2026-11-30): the unpublished path is tested on this. */
+const UNPUBLISHED_RACK = '{ "rack_config_version": 0 }\n';
 const RUN_URL = "https://github.com/Saturday-Drive/sd-runner-rack/actions/runs/123456789";
 const SHA = "a".repeat(40);
 
@@ -133,7 +135,7 @@ test("planBump: the digests already pinned are a no-op", async () => {
 });
 
 test("planBump: every pin location moves together, and the result passes CI's own checks", async () => {
-  const r = await planBump(TEXTS, INPUTS, NEW);
+  const r = await planBump({ ...TEXTS, rack: UNPUBLISHED_RACK }, INPUTS, NEW);
   assert.ok(r.ok, r.ok ? "" : r.error);
   if (!r.ok) return;
   const { texts, rows } = r.value;
@@ -158,7 +160,7 @@ test("planBump: every pin location moves together, and the result passes CI's ow
     assert.ok(texts.checklist.includes(`| \`${i}\` | \`${NEW[i]}\` |`), `6.3 table row for ${i}`);
     for (const k of Object.keys(texts) as Array<keyof PinTexts>) assert.ok(!texts[k].includes(old[i]!), `${i}'s old digest left in ${k}`);
   }
-  assert.equal(texts.rack, TEXTS.rack, "rack.json is unpublished (version 0): untouched");
+  assert.equal(texts.rack, UNPUBLISHED_RACK, "rack.json is unpublished (version 0): untouched");
   assert.equal(r.value.rack, null);
   // Only the pins changed: same lines otherwise.
   for (const k of ["flavors", "catalog", "draft", "checklist"] as const) {
@@ -223,7 +225,7 @@ test("planBump: drifted or unexpected pin files are refused (negative cases)", a
 test("planBump: a published rack.json is re-published from the new draft (version + 1), and still equals it", async () => {
   const wrangler = INPUTS.wrangler.replace(/"REPLACE_WITH_[A-Z0-9_]+"/g, '"123456"');
   const pub = await publishRack({
-    brokerUrl: "https://rack-broker.saturday-drive.dev", draftText: TEXTS.draft, currentText: TEXTS.rack, flavorsText: TEXTS.flavors,
+    brokerUrl: "https://rack-broker.saturday-drive.dev", draftText: TEXTS.draft, currentText: UNPUBLISHED_RACK, flavorsText: TEXTS.flavors,
     dockerfileText: INPUTS.dockerfile, wranglerText: wrangler,
   });
   assert.ok(pub.ok, pub.ok ? "" : pub.error);
@@ -359,6 +361,8 @@ test("CLI: a publish run without a cache mirror digest still pins the others whi
 test("CLI: writes every pin file and the PR body, prints changed; then no change", async () => {
   const dir = tempRoot();
   try {
+    // The unpublished case (the published one is the next test): rack.json at version 0.
+    writeFileSync(join(dir, PIN_FILES.rack), UNPUBLISHED_RACK);
     writeFileSync(join(dir, "digests.json"), outputs(NEW));
     const out: string[] = [], err: string[] = [];
     const io = { out: (s: string) => { out.push(s); }, err: (s: string) => { err.push(s); } };
@@ -366,12 +370,30 @@ test("CLI: writes every pin file and the PR body, prints changed; then no change
     assert.equal(await main(args, io, dir), 0, err.join(""));
     assert.deepEqual(out, ["changed\n"]);
     for (const k of ["flavors", "catalog", "draft", "checklist"] as const) assert.notEqual(readFileSync(join(dir, PIN_FILES[k]), "utf8"), TEXTS[k], k);
-    assert.equal(readFileSync(join(dir, PIN_FILES.rack), "utf8"), TEXTS.rack);
+    assert.equal(readFileSync(join(dir, PIN_FILES.rack), "utf8"), UNPUBLISHED_RACK);
     assert.match(readFileSync(join(dir, "body.md"), "utf8"), /cosign verify/);
     out.length = 0;
     assert.equal(await main(args, io, dir), 0);
     assert.deepEqual(out, ["no change\n"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the committed rack.json is published (version 1, the real broker): a pin bump re-publishes it as version 2 with the same broker_url", async () => {
+  const committed = JSON.parse(TEXTS.rack) as { rack_config_version: number; broker_url: string; images: Record<string, string> };
+  assert.equal(committed.rack_config_version, 1);
+  assert.equal(committed.broker_url, "https://runners-broker.ninjaforms.com");
+  const r = await planBump(TEXTS, INPUTS, NEW);
+  assert.ok(r.ok && r.value.changed, r.ok ? "no change" : r.error);
+  if (!r.ok) return;
+  assert.deepEqual(r.value.rack, { from: 1, to: 2 });
+  const next = JSON.parse(r.value.texts.rack) as typeof committed;
+  assert.equal(next.broker_url, committed.broker_url, "a pin bump never moves the broker");
+  assert.equal(next.images.base, `ghcr.io/saturday-drive/sdrr-base@${NEW["sdrr-base"]}`);
+  assert.deepEqual(publishedProblems(next, JSON.parse(r.value.texts.draft)), [], "still equals the draft");
+  // Placeholders back in wrangler.toml: the published rack can't be re-published, so the bump is refused whole.
+  const unfilled = INPUTS.wrangler.replace(/^GITHUB_APP_ID = "[^"]*"/m, 'GITHUB_APP_ID = "REPLACE_WITH_APP_ID"');
+  const stuck = await planBump(TEXTS, { ...INPUTS, wrangler: unfilled }, NEW);
+  assert.ok(!stuck.ok && /placeholders/.test(stuck.error), stuck.ok ? "accepted" : stuck.error);
 });
 
 test("CLI: a refusal writes nothing (exit 1); bad usage is exit 2 (negative cases)", async () => {
