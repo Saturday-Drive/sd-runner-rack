@@ -1,4 +1,80 @@
 {
-  "$comment": "The rack-wide settings every runner enforces (docs/ADMIN-SETUP.md; docs/ARCHITECTURE.md, One rack configuration). Change only by reviewed PR and bump rack_config_version with every change. rack_config_version 0 means NOT PUBLISHED: until then ./setup.sh stops before sudo (exit 4), sdrr enroll stops before changing anything, and the broker mints no JIT config. Every setting but broker_url is decided in config/rack.draft.json; once the broker is deployed, a rack admin publishes this file with `node config/publish-rack.ts --broker-url https://<broker host>` (docs/MANUAL-CHECKLIST.md step 6.5) and sends it by PR.",
-  "rack_config_version": 0
+  "$comment": "The rack-wide settings every runner enforces and the broker compares machines with (docs/ARCHITECTURE.md, One rack configuration). Written by `node config/publish-rack.ts --broker-url ...` from config/rack.draft.json: change the draft, re-run it (it bumps rack_config_version) and send the result by reviewed PR, then deploy the broker from main.",
+  "rack_config_version": 1,
+  "min_agent_version": "0.0.0",
+  "broker_url": "https://runners-broker.ninjaforms.com",
+  "runtime": "gvisor",
+  "images": {
+    "base": "ghcr.io/saturday-drive/sdrr-base@sha256:a06d46474f34d0a90b8084cf04ca44b4cc1ae04b8258792d5895642ec6ea0767",
+    "node": "ghcr.io/saturday-drive/sdrr-node@sha256:c455e35a30057a72eff04a4df77a52a3044b89a738b2b54ef9419d2f8a18e193",
+    "php": "ghcr.io/saturday-drive/sdrr-php@sha256:3b7ca4c8ec4e50504aaab1726345434983f2f0d17e57cf4d4555ce7324b1f911"
+  },
+  "runner_version": "2.338.2",
+  "runner_deadline": null,
+  "probe_node": "/opt/node24/bin/node",
+  "network": {
+    "job_subnet": "10.213.20.0/24",
+    "svc_subnet": "10.213.21.0/24",
+    "dns_cache_ip": "10.213.21.53",
+    "resolvers": [
+      "9.9.9.9",
+      "1.1.1.2"
+    ],
+    "wan4": []
+  },
+  "mirrors": [
+    {
+      "name": "dns",
+      "ip": "10.213.21.53",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 53
+        },
+        {
+          "proto": "tcp",
+          "port": 53
+        }
+      ],
+      "upstreams": [
+        "9.9.9.9",
+        "1.1.1.2"
+      ]
+    },
+    {
+      "name": "npm",
+      "ip": "10.213.21.10",
+      "ports": [
+        {
+          "proto": "tcp",
+          "port": 4873
+        }
+      ],
+      "upstreams": [
+        "registry.npmjs.org"
+      ]
+    },
+    {
+      "name": "pypi",
+      "ip": "10.213.21.11",
+      "ports": [
+        {
+          "proto": "tcp",
+          "port": 5000
+        }
+      ],
+      "upstreams": [
+        "pypi.org",
+        "files.pythonhosted.org"
+      ]
+    }
+  ],
+  "limits": {
+    "memory": "auto",
+    "cpus": "auto",
+    "pids": 4096,
+    "reserve_gib": 1.5
+  },
+  "disk_floor_gib": 10,
+  "job_max_hours": 6
 }

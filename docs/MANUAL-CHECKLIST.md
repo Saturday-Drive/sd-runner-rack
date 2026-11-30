@@ -139,8 +139,8 @@ npx wrangler r2 bucket create sdrr-broker-logs
 - [x] **By PR**, fill in `broker/wrangler.toml` (done 2026-11-30): `database_id`, `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_CLIENT_ID`, and `GITHUB_ORG_ID` from `gh api /orgs/Saturday-Drive --jq .id`. They aren't secrets. Without `GITHUB_ORG_ID`, `/capacity` refuses every request (fail closed).
 - [ ] Keep `CAPACITY_AUDIENCE = "sdrr-broker"`. The hosted-fallback step requests its OIDC token for exactly that audience, so a token minted for anything else is never accepted.
 - [ ] Keep `compatibility_date` at or below what the pinned `workerd` in `broker/package.json` supports (the workerd test runs with it). Bump both together.
-- [x] Keep `workers_dev = false` and give the Worker a **route or custom domain** (HTTPS only). Write the URL down: it's `BROKER` below, and `broker_url` in `agent.json`. **Decided 2026-11-30:** the custom domain `https://runners-broker.ninjaforms.com` (`routes` in `broker/wrangler.toml`, `custom_domain = true`: Cloudflare creates the DNS record and certificate on the first deploy). The `ninjaforms.com` zone, the D1 database and the R2 bucket are all in the Saturday Drive Cloudflare account, `40e25043b7ac55f86dd477f2033a1574`, pinned as `account_id` so a deploy can't land in another account. The name has no DNS record of its own (checked in the zone by Nico, 2026-11-30), so nothing on it blocks the custom domain. 🔶 The zone has a wildcard DNS record; the custom domain should take precedence for its exact name: confirmed by the first deploy (4.4).
-- [ ] Apply the schema:
+- [x] Keep `workers_dev = false` and give the Worker a **route or custom domain** (HTTPS only). Write the URL down: it's `BROKER` below, and `broker_url` in `agent.json`. **Decided 2026-11-30:** the custom domain `https://runners-broker.ninjaforms.com` (`routes` in `broker/wrangler.toml`, `custom_domain = true`: Cloudflare creates the DNS record and certificate on the first deploy). The `ninjaforms.com` zone, the D1 database and the R2 bucket are all in the Saturday Drive Cloudflare account, `40e25043b7ac55f86dd477f2033a1574`, pinned as `account_id` so a deploy can't land in another account. The name has no DNS record of its own (checked in the zone by Nico, 2026-11-30), so nothing on it blocks the custom domain. ✅ The zone has a wildcard DNS record; the custom domain took precedence for its exact name: the 2026-11-30 deploy created it (`runners-broker.ninjaforms.com (custom domain)`).
+- [x] Apply the schema (2026-11-30: 0001, 0002 and 0003 applied, none pending):
   ```bash
   npx wrangler d1 migrations apply sdrr-broker --remote
   ```
@@ -157,30 +157,31 @@ npx wrangler secret put GITHUB_APP_PRIVATE_KEY < ../app-pkcs8.pem
 shred -u ../app-pkcs8.pem ../sd-runner-rack.private-key.pem   # or move the original to the team's password manager
 ```
 
-- [ ] The key exists only as the Worker secret (and, if kept, in the password manager). Never on a rack machine (ADMIN-SETUP §1).
+- [x] The key exists only as the Worker secret (2026-11-30: `GITHUB_APP_PRIVATE_KEY` set, the PKCS#8 copy shredded; delete the downloaded original) (and, if kept, in the password manager). Never on a rack machine (ADMIN-SETUP §1).
 
 ### 4.3 Lock the audit log
 
-- [ ] On `sdrr-broker-logs`, add a **bucket lock rule** for the prefix `audit/` with a retention of **at least 400 days**: Cloudflare dashboard → R2 → the bucket → Settings → Bucket lock rules, or
+- [x] On `sdrr-broker-logs`, add a **bucket lock rule** (2026-11-30: rule `audit-400d`) for the prefix `audit/` with a retention of **at least 400 days**: Cloudflare dashboard → R2 → the bucket → Settings → Bucket lock rules, or
   ```bash
-  npx wrangler r2 bucket lock add sdrr-broker-logs --prefix audit/ --retention-days 400
+  npx wrangler r2 bucket lock add sdrr-broker-logs audit-400d audit/ --retention-days 400
+  npx wrangler r2 bucket lock list sdrr-broker-logs
   ```
-  🔶 Check the exact command against the installed wrangler (`npx wrangler r2 bucket lock --help`).
-- [ ] Add **no** lifecycle rule that covers `audit/`. The broker deletes only the `logs/` keys it recorded.
+  ✅ The rule name and the prefix are positional (`add <bucket> [name] [prefix]`; checked with wrangler 4.169.1 on 2026-11-30, there is no `--prefix` flag). The name is only a label.
+- [x] Add **no** lifecycle rule that covers `audit/`. The broker deletes only the `logs/` keys it recorded.
 
 The lock is tested in step 12.6.
 
 ### 4.4 Alerts, observability, deploy
 
 - [ ] Optional alert channel: `npx wrangler secret put ALERT_WEBHOOK_URL` (a Slack incoming webhook, https only).
-- [ ] `[observability] enabled = false` stays off. 🔶 Before ever turning it on: on a **test deploy**, send a request with a dummy token and confirm Workers Logs never records the `Authorization` header or the `x-sdrr-*` signature headers (search the logs for the dummy value). Requests carry user tokens and machine signatures.
-- [ ] Deploy, **from `main` only**. First the placeholder check (it exits 1 and names every `REPLACE_WITH_` setting still left; `GITHUB_ORG_ID` is already `67600703`):
+- [x] `[observability] enabled = false` stays off. 🔶 Before ever turning it on: on a **test deploy**, send a request with a dummy token and confirm Workers Logs never records the `Authorization` header or the `x-sdrr-*` signature headers (search the logs for the dummy value). Requests carry user tokens and machine signatures.
+- [x] Deploy, **from `main` only** (2026-11-30: version `5115e3a9-7fad-4043-95a1-7af0048e973f`, from `54d8010`, wrangler 4.169.1). First the placeholder check (it exits 1 and names every `REPLACE_WITH_` setting still left; `GITHUB_ORG_ID` is already `67600703`):
   ```bash
   cd broker && node check-deploy.ts && npx wrangler deploy
   npx wrangler tail          # leave it running for step 5.1
   ```
 
-**Expect:** `check-deploy: … has no placeholders.`, then the deploy prints the custom domain `runners-broker.ninjaforms.com` and `curl -sS https://runners-broker.ninjaforms.com/health` answers (the first certificate can take a few minutes); `tail` shows the cron every 5 minutes. 🔶 `wrangler.toml`'s `[build] command = "node check-deploy.ts"` should make `wrangler deploy` itself refuse a file with placeholders: confirm once that the deploy output shows the custom build running. A Worker that somehow runs with a placeholder answers every request `503 not_configured` and its cron does nothing (tested against fakes, `broker/test/config-check.test.ts`).
+**Expect:** `check-deploy: … has no placeholders.`, then the deploy prints the custom domain `runners-broker.ninjaforms.com` and `curl -sS https://runners-broker.ninjaforms.com/health` answers (the first certificate can take a few minutes); `tail` shows the cron every 5 minutes. ✅ `wrangler.toml`'s `[build] command = "node check-deploy.ts"` runs inside `wrangler deploy`: the 2026-11-30 deploy printed `[custom build] Running: node check-deploy.ts` before uploading (its refusal of a file with placeholders is tested in `broker/test/config-check.test.ts`). A Worker that somehow runs with a placeholder answers every request `503 not_configured` and its cron does nothing (tested against fakes, `broker/test/config-check.test.ts`).
 
 ## Step 5: Checks against the real GitHub (broker only)
 
@@ -196,6 +197,8 @@ curl -fsS -H "Authorization: Bearer $(gh auth token)" "$BROKER/health" | jq
 
 **Expect:** the first cron run audits `watchdog.ok` (or `watchdog.drift` with the reason, until the `group_id` PR from 3.1 is deployed); `/health` shows the watchdog verdict, whether minting is allowed, and alert delivery failures (0).
 **Proves:** the App key, installation id and runner-group reads work against the real API.
+
+✅ **2026-11-30**, after the first cron run: `watchdog.ok: true` with no problems (group 10 matched `config/runner-group.json`, including both `selected_workflows` refs), `minting.allowed: true`, `alerts.failures: 0`, an org member's `gh` token accepted. Without a token `/health` answers 401 `a GitHub user token is required`.
 
 ### 5.2 Runner end-of-life check
 
@@ -297,7 +300,7 @@ done
 
 **Expect:** one `OK` line per ref in the loop (six while `sdrr-wp`, `sdrr-wp-e2e` and `sdrr-cache-mirror` are unpinned) (cosign prints the verified claims on stderr: this repo's `images.yml@refs/heads/main`). Any `FAILED`, or any other workflow or ref: stop, don't enroll, and revert that pin by PR. Until a digest is pinned the agent refuses to start that flavor or mirror (`flavorImage`, `runnable`): fail closed. `npm test` checks every pinned flavor and every mirror that runs by default has a well-formed digest, that a flavor without one is in neither the draft nor this loop, and that `config/rack.draft.json` names the same ones.
 
-- [ ] Run the loop on WSL once, then on s5 before step 8.
+- [ ] Run the loop on WSL once, then on s5 before step 8. (WSL done 2026-11-30 with cosign v3.1.4, the release CI signs with: six `OK` on the digests of PR #16, merged after; s5 still to do.)
 - [ ] **Pins move only by reviewed PR: the `bot/image-digests` PR.** *New: PR `v1-digest-bump`, tested against fakes only; the first real run is the next publish on `main`.* The weekly rebuild (Mondays), a manual run on `main` and every merge that touches a build input under `images/` or `packages/mirrors/` publish **new** digests (builds aren't reproducible). After every image is pushed and signed, images.yml's `pin-digests` job (read-only) takes the digests from the publish job's outputs (all nine; only an image with no pin yet, `sdrr-wp`, `sdrr-wp-e2e` and `sdrr-cache-mirror` now, may be missing, since its leg may fail alone) (the values passed to `cosign sign`, not a registry read) and runs `node config/bump-pins.ts digests`. It refuses a partial set, a malformed or duplicate digest and an unknown image, and does nothing when the pins already match. Otherwise it rewrites every pin location in one change (the four above; `config/rack.json` too once published, re-published from the draft with version + 1) and `open-pin-pr` (the only job with the write token, no npm code) pushes it to the one branch `bot/image-digests` and opens or updates the one PR. Its body lists old → new per image and the publish run URL. **Before merging:** run the loop above on the PR's digests; any `FAILED`, close the PR. Then, if `config/rack.json` changed, deploy the broker (4.4) and run `./setup.sh update` on every machine.
 - [ ] **A new flavor's first pin (`sdrr-wp` now) is yours, by hand.** *New: PR `v1-wp-flavor`.* Until it has a digest in `images/flavors.json` it isn't in the draft, the table or the loop above, the rack can't run it (no machine pulls it or advertises `img-wp`; an `img-wp` job is refused), and the bot's PR only lists its published digest under "not pinned". To pin it, on WSL: take the `sdrr-wp:…` from that PR body (or the publish run's summary), run the `cosign verify` command above on it alone and expect `OK`; then in one reviewed PR set its `digest` in `images/flavors.json`, add `"wp": "ghcr.io/saturday-drive/sdrr-wp:…"` after `php` in `config/rack.draft.json` `images`, add its row to the table and its line to the loop above (after `sdrr-php`), and re-publish `config/rack.json` if it is published (6.5). Before that PR is deployed, every machine runs an agent that knows `wp` (`./setup.sh update` on each, and raise `min_agent_version` if it has moved past 0.0.0): an older agent refuses a rack config naming `images.wp` (fail closed, but no jobs). `npm test` refuses the PR unless all of those agree. Before pinning, check the baked WordPress versions still match: fetch the golden E2E matrix and run `bash images/wp-pins.sh suggest images/wp/versions.txt --golden e2e-matrix.json` ([WP-TESTING 2.5](WP-TESTING.md#25-e2e-and-wordpress-integration-tests); *new: PR `v1-wp-golden-versions`* adds its 7.0.4 and 6.9.7); if it prints commands, land that pin PR first. From then on the bot moves it like the others.
 - [ ] **`sdrr-wp-e2e`'s first pin is the same steps as `sdrr-wp`'s, by hand, after it.** *New: PR `v1-wp-e2e-image`.* Pin `sdrr-wp` first (wp-e2e is built on it), then, on WSL: take the `sdrr-wp-e2e@…` from the bot's PR body (or the publish run's summary), run the `cosign verify` command above on it alone and expect `OK`; in one reviewed PR set its `digest` in `images/flavors.json`, add `"wp-e2e": "ghcr.io/saturday-drive/sdrr-wp-e2e@…"` after `wp` in `config/rack.draft.json` `images`, add its row to the table and its line to the loop above (after `sdrr-wp`), and re-publish `config/rack.json` if it is published (6.5). Before that PR is deployed every machine runs an agent that knows `wp-e2e` (`./setup.sh update` on each; raise `min_agent_version` if it has moved past 0.0.0): an older agent refuses a rack config naming `images.wp-e2e`. Before pinning, also read the [WP-TESTING 2.5](WP-TESTING.md#25-e2e-and-wordpress-integration-tests) E2E notes: its Chrome and Cypress pins are our own SHA-256 (neither is signed), and it is about 5.3 GB, so check each machine's free disk (it is pulled on every machine once pinned). Chrome and Cypress never move on their own, and neither do the baked WordPress.org plugins (Ninja Forms core 3.16.1 and MailPoet 5.17.2, `images/wp-e2e/plugins.txt`): before a wp-e2e pin PR, run `bash images/wp-e2e/plugin-pins.sh suggest images/wp-e2e/plugins.txt` on WSL, and if core has moved, re-pin it in its own reviewed PR first (`plugin-pins.sh pin`, then the reviewer's `plugin-pins.sh verify`; [E2E-ADDONS](E2E-ADDONS.md#bumping-a-baked-plugin)). Hosted add-on runs use the latest core, so a rack lane far behind tests something else. Chrome is held at 157.0.8103.78 on purpose while Cypress is below 16.3.0 (Chrome 158 stops every `cypress run` at its second spec file, WP-TESTING 2.5): do not re-pin it to the current Stable until the toolkit has moved to Cypress 16.3.0 or later; after that, at each wp-e2e pin PR, compare `CHROME_VERSION` with the current Chrome for Testing Stable and re-pin if it is behind. `npm test` refuses the PR unless all of those agree.
@@ -435,7 +438,7 @@ done
 
 ### 7.8 The clone test, before the rack is published
 
-*New: PR #13. Can run any time while `config/rack.json` on `main` is `rack_config_version: 0`.*
+*New: PR #13. Needs a `config/rack.json` at `rack_config_version: 0`. `main` publishes version 1 from 2026-11-30, so check out the last unpublished commit, `9a3e4d7`, in the fresh clone: `git clone https://github.com/Saturday-Drive/sd-runner-rack.git && cd sd-runner-rack && git switch --detach 9a3e4d7`, then `./setup.sh` as below (setup reads the clone's HEAD).*
 
 **Who:** Nico. **Where:** s5 (and any spare Ubuntu box), at its terminal, in a fresh clone.
 

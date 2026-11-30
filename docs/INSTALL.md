@@ -75,7 +75,7 @@ cd sd-runner-rack
 
 ### What happens before the rack is published
 
-Until a rack admin publishes `config/rack.json` (it is `rack_config_version: 0` on `main` until the broker is deployed; [MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md#65-publish-configrackjson)), no machine can enroll. `./setup.sh` reads the `config/rack.json` **committed** at your clone's HEAD (a local edit doesn't count) and, if it isn't published:
+Until a rack admin publishes `config/rack.json` (published as `rack_config_version: 1` on 2026-11-30, after the broker was deployed; [MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md#65-publish-configrackjson)), no machine can enroll. `./setup.sh` reads the `config/rack.json` **committed** at your clone's HEAD (a local edit doesn't count) and, if it isn't published:
 
 1. runs the step 1 checks that change nothing: a person at a terminal (or, with `--claude`, an attended Claude Code session), not CI, Ubuntu 24.04/26.04 on x86_64;
 2. **looks for** a system-wide Node 22.18+, and **doesn't install one**: there is nothing to install it for yet;
