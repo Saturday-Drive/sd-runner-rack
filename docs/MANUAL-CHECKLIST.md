@@ -139,7 +139,7 @@ npx wrangler r2 bucket create sdrr-broker-logs
 - [x] **By PR**, fill in `broker/wrangler.toml` (done 2026-11-30): `database_id`, `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_CLIENT_ID`, and `GITHUB_ORG_ID` from `gh api /orgs/Saturday-Drive --jq .id`. They aren't secrets. Without `GITHUB_ORG_ID`, `/capacity` refuses every request (fail closed).
 - [ ] Keep `CAPACITY_AUDIENCE = "sdrr-broker"`. The hosted-fallback step requests its OIDC token for exactly that audience, so a token minted for anything else is never accepted.
 - [ ] Keep `compatibility_date` at or below what the pinned `workerd` in `broker/package.json` supports (the workerd test runs with it). Bump both together.
-- [ ] Keep `workers_dev = false` and give the Worker a **route or custom domain** (HTTPS only). Write the URL down: it's `BROKER` below, and `broker_url` in `agent.json`.
+- [x] Keep `workers_dev = false` and give the Worker a **route or custom domain** (HTTPS only). Write the URL down: it's `BROKER` below, and `broker_url` in `agent.json`. **Decided 2026-11-30:** the custom domain `https://runners-broker.ninjaforms.com` (`routes` in `broker/wrangler.toml`, `custom_domain = true`: Cloudflare creates the DNS record and certificate on the first deploy). The `ninjaforms.com` zone, the D1 database and the R2 bucket are all in the Saturday Drive Cloudflare account, `40e25043b7ac55f86dd477f2033a1574`, pinned as `account_id` so a deploy can't land in another account. The name has no DNS record of its own (checked in the zone by Nico, 2026-11-30), so nothing on it blocks the custom domain. 🔶 The zone has a wildcard DNS record; the custom domain should take precedence for its exact name: confirmed by the first deploy (4.4).
 - [ ] Apply the schema:
   ```bash
   npx wrangler d1 migrations apply sdrr-broker --remote
@@ -180,7 +180,7 @@ The lock is tested in step 12.6.
   npx wrangler tail          # leave it running for step 5.1
   ```
 
-**Expect:** `check-deploy: … has no placeholders.`, then the deploy prints the route; `tail` shows the cron every 5 minutes. 🔶 `wrangler.toml`'s `[build] command = "node check-deploy.ts"` should make `wrangler deploy` itself refuse a file with placeholders: confirm once that the deploy output shows the custom build running. A Worker that somehow runs with a placeholder answers every request `503 not_configured` and its cron does nothing (tested against fakes, `broker/test/config-check.test.ts`).
+**Expect:** `check-deploy: … has no placeholders.`, then the deploy prints the custom domain `runners-broker.ninjaforms.com` and `curl -sS https://runners-broker.ninjaforms.com/health` answers (the first certificate can take a few minutes); `tail` shows the cron every 5 minutes. 🔶 `wrangler.toml`'s `[build] command = "node check-deploy.ts"` should make `wrangler deploy` itself refuse a file with placeholders: confirm once that the deploy output shows the custom build running. A Worker that somehow runs with a placeholder answers every request `503 not_configured` and its cron does nothing (tested against fakes, `broker/test/config-check.test.ts`).
 
 ## Step 5: Checks against the real GitHub (broker only)
 

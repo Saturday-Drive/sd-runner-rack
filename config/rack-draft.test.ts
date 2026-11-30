@@ -193,6 +193,11 @@ test("publish: bad broker URLs are refused (negative cases)", async () => {
     assert.ok(!r.ok, `${url} was published`);
   }
   for (const url of [URL_OK, `${URL_OK}/`, "https://sdrr-broker.saturdaydrive.com"]) assert.deepEqual(brokerUrlProblems(url), [], url);
+  // The broker's real custom domain (wrangler.toml routes) is a URL this command publishes:
+  // checked here so a route change that the publish step would refuse fails CI first.
+  const route = /pattern = "([^"]+)", custom_domain = true/.exec(read(FILES.wrangler))?.[1];
+  assert.equal(route, "runners-broker.ninjaforms.com");
+  assert.deepEqual(brokerUrlProblems(`https://${route}`), [], "the custom domain publishes as broker_url");
   // A trailing slash is accepted but written the agent's way (no slash).
   const slash = await publish({ brokerUrl: `${URL_OK}/` });
   assert.ok(slash.ok && (JSON.parse(slash.value.text) as { broker_url: string }).broker_url === URL_OK);
