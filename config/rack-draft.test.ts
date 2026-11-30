@@ -256,7 +256,13 @@ test("publish CLI: on a deployable tree it writes version 1 and prints the hash 
     assert.equal(text, out[0], "the dry run printed exactly what was then written");
     const hash = (await rackExpectation(JSON.parse(text))).ok ? await rackConfigHash(JSON.parse(text)) : "";
     assert.match(err.join(""), new RegExp(`rack_config_version 1\\.[\\s\\S]*rack config hash ${hash}`));
-    assert.match(err.join(""), /group_id is still null/, "says the rack stays paused until the group id lands");
+    assert.doesNotMatch(err.join(""), /group_id is still null/, "the committed runner-group.json records group 10: no paused note");
+    // With group_id null (a copy), it says the rack stays paused until the group id lands.
+    const unsetGroup = join(dir, "runner-group.json");
+    writeFileSync(unsetGroup, JSON.stringify({ ...JSON.parse(read(FILES.runnerGroup)), group_id: null }));
+    const err2: string[] = [];
+    assert.equal(await main([`--broker-url=${URL_OK}`, "--dry-run"], { out: () => {}, err: (s: string) => { err2.push(s); } }, { ...files, runnerGroup: unsetGroup }), 0, err2.join(""));
+    assert.match(err2.join(""), /group_id is still null/, "says the rack stays paused until the group id lands");
     const agent = await buildAgentConfig(text, LOCAL);
     assert.ok(agent.ok && agent.value.rack.hash === hash);
   } finally { rmSync(dir, { recursive: true, force: true }); }

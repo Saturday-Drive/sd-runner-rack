@@ -41,7 +41,7 @@
 - **TypeScript on Node 22.18+, bash for host scripts, no Python.** Node runs the `.ts` files directly (type stripping), so there's no build step; `tsc` only type-checks. Node 20 reached end of life in April 2026.
 - **The runtime is a setting, not a fork in the code.** The agent supports gVisor and Kata; M2 picks the default.
 - **First image flavors: `base`, `node`, `php`.** They cover the M2 workloads. `wp` (WordPress integration tests) is built, its digest not yet pinned; `android` comes later.
-- **Pilot repos: `Saturday-Drive/nf-four` and `Saturday-Drive/ninja-forms`**, listed in `config/runner-group.json`.
+- **Pilot repo: `Saturday-Drive/nf-four` only for now** (Nico, 2026-11-30), listed in `config/runner-group.json` (group id 10). `Saturday-Drive/ninja-forms` joins later by a reviewed `runner-group.json` PR.
 
 ## Open decisions
 1. **Default egress policy:** `lan-deny` (internet allowed) for v1, or `github-only` from day one?
