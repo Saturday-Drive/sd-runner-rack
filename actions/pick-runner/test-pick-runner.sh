@@ -124,12 +124,19 @@ grep -rqs 'eyJhbGciOiJSUzI1NiJ9' "$T/tmpd" "$T/repo" && bad "the OIDC token reac
 # The broker URL can't be redirected by the caller: an env var is ignored.
 pick idle PICK_BROKER_URL="https://evil.example" BROKER_URL="https://evil.example"; expect_rack "an env broker url is ignored"
 grep -q '"path":"/capacity"' "$LOG" && ok || bad "the call still went to the configured broker"
-# Unpublished rack config (version 0, no broker_url), as committed today: the
-# fallback, and no OIDC token is even asked for.
-cp "$HERE/../../config/rack.json" "$T/repo/config/rack.json"
-pick idle; expect_hosted "unpublished rack config (the real config/rack.json)"
+# Unpublished rack config (version 0, no broker_url), as it was committed until
+# 2026-11-30: the fallback, and no OIDC token is even asked for.
+printf '{ "rack_config_version": 0 }\n' >"$T/repo/config/rack.json"
+pick idle; expect_hosted "unpublished rack config (version 0)"
 [ -s "$LOG" ] && bad "an unpublished rack must not ask for a token or call anything" || ok
 grep -q 'not published' "$T/pick.out" && ok || bad "unpublished: says why"
+# The committed config is published (version 1): pick.sh takes its broker_url as is,
+# so the real broker is the one this action calls. Checked against pick.sh's own
+# rule without calling it (no network in this test).
+real_url="$(jq -r '.broker_url // empty' "$HERE/../../config/rack.json")"
+[ "$real_url" = "https://runners-broker.ninjaforms.com" ] && ok || bad "the committed config/rack.json names the deployed broker: got '$real_url'"
+pick_re="$(sed -nE "s/^BROKER_RE='(.*)'$/\1/p" "$HERE/pick.sh")"
+[ -n "$pick_re" ] && [[ "$real_url" =~ $pick_re ]] && ok || bad "pick.sh's BROKER_RE must accept the committed broker_url ($real_url)"
 for cfg in '' 'not json' '{"broker_url":"http://127.0.0.1:1"}' '{"broker_url":"https://user@x.example"}' \
 	'{"broker_url":"https://x.example/path"}' '{"broker_url":"https://X.example"}' '{"broker_url":5}'; do
 	rack_config "$cfg"
