@@ -53,6 +53,20 @@ test("the committed wrangler.toml: every id is filled in (step 4.1), and unfille
   assert.match(TOML, /^\[build\]\ncommand = "node check-deploy\.ts"$/m);
 });
 
+test("the committed wrangler.toml pins the Saturday Drive Cloudflare account and the broker's one custom domain", () => {
+  // Top-level keys only count before the first [table]: after one, TOML would file them under it.
+  const top = TOML.slice(0, TOML.search(/^\[/m));
+  // A deploy can only land in the account holding the D1 database, the R2 bucket and the zone.
+  assert.match(top, /^account_id = "40e25043b7ac55f86dd477f2033a1574"$/m);
+  assert.equal((TOML.match(/^\s*account_id\s*=/gm) ?? []).length, 1, "one account_id, at the top level");
+  // workers.dev stays off: the custom domain is the broker's only address.
+  assert.match(top, /^workers_dev = false$/m);
+  const routes = /^routes = \[\n([\s\S]*?)\n\]$/m.exec(top)?.[1] ?? "";
+  assert.deepEqual(routes.split("\n").map((l) => l.trim()).filter(Boolean),
+    ['{ pattern = "runners-broker.ninjaforms.com", custom_domain = true },'], "exactly one route, a custom domain");
+  assert.equal((TOML.match(/^\s*routes?\s*=/gm) ?? []).length, 1, "no second route or zone route elsewhere");
+});
+
 test("wranglerPlaceholders: a placeholder in a value refuses, in a comment it doesn't; an odd line still refuses (negative cases)", () => {
   assert.deepEqual(wranglerPlaceholders('A = "REPLACE_WITH_X"\n'), ["A"]);
   assert.deepEqual(wranglerPlaceholders('  database_id="xREPLACE_WITH_Yx" # note\n'), ["database_id"]);

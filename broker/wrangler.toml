@@ -8,6 +8,18 @@ main = "src/index.ts"
 compatibility_date = "2026-08-01"   # must be ≤ what the pinned workerd in devDependencies supports (test/workerd.test.ts reads it)
 workers_dev = false
 
+# The Saturday Drive Cloudflare account (Accounts@saturdaydrive.com's Account), which holds
+# the D1 database, the R2 bucket and the ninjaforms.com zone. Pinned so a deploy can never
+# land in another account the deployer happens to be logged into. Not a secret.
+account_id = "40e25043b7ac55f86dd477f2033a1574"
+
+# The broker's only address (workers_dev stays off): a Workers custom domain, so Cloudflare
+# creates its DNS record and certificate. This is broker_url when config/rack.json is
+# published (node config/publish-rack.ts --broker-url https://runners-broker.ninjaforms.com).
+routes = [
+  { pattern = "runners-broker.ninjaforms.com", custom_domain = true },
+]
+
 # Refuse to deploy while any REPLACE_WITH_ placeholder below is left
 # (src/config-check.ts). wrangler runs this before it bundles; a non-zero exit
 # stops the deploy. The Worker also answers 503 not_configured at run time.
