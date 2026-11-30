@@ -43,8 +43,8 @@ Org **Settings → Developer settings → GitHub Apps → New GitHub App**:
 | Every other permission | **No access** |
 | Where can it be installed? | **Only on this account** |
 
-- [ ] Note the **App id** and the **Client id** (both public; they go in `broker/wrangler.toml` in step 4).
-- [ ] Generate a **private key**. Keep the downloaded `.pem` only until step 4.2. Never commit it, paste it in chat, or copy it to a rack machine.
+- [x] Note the **App id** and the **Client id** (both public; they go in `broker/wrangler.toml` in step 4).
+- [x] Generate a **private key**. Keep the downloaded `.pem` only until step 4.2. Never commit it, paste it in chat, or copy it to a rack machine.
 
 **Expect:** the App page shows the permissions above and "Device Flow: enabled".
 **Proves:** nothing yet; the permissions are checked for real in steps 5 and 8. 🔶 (ADMIN-SETUP §1): a person's token is used only for `GET /user`; membership and admin-team answers come from the App token. Whether GitHub answers exactly as documented (for example 404 for a non-member) is confirmed in step 8.3.
@@ -57,11 +57,12 @@ Org **Settings → Developer settings → GitHub Apps → New GitHub App**:
 
 **Who:** org owner (an app manager can usually only request the install). **Where:** browser.
 
-- [ ] App page → **Install App** → Saturday-Drive. ADMIN-SETUP doesn't fix the repository access: the App needs only org-level runner data and the metadata of the group's repos. 🔶 If you pick **Only select repositories**, include every repo in `config/runner-group.json`, add each new rack repo to the installation too, and check in 5.3 that a repo outside the installation still counts as drift.
-- [ ] Note the **installation id**: it's the number at the end of the URL on Org Settings → GitHub Apps → SD Runner Rack → **Configure** (`/settings/installations/<id>`). An owner can also read it on WSL:
+- [x] App page → **Install App** → Saturday-Drive (2026-11-30: Only select repositories, `nf-four`). ADMIN-SETUP doesn't fix the repository access: the App needs only org-level runner data and the metadata of the group's repos. 🔶 If you pick **Only select repositories**, include every repo in `config/runner-group.json`, add each new rack repo to the installation too, and check in 5.3 that a repo outside the installation still counts as drift.
+- [x] Note the **installation id** (`187461667`, in `broker/wrangler.toml`): it's the number at the end of the URL on Org Settings → GitHub Apps → SD Runner Rack → **Configure** (`/settings/installations/<id>`). An owner can also read it on WSL:
   ```bash
   gh api /orgs/Saturday-Drive/installations --jq '.installations[] | select(.app_slug=="sd-runner-rack") | {id, app_id, repository_selection}'
   ```
+  That endpoint answers only for org owners (anyone else gets 404, installed or not). The App itself can list its installations with a 9-minute App JWT signed with its key (`GET /app/installations`; the key stays in the person's shell): how the id was read on 2026-11-30. An empty list `[]` means not installed yet.
 - [ ] After any later permission change, an owner **accepts** the new permissions on the same Configure page (m3 §1).
 
 **Expect:** one installation, `app_id` equal to step 1's App id.
@@ -135,7 +136,7 @@ npx wrangler d1 create sdrr-broker            # prints the database_id
 npx wrangler r2 bucket create sdrr-broker-logs
 ```
 
-- [ ] **By PR**, fill in `broker/wrangler.toml`: `database_id`, `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_CLIENT_ID`, and `GITHUB_ORG_ID` from `gh api /orgs/Saturday-Drive --jq .id`. They aren't secrets. Without `GITHUB_ORG_ID`, `/capacity` refuses every request (fail closed).
+- [x] **By PR**, fill in `broker/wrangler.toml` (done 2026-11-30): `database_id`, `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_CLIENT_ID`, and `GITHUB_ORG_ID` from `gh api /orgs/Saturday-Drive --jq .id`. They aren't secrets. Without `GITHUB_ORG_ID`, `/capacity` refuses every request (fail closed).
 - [ ] Keep `CAPACITY_AUDIENCE = "sdrr-broker"`. The hosted-fallback step requests its OIDC token for exactly that audience, so a token minted for anything else is never accepted.
 - [ ] Keep `compatibility_date` at or below what the pinned `workerd` in `broker/package.json` supports (the workerd test runs with it). Bump both together.
 - [ ] Keep `workers_dev = false` and give the Worker a **route or custom domain** (HTTPS only). Write the URL down: it's `BROKER` below, and `broker_url` in `agent.json`.

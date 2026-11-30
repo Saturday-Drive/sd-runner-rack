@@ -240,7 +240,8 @@ test("planBump: a published rack.json is re-published from the new draft (versio
   assert.ok(agent.ok && agent.value.rack.version === 2);
   assert.match(prBody(r.value, { runUrl: RUN_URL, sha: SHA }), /rack_config_version` 1 -> 2\. After merging, deploy the broker/);
   // A published rack whose broker can't be re-published (placeholders back) is refused, not half-bumped.
-  const stuck = await planBump(texts, INPUTS, NEW);
+  const unfilled = INPUTS.wrangler.replace(/^GITHUB_APP_ID = "[^"]*"/m, 'GITHUB_APP_ID = "REPLACE_WITH_APP_ID"');
+  const stuck = await planBump(texts, { ...INPUTS, wrangler: unfilled }, NEW);
   assert.ok(!stuck.ok && /re-publishing config\/rack\.json: .*placeholders/.test(stuck.error), stuck.ok ? "accepted" : stuck.error);
 });
 
