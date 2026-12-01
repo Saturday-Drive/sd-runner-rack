@@ -33,6 +33,11 @@ test("parseProcStatusUids: real and effective uid from /proc/<pid>/status; null 
   assert.equal(parseProcStatusUids("Name:\tclaude\nGid:\t0\t0\t0\t0\n"), null);
   assert.equal(parseProcStatusUids("Uid:\tx\ty\n"), null);
   assert.equal(parseProcStatusUids(""), null);
+  // The same inputs setup.sh's proc_uids accepts: "00" is root, trailing junk is malformed, only the first Uid: line counts.
+  assert.deepEqual(parseProcStatusUids("Uid:\t00\t00\t00\t00\n"), { real: 0, effective: 0 });
+  assert.equal(parseProcStatusUids("Uid:\t1000\t1000x\n"), null);
+  assert.deepEqual(parseProcStatusUids("Uid:\t1000\t1000\n"), { real: 1000, effective: 1000 }, "two fields, end of line");
+  assert.equal(parseProcStatusUids("Uid:\tbad\nUid:\t1000\t1000\t1000\t1000\n"), null);
 });
 
 test("isClaudeProcess: the native binary, node running the npm cli.js; not other programs", () => {
@@ -90,6 +95,11 @@ test("attendedClaudeProblems: refusals (negative cases)", () => {
     const p = attendedClaudeProblems(chain);
     assert.ok(p.some((x) => want.test(x)), `${JSON.stringify(chain.map((c) => c.argv))}: ${p.join("; ")}`);
   }
+  // The nearest Claude Code decides for the uid too: a normal one inside a root one is fine (sudo still asks
+  // for the password), a root one inside a normal one is refused.
+  const ROOT = { real: 0, effective: 0 };
+  assert.deepEqual(attendedClaudeProblems([bash, claude(), { ...claude(["claude"], TTY, "claude", ROOT), pid: 50 }]), []);
+  assert.match(attendedClaudeProblems([bash, claude(["claude"], TTY, "claude", ROOT), { ...claude(), pid: 50 }]).join(), /runs as root/);
   // The nearest Claude Code decides: a headless one inside an interactive one is refused.
   assert.ok(attendedClaudeProblems([bash, claude(["claude", "-p", "x"], 0), { ...claude(), pid: 50 }]).length > 0);
 });

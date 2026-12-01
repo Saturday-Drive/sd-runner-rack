@@ -237,7 +237,8 @@ claude_problems() {
 				local uids real eff
 				uids="$(proc_uids "$pid")" || { echo "can't tell which user Claude Code (pid $pid) runs as ($PROC_ROOT/$pid/status unreadable): refused, since a root session would skip your password"; return; }
 				IFS=$'\t' read -r real eff <<<"$uids"
-				[ "$real" != 0 ] && [ "$eff" != 0 ] || { echo "Claude Code (pid $pid) runs as root: every step would get root without you typing a password (THREAT-MODEL rule 6: you authenticate root). Log in as your normal user (one with sudo rights), start claude there and try again, or run ./setup.sh yourself in your terminal"; return; }
+				# Numeric (base 10: "00" is root too; an overflowing value wraps and is refused).
+				(( 10#$real != 0 && 10#$eff != 0 )) || { echo "Claude Code (pid $pid) runs as root: every step would get root without you typing a password (THREAT-MODEL rule 6: you authenticate root). Log in as your normal user (one with sudo rights), start claude there and try again, or run ./setup.sh yourself in your terminal"; return; }
 				[ "$tty" != 0 ] || { echo "Claude Code (pid $pid) has no terminal: a headless or background session can't set up a machine"; return; }
 				flags="$(refused_flags "${argv[@]}")"
 				[ -z "$flags" ] || { echo "Claude Code (pid $pid) was started with $flags: setup needs a session where a person approves each step"; return; }

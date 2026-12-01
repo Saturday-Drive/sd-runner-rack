@@ -304,21 +304,23 @@ export function checkBash(cmd: string, mode?: string, cloneChanges?: () => strin
   const flat = cmd.replace(/\\\n\s*/g, " ");
   for (const [decision, re, reason, tier] of BASH_RULES) {
     if (!re.test(flat)) continue;
+    if (tier === "machine" && uid === 0) {
+      // A hard refusal (no third element), so the machine-local no-confirm
+      // switch can't turn it into a note: Claude Code running as root (a root
+      // login on a VPS, `sudo claude`) would get root for every step with no
+      // password typed. FIRST, before the mode check: that one returns a
+      // softenable deny, which would hide this one in every non-Manual mode.
+      // setup.sh and enroll refuse it too (claude_problems, attended.ts);
+      // this stops it before the step is even offered.
+      return ["deny", "Claude Code is running as root here, so this step would get root without you typing a password " +
+        "(THREAT-MODEL rule 6: you authenticate root). Log in as your normal user (one with sudo rights), start claude " +
+        "there and try again, or run ./setup.sh yourself in your terminal."];
+    }
     if (tier === "machine" && !MACHINE_MODES.includes(mode ?? "")) {
       return ["deny", `This step changes this machine for the rack, and this session is in ${mode ? `'${mode}'` : "an unknown"} ` +
         "permission mode: it runs only where a person approves each step at the prompt (THREAT-MODEL rule 6). " +
         "Switch to Manual mode (Shift+Tab until it reads Manual; not acceptEdits, auto, dontAsk or bypass) and try again, " +
         "or run it yourself in a terminal on this machine.", true];
-    }
-    if (tier === "machine" && uid === 0) {
-      // A hard refusal (no third element), so the machine-local no-confirm
-      // switch can't turn it into a note: Claude Code running as root (a root
-      // login on a VPS, `sudo claude`) would get root for every step with no
-      // password typed. setup.sh and enroll refuse it too (claude_problems,
-      // attended.ts); this stops it before the step is even offered.
-      return ["deny", "Claude Code is running as root here, so this step would get root without you typing a password " +
-        "(THREAT-MODEL rule 6: you authenticate root). Log in as your normal user (one with sudo rights), start claude " +
-        "there and try again, or run ./setup.sh yourself in your terminal."];
     }
     if (tier === "machine") {
       const dirty = cloneChanges?.() ?? "";
@@ -503,7 +505,8 @@ export function main(mode: string, stdin: string): void {
       // Fail closed: if git can't answer, say so (the step is refused).
       const r = spawnSync("git", ["-C", REPO, "status", "--porcelain=v1", "--untracked-files=all"], { encoding: "utf8", timeout: 10_000 });
       return r.status === 0 ? r.stdout.trim() : "(git status failed: can't tell whether the clone is clean)";
-    }, process.getuid?.());
+    // Real OR effective root counts as root (as in setup.sh and attended.ts).
+    }, process.getuid?.() === 0 || process.geteuid?.() === 0 ? 0 : process.getuid?.());
   }
   else if (mode === "write") verdict = checkWrite(ti);
   else if (mode === "post") {

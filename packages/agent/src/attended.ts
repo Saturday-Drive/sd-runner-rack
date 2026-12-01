@@ -90,7 +90,10 @@ export function parseProcStat(text: string): { comm: string; ppid: number; ttyNr
  * null when the line is missing or malformed.
  */
 export function parseProcStatusUids(text: string): { real: number; effective: number } | null {
-  const m = /^Uid:[ \t]+(\d+)[ \t]+(\d+)/m.exec(text);
+  // The FIRST Uid: line only, each field all digits up to a tab, space or the
+  // end: the same input setup.sh's proc_uids accepts (grep -m1, ^[0-9]+$).
+  const line = text.split("\n").find((l) => l.startsWith("Uid:"));
+  const m = line === undefined ? null : /^Uid:[ \t]+(\d+)[ \t]+(\d+)(?:[ \t]|$)/.exec(line);
   return m ? { real: Number(m[1]), effective: Number(m[2]) } : null;
 }
 

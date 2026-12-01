@@ -228,13 +228,17 @@ test("bash guard: a machine step on a clone with uncommitted changes is denied, 
 test("bash guard: Claude Code running as root gets no machine step, a hard deny the no-confirm switch can't soften (negative cases)", () => {
   const clean = () => "";
   // ssh root@vps, then claude: every step would get root with no password typed (rule 6).
-  for (const cmd of ["./setup.sh install --claude", "./setup.sh remove --claude", "sudo ./setup.sh install", "sdrr enroll", "echo ./setup.sh install | bash"]) {
-    const v = checkBash(cmd, "default", clean, 0);
-    assert.equal(v?.[0], "deny", cmd);
-    assert.match(v?.[1] ?? "", /running as root.*you authenticate root/, cmd);
-    assert.notEqual(v?.[2], true, `${cmd}: confirmation-only verdicts are the ones no-confirm softens; this one must not be`);
-    const out = bashOutput(v, true) as { hookSpecificOutput?: { permissionDecision?: string } } | null;
-    assert.equal(out?.hookSpecificOutput?.permissionDecision, "deny", `${cmd}: still a deny with no-confirm on`);
+  // In EVERY mode (incl. none sent): the mode check returns a softenable deny,
+  // so the root check must come first or no-confirm would let the step through.
+  for (const mode of ["default", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan", undefined]) {
+    for (const cmd of ["./setup.sh install --claude", "./setup.sh remove --claude", "sudo ./setup.sh install", "sdrr enroll", "echo ./setup.sh install | bash"]) {
+      const v = checkBash(cmd, mode, clean, 0);
+      assert.equal(v?.[0], "deny", `${cmd} [${mode}]`);
+      assert.match(v?.[1] ?? "", /running as root.*you authenticate root/, `${cmd} [${mode}]`);
+      assert.notEqual(v?.[2], true, `${cmd} [${mode}]: confirmation-only verdicts are the ones no-confirm softens; this one must not be`);
+      const out = bashOutput(v, true) as { hookSpecificOutput?: { permissionDecision?: string } } | null;
+      assert.equal(out?.hookSpecificOutput?.permissionDecision, "deny", `${cmd} [${mode}]: still a deny with no-confirm on`);
+    }
   }
   // A normal user in Manual mode is asked, as before; read-only steps and other commands don't care about the uid.
   assert.equal(checkBash("./setup.sh install --claude", "default", clean, 1000)?.[0], "ask");

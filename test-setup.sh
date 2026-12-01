@@ -210,6 +210,13 @@ P_NONE="$T/proc-none";    mk_proc "$P_NONE" 34816 claude; printf '20 (sshd) S 10
 P_ROOTCL="$T/proc-rootcl"; CLAUDE_UIDS="0 0" mk_proc "$P_ROOTCL" 34816 claude
 P_EUID0="$T/proc-euid0";  CLAUDE_UIDS="1000 0" mk_proc "$P_EUID0" 34816 claude
 P_NOUID="$T/proc-nouid";  mk_proc "$P_NOUID" 34816 claude; rm "$P_NOUID/20/status"
+P_REAL0="$T/proc-real0";   CLAUDE_UIDS="0 1000" mk_proc "$P_REAL0" 34816 claude
+P_ZERO2="$T/proc-zero2";   mk_proc "$P_ZERO2" 34816 claude; printf 'Name:\tclaude\nUid:\t00\t00\t00\t00\n' >"$P_ZERO2/20/status"
+P_JUNK="$T/proc-junk";     mk_proc "$P_JUNK" 34816 claude; printf 'Name:\tclaude\nUid:\t1000\t1000x\n' >"$P_JUNK/20/status"
+# Nested sessions: pid 10 (normally a login shell) becomes an outer Claude Code. The NEAREST one (pid 20) decides.
+nest_outer() { printf '10 (claude) S 1 10 10 34816 -1 0\n' >"$1/10/stat"; printf 'claude\0' >"$1/10/cmdline"; printf 'Name:\tclaude\nUid:\t%s\t%s\t%s\t%s\n' "$2" "$2" "$2" "$2" >"$1/10/status"; }
+P_NEST_OK="$T/proc-nest-ok";   mk_proc "$P_NEST_OK" 34816 claude; nest_outer "$P_NEST_OK" 0
+P_NEST_BAD="$T/proc-nest-bad"; CLAUDE_UIDS="0 0" mk_proc "$P_NEST_BAD" 34816 claude; nest_outer "$P_NEST_BAD" 1000
 P_BADUID="$T/proc-baduid"; mk_proc "$P_BADUID" 34816 claude; printf 'Name:\tclaude\nUid:\tx\ty\n' >"$P_BADUID/20/status"
 P_NPM="$T/proc-npm";      mk_proc "$P_NPM" 34816 node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js; printf '20 (node) S 10 20 20 34816 -1 0\n' >"$P_NPM/20/stat"
 # In Claude Code's shell: no TTY (the real is_tty never passes here), CLAUDECODE=1, the interactive CLI.
@@ -235,6 +242,11 @@ expect "--claude as root: attended chain: fine" 0 "^fine$" "$R1" "$CL; unset CLA
 expect "--claude refused: Claude Code runs as root (before sudo)" 3 "Claude Code \(pid 20\) runs as root.*you authenticate root" "$R1" "$CL; PROC_ROOT=$P_ROOTCL; check_person"
 expect "--claude refused: root login (ssh root@vps) then claude" 3 "Claude Code \(pid 20\) runs as root" "$R1" "$CL; unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; export FAKE_UID=0 HOME=/root; PROC_ROOT=$P_ROOTCL; check_person"
 expect "--claude refused: Claude Code with effective uid 0" 3 "runs as root" "$R1" "$CL; PROC_ROOT=$P_EUID0; check_person"
+expect "--claude refused: Claude Code with real uid 0" 3 "runs as root" "$R1" "$CL; PROC_ROOT=$P_REAL0; check_person"
+expect "--claude refused: uid written as 00 is root (numeric compare)" 3 "runs as root" "$R1" "$CL; PROC_ROOT=$P_ZERO2; check_person"
+expect "--claude refused: trailing junk after the uid is malformed" 3 "can't tell which user Claude Code" "$R1" "$CL; PROC_ROOT=$P_JUNK; check_person"
+expect "--claude: a normal Claude Code inside a root one: the nearest decides, fine" 0 "^fine$" "$R1" "$CL; PROC_ROOT=$P_NEST_OK; check_person; echo fine"
+expect "--claude refused: a root Claude Code inside a normal one" 3 "Claude Code \(pid 20\) runs as root" "$R1" "$CL; PROC_ROOT=$P_NEST_BAD; check_person"
 expect "--claude refused: Claude Code's uid unreadable" 3 "can't tell which user Claude Code \(pid 20\) runs as" "$R1" "$CL; PROC_ROOT=$P_NOUID; check_person"
 expect "--claude refused: Claude Code's uid malformed" 3 "can't tell which user Claude Code" "$R1" "$CL; PROC_ROOT=$P_BADUID; check_person"
 expect "--claude as root: no Claude Code above: refused" 3 "not started from a Claude Code session" "$R1" "$CL; unset CLAUDECODE; export FAKE_UID=0; PROC_ROOT=$P_NONE; check_person"
