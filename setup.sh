@@ -181,6 +181,16 @@ proc_stat() {
 	printf '%s\t%s\t%s' "$comm" "$ppid" "$tty"
 }
 
+# proc_uids <pid>: "real<TAB>effective" uid from /proc/<pid>/status. Returns 1
+# if unreadable or malformed (the caller refuses: fail closed).
+proc_uids() {
+	local line real eff
+	line="$(grep -m1 '^Uid:' "$PROC_ROOT/$1/status" 2>/dev/null)" || return 1
+	read -r _ real eff _ <<<"$line"
+	[[ "$real" =~ ^[0-9]+$ ]] && [[ "$eff" =~ ^[0-9]+$ ]] || return 1
+	printf '%s\t%s' "$real" "$eff"
+}
+
 # is_claude <comm> <argv...>: Claude Code itself (the native binary, or node
 # running the npm package's cli.js).
 is_claude() {
@@ -211,8 +221,10 @@ refused_flags() {
 
 # claude_problems: why this process isn't run from an attended interactive
 # Claude Code session ("" = it is). Walks the process table up from this
-# process: the NEAREST Claude Code ancestor must have a controlling terminal
-# and none of the refused flags. Read from /proc, so it holds after sudo too.
+# process: the NEAREST Claude Code ancestor must not run as root (a root
+# session, e.g. `ssh root@vps` then `claude`, gets root for every step
+# without the person typing a password: rule 6, like NOPASSWD below), must
+# have a controlling terminal and none of the refused flags. Read from /proc, so it holds after sudo too.
 claude_problems() {
 	local pid="${SELF_PID:-$$}" i st comm ppid tty argv flags
 	for (( i=0; i<64; i++ )); do
@@ -222,6 +234,10 @@ claude_problems() {
 			argv=()
 			[ -r "$PROC_ROOT/$pid/cmdline" ] && mapfile -d '' -t argv <"$PROC_ROOT/$pid/cmdline" 2>/dev/null
 			if is_claude "$comm" "${argv[@]}"; then
+				local uids real eff
+				uids="$(proc_uids "$pid")" || { echo "can't tell which user Claude Code (pid $pid) runs as ($PROC_ROOT/$pid/status unreadable): refused, since a root session would skip your password"; return; }
+				IFS=$'\t' read -r real eff <<<"$uids"
+				[ "$real" != 0 ] && [ "$eff" != 0 ] || { echo "Claude Code (pid $pid) runs as root: every step would get root without you typing a password (THREAT-MODEL rule 6: you authenticate root). Log in as your normal user (one with sudo rights), start claude there and try again, or run ./setup.sh yourself in your terminal"; return; }
 				[ "$tty" != 0 ] || { echo "Claude Code (pid $pid) has no terminal: a headless or background session can't set up a machine"; return; }
 				flags="$(refused_flags "${argv[@]}")"
 				[ -z "$flags" ] || { echo "Claude Code (pid $pid) was started with $flags: setup needs a session where a person approves each step"; return; }
