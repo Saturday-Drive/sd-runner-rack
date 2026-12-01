@@ -25,7 +25,7 @@ Plain containers (runc) share the host kernel, so one kernel bug turns a contain
 | **gVisor (`runsc`)** | The job talks to a user-space kernel, not the host kernel | Slower syscall-heavy work (I/O, many small files); some compatibility gaps | — |
 | **Micro-VM per job** (Kata Containers or Firecracker) | The job gets its own guest kernel inside a VM | Needs hardware virtualization (VT-x/AMD-V) and about 100–200 MB RAM overhead per job | **Jobs that use Docker** (`services:`, `docker build`), safely, inside the job's own VM |
 
-How M2 decides: the full discovery self-test and the pilot repos' test suites must pass, and we compare job times on s5. If a machine can't run the chosen runtime (for example, no VT-x for micro-VMs), it isn't eligible. There's no fallback to runc.
+How M2 decides: the full discovery self-test and the pilot repos' test suites must pass, and we compare job times on s5. If a machine can't run the chosen runtime (for example, no VT-x for micro-VMs), it isn't eligible. There's no fallback to runc. The planned [VPS hosts](HARDWARE.md#vps-hosts-designed-not-built) usually have no nested virtualization, so they can run only gVisor.
 
 ## The rack's Docker Engine
 

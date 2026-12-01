@@ -19,6 +19,9 @@
 
 **Next workload: WordPress tests (design; the `php`, `wp` and `wp-e2e` flavors, `pick-runner` and the `rack-unit.yml` template are built, tested against fakes and in CI).** Ninja Forms core and add-ons first, built to fit any WP plugin, theme or site: a secret-free PR lane on the rack (no coverage, split PHPUnit, a multi-version `php` flavor) and the full matrix with coverage on hosted runners. Design and rollout: [WP-TESTING.md](WP-TESTING.md); which add-ons can run browser E2E on the rack, and how: [E2E-ADDONS.md](E2E-ADDONS.md).
 
+## v1.x
+- **VPS hosts** (rented cloud servers, Ubuntu, gVisor): opt-in jobs only (`sd-rack-vps`), any provider, the host kind from evidence and confirmed at approval. Design in [HARDWARE](HARDWARE.md#vps-hosts-designed-not-built); not built.
+
 ## v1.1
 - **macOS and Windows hosts** through the rack VM (Lima / Hyper-V), still running Linux jobs
 - **Jobs that use Docker**, if M2 picked micro-VMs
@@ -45,6 +48,7 @@
 
 ## Open decisions
 1. **Default egress policy:** `lan-deny` (internet allowed) for v1, or `github-only` from day one?
-2. **The runtime:** gVisor or a micro-VM. Measured in M2.
+2. **The runtime:** gVisor or a micro-VM. Measured in M2. Most VPS plans have no nested virtualization, so the planned [VPS hosts](HARDWARE.md#vps-hosts-designed-not-built) need gVisor to stay supported.
 3. **Electricity:** do teammates hosting machines get reimbursed?
 4. **Node 20 for the ninja-forms JS unit lane (Nico):** nf-workflows' `unit.yml` defaults to `nodeJS: '20'`, and the images ship only Node 22 and 24 (Node 20 reached end of life in April 2026). Either nf-workflows moves that default to 22, which the images already have, or Node 20 is baked as a test-only target, like PHP 8.0 and 8.1. Not built either way. It unblocks nothing alone: the JS lane also needs the private toolkit without the App token (WP-TESTING 2.5).
+5. **VPS cost:** is a rented server's monthly fee worth it against GitHub-hosted minutes for the same jobs? Decide before renting the first one ([HARDWARE](HARDWARE.md#vps-hosts-designed-not-built)).

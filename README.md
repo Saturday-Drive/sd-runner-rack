@@ -46,6 +46,7 @@ The project exists only if these rules hold. Details are in [docs/THREAT-MODEL.m
 A job only ever sees its own container: no host processes, files, Wi-Fi, ARP table or LAN neighbours. See [docs/SANDBOX.md](docs/SANDBOX.md).
 
 - **Old computers:** most 64-bit machines work once they run Ubuntu. Ubuntu is required for v1, and in any case when the machine's own OS no longer gets security updates. See [docs/HARDWARE.md](docs/HARDWARE.md).
+- **Cheap cloud servers (VPS):** designed, not built. They will take only jobs that opt in. See [docs/HARDWARE.md](docs/HARDWARE.md#vps-hosts-designed-not-built).
 - **v1.1:** macOS and Windows hosts, running the same Linux jobs inside an engine-owned VM.
 - **Later:** native macOS jobs (Xcode), native Windows jobs, phones.
 

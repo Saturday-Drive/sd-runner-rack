@@ -26,7 +26,7 @@ Layer 1 gives each job a small virtual network whose only exit is the internet. 
 |-------|-----|
 | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | Private LANs (RFC 1918) |
 | `100.64.0.0/10` | Carrier-grade NAT, and also Tailscale/VPN overlay addresses |
-| `169.254.0.0/16` | Link-local, including cloud metadata `169.254.169.254` |
+| `169.254.0.0/16` | Link-local, including cloud metadata `169.254.169.254` (for [VPS hosts](HARDWARE.md#vps-hosts-designed-not-built), each provider's metadata address and private ranges are checked against this list before the first approval) |
 | `127.0.0.0/8`, plus the `sdrr0` gateway and host addresses | The host's own services |
 | `224.0.0.0/4`, `255.255.255.255/32` | Multicast (mDNS, SSDP) and broadcast, which are how devices get discovered |
 | `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4` | Reserved or special-purpose ranges |
