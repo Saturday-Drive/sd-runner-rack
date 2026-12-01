@@ -167,7 +167,7 @@ test("enroll: rule 6 refusals exit 3 before doctor, the plan or any network call
 const CLAUDE_TTY = 34816;
 const ATTENDED = {
   ...PERSON, stdinIsTTY: false, stdoutIsTTY: false,
-  ancestors: [{ pid: 20, comm: "bash", ttyNr: 0, argv: ["/bin/bash"] }, { pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude"] }],
+  ancestors: [{ pid: 20, comm: "bash", ttyNr: 0, argv: ["/bin/bash"], uids: { real: 1000, effective: 1000 } }, { pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude"], uids: { real: 1000, effective: 1000 } }],
 };
 
 test("enroll --claude: the plan first (nothing changed), then enrolls only with --plan-ok of exactly that plan", () => withTmp(async (root) => {
@@ -212,12 +212,14 @@ test("enroll --plan-ok: only with --claude, only a 12-hex hash (usage errors, ne
 test("enroll --claude: refused without an attended Claude Code session, and still in CI or not root (negative cases)", () => withTmp(async (root) => {
   const cases: Array<[Partial<FakeMachineOptions>, RegExp]> = [
     // The flag alone, from a plain script with no Claude Code above it.
-    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 20, comm: "bash", ttyNr: 0, argv: ["bash"] }] } }, /not started from a Claude Code session/],
+    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 20, comm: "bash", ttyNr: 0, argv: ["bash"], uids: { real: 1000, effective: 1000 } }] } }, /not started from a Claude Code session/],
     [{ enrollProbes: { ...ATTENDED, ancestors: undefined } }, /not started from a Claude Code session/],
     // Headless: no terminal, or -p, or a bypass mode.
-    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: 0, argv: ["claude"] }] } }, /has no terminal/],
-    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude", "-p", "enroll"] }] } }, /started with -p/],
-    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude", "--dangerously-skip-permissions"] }] } }, /dangerously-skip-permissions/],
+    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: 0, argv: ["claude"], uids: { real: 1000, effective: 1000 } }] } }, /has no terminal/],
+    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude", "-p", "enroll"], uids: { real: 1000, effective: 1000 } }] } }, /started with -p/],
+    // Claude Code as root (a root login on a VPS, sudo claude): no password step, refused (rule 6).
+    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude"], uids: { real: 0, effective: 0 } }] } }, /runs as root/],
+    [{ enrollProbes: { ...ATTENDED, ancestors: [{ pid: 10, comm: "claude", ttyNr: CLAUDE_TTY, argv: ["claude", "--dangerously-skip-permissions"], uids: { real: 1000, effective: 1000 } }] } }, /dangerously-skip-permissions/],
     [{ enrollProbes: { ...ATTENDED, env: { CI: "true" } } }, /CI is set/],
     [{ enrollProbes: { ...ATTENDED, uid: 1000 } }, /not running as root/],
   ];

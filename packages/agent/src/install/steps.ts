@@ -19,6 +19,7 @@ import { at, downloadVerified, fsx, pins, type InstallCtx } from "./ctx.ts";
 import { decideForwardDrop } from "../forward.ts";
 import { IP_FORWARD_KEY, StepFailed, type Manifest, type UndoAction } from "./manifest.ts";
 import { HOST_PACKAGES, RUNTIME_ROOT, gvisorDir, kataDir } from "./pins.ts";
+import { removeOurPolicyRc, withServicesHeld } from "./service-hold.ts";
 import { NotRegularFile, readRegularFileNoFollow, type RegularFile } from "../safe-read.ts";
 
 export interface InstallInput {
@@ -268,14 +269,46 @@ export const dockerRepoStep: Step = {
 export const packagesStep: Step = {
   id: "packages", title: "Install Docker Engine and host packages (only the missing ones)",
   async apply(ctx, input) {
+    // Our hook left by an enroll that was killed mid-install (service-hold.ts:
+    // it already allows everything once that process is gone; tidy it up).
+    removeOurPolicyRc(ctx);
     const want = [...pins(ctx).docker.packages, ...HOST_PACKAGES, ...(NEEDS_KVM.has(input.runtime) ? ["zstd"] : [])];
     const missing: string[] = [];
     for (const p of want) if (!(await installed(ctx, p))) missing.push(p);
+    // Accepted gap (review of the s5 fix): with an owner's policy-rc.d that
+    // allows starts, and enroll killed between the install and the check
+    // below, a re-run finds nothing missing and can't compare any more.
     if (!missing.length) return [];
-    await run(ctx, "apt-get", ["install", "-y", "--no-install-recommends", ...missing], 1_800_000);
+    // A freshly installed docker-ce STARTS the system docker.service from its
+    // postinst, before we can disable it. That dockerd turns ip_forward on and
+    // sets iptables' FORWARD policy to drop, and both outlive it (s5,
+    // 2026-12-01): the rack jobs then get no egress (NETWORK-ISOLATION, issue
+    // #40 S3), and the sysctl step would record the 1 as the owner's value.
+    // So service starts are denied during the install (service-hold.ts); an
+    // owner's own policy-rc.d is never touched, and the forwarding check
+    // below still catches a start then.
+    const forwardBefore = (await run(ctx, "sysctl", ["-n", IP_FORWARD_KEY])).trim();
+    await withServicesHeld(ctx, process.pid, () => run(ctx, "apt-get", ["install", "-y", "--no-install-recommends", ...missing], 1_800_000));
+    // From here on the packages are on the machine: every failure carries
+    // their undo (StepFailed), so remove still purges them.
     const undo: UndoAction[] = [{ op: "apt-purge", packages: missing }];
-    // A Docker we just installed brings the system docker.service: the rack uses its own engine.
-    if (missing.includes("docker-ce")) await run(ctx, "systemctl", ["disable", "--now", "docker.service", "docker.socket"]);
+    let forwardAfter: string;
+    try {
+      // A Docker we just installed brings the system docker.service: the rack uses its own engine.
+      if (missing.includes("docker-ce")) await run(ctx, "systemctl", ["disable", "--now", "docker.service", "docker.socket"]);
+      // The sysctl step records ip_forward "as the owner had it" (what remove
+      // puts back, and whether the rules get the foreign-forward drop): a
+      // value a package install changed must never become that record. Put it
+      // back and stop (fail closed): whatever started also left firewall state
+      // that only a reboot clears.
+      forwardAfter = (await run(ctx, "sysctl", ["-n", IP_FORWARD_KEY])).trim();
+      if (forwardAfter !== forwardBefore) await run(ctx, "sysctl", ["-w", `${IP_FORWARD_KEY}=${forwardBefore}`]);
+    } catch (e) {
+      throw new StepFailed(e, undo);
+    }
+    if (forwardAfter !== forwardBefore) {
+      throw new StepFailed(new Error(`installing ${missing.join(" ")} changed ${IP_FORWARD_KEY} from ${forwardBefore} to ${forwardAfter} (a service the install started, such as the system Docker); enroll put it back to ${forwardBefore} and stopped. Reboot this machine to clear the firewall rules that service left, then run ./setup.sh again (or ./setup.sh remove)`), undo);
+    }
     return undo;
   },
 };

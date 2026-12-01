@@ -69,7 +69,13 @@ export function rackDaemonConfig(o: EngineOptions): Record<string, unknown> {
     "ip6tables": false,
     "ip-masq": false,
     "ipv6": false,
-    "icc": false,
+    // No daemon-wide "icc": dockerd refuses to start with icc:false and
+    // iptables:false ("ICC=false uses iptables to function",
+    // verifyDaemonSettings in moby daemon/daemon_unix.go, there since at least
+    // v25), and with "bridge": "none" it would only concern the default bridge,
+    // which doesn't exist. The two rack bridges are created with
+    // enable_icc=false (rackNetworks), and the bridge sdrr / inet sdrr tables
+    // are what keep jobs apart (NETWORK-ISOLATION.md).
     "userland-proxy": false,
     "no-new-privileges": true,
     "live-restore": false,
@@ -93,9 +99,12 @@ export function daemonConfigProblems(cfg: Record<string, unknown>, runtime?: Rac
   if (!Array.isArray(hosts) || hosts.length !== 1 || hosts[0] !== `unix://${PATHS.dockerSocket}`) p.push(`hosts must be exactly ["unix://${PATHS.dockerSocket}"] (no TCP)`);
   const exact: Array<[string, unknown]> = [
     ["group", "root"], ["data-root", PATHS.dockerDataDir], ["bridge", "none"], ["iptables", false], ["ip6tables", false],
-    ["ip-masq", false], ["ipv6", false], ["icc", false], ["no-new-privileges", true], ["containerd-namespace", "sdrr"],
+    ["ip-masq", false], ["ipv6", false], ["no-new-privileges", true], ["containerd-namespace", "sdrr"],
   ];
   for (const [k, v] of exact) if (cfg[k] !== v) p.push(`${k} must be ${JSON.stringify(v)}, is ${JSON.stringify(cfg[k])}`);
+  // dockerd itself refuses icc:false without iptables (rackDaemonConfig), and
+  // icc:true would be a meaningless edit: the key must not be there at all.
+  if ("icc" in cfg) p.push(`icc must not be set (dockerd refuses icc:false with iptables:false; the rack bridges set enable_icc=false), is ${JSON.stringify(cfg["icc"])}`);
   const def = cfg["default-runtime"];
   if (typeof def !== "string" || !Object.values(DOCKER_RUNTIME_NAME).includes(def)) p.push(`default-runtime must be a rack runtime, is ${JSON.stringify(def)}`);
   const rts = cfg["runtimes"];
@@ -198,7 +207,9 @@ export function rackEngineUnit(dockerd = "/usr/bin/dockerd"): string {
 Description=sd-runner-rack Docker Engine (a separate instance; never the system Docker)
 Documentation=https://github.com/Saturday-Drive/sd-runner-rack/blob/main/docs/SANDBOX.md
 After=network-online.target containerd.service
-Wants=network-online.target
+# Enroll installs containerd.io with service starts held (no postinst start):
+# pull the system containerd in, so the engine never runs a private one.
+Wants=network-online.target containerd.service
 
 [Service]
 Type=notify

@@ -183,11 +183,17 @@ sh_list="$( ( source "$SCRIPT"; printf '%s' "$CI_VARS" ) | tr -d ' ')"
 # ---------------------------------------------------------------- --claude: an attended Claude Code session (rule 6)
 
 # A fake process table: pid 40 is setup.sh, 30 the Bash tool's shell, 20 Claude Code, 10 a login shell.
+# Every process runs as uid 1000 (a normal login); CLAUDE_UIDS="<real> <effective>" overrides Claude Code's.
 # mk_proc <dir> <claude tty_nr> <claude argv...>
 mk_proc() {
 	local d="$1" tty="$2"; shift 2
 	rm -rf "$d"; mkdir -p "$d"
-	pe() { mkdir -p "$d/$1"; printf '%s (%s) S %s %s %s %s -1 0\n' "$1" "$2" "$3" "$1" "$1" "$4" >"$d/$1/stat"; }
+	pe() {
+		local u="1000 1000"; [ "$1" != 20 ] || u="${CLAUDE_UIDS:-1000 1000}"
+		mkdir -p "$d/$1"; printf '%s (%s) S %s %s %s %s -1 0\n' "$1" "$2" "$3" "$1" "$1" "$4" >"$d/$1/stat"
+		local ur ue; read -r ur ue <<<"$u"
+		printf 'Name:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "$2" "$ur" "$ue" "$ue" "$ue" >"$d/$1/status"
+	}
 	pe 40 bash 30 0;  printf '%s\0' bash ./setup.sh install --claude >"$d/40/cmdline"
 	pe 30 bash 20 0;  printf '%s\0' /bin/bash -c "./setup.sh install --claude" >"$d/30/cmdline"
 	pe 20 claude 10 "$tty"; printf '%s\0' "$@" >"$d/20/cmdline"
@@ -200,6 +206,18 @@ P_SKIP="$T/proc-skip";    mk_proc "$P_SKIP" 34816 claude --dangerously-skip-perm
 P_BYPASS="$T/proc-bypass"; mk_proc "$P_BYPASS" 34816 claude --permission-mode bypassPermissions
 P_AUTO="$T/proc-auto";    mk_proc "$P_AUTO" 34816 claude --permission-mode=auto
 P_NONE="$T/proc-none";    mk_proc "$P_NONE" 34816 claude; printf '20 (sshd) S 10 20 20 0 -1 0\n' >"$P_NONE/20/stat"; printf 'sshd\0' >"$P_NONE/20/cmdline"
+# Claude Code as root (`ssh root@vps`, then `claude`; or `sudo claude`), as effective root only, and with an unreadable uid.
+P_ROOTCL="$T/proc-rootcl"; CLAUDE_UIDS="0 0" mk_proc "$P_ROOTCL" 34816 claude
+P_EUID0="$T/proc-euid0";  CLAUDE_UIDS="1000 0" mk_proc "$P_EUID0" 34816 claude
+P_NOUID="$T/proc-nouid";  mk_proc "$P_NOUID" 34816 claude; rm "$P_NOUID/20/status"
+P_REAL0="$T/proc-real0";   CLAUDE_UIDS="0 1000" mk_proc "$P_REAL0" 34816 claude
+P_ZERO2="$T/proc-zero2";   mk_proc "$P_ZERO2" 34816 claude; printf 'Name:\tclaude\nUid:\t00\t00\t00\t00\n' >"$P_ZERO2/20/status"
+P_JUNK="$T/proc-junk";     mk_proc "$P_JUNK" 34816 claude; printf 'Name:\tclaude\nUid:\t1000\t1000x\n' >"$P_JUNK/20/status"
+# Nested sessions: pid 10 (normally a login shell) becomes an outer Claude Code. The NEAREST one (pid 20) decides.
+nest_outer() { printf '10 (claude) S 1 10 10 34816 -1 0\n' >"$1/10/stat"; printf 'claude\0' >"$1/10/cmdline"; printf 'Name:\tclaude\nUid:\t%s\t%s\t%s\t%s\n' "$2" "$2" "$2" "$2" >"$1/10/status"; }
+P_NEST_OK="$T/proc-nest-ok";   mk_proc "$P_NEST_OK" 34816 claude; nest_outer "$P_NEST_OK" 0
+P_NEST_BAD="$T/proc-nest-bad"; CLAUDE_UIDS="0 0" mk_proc "$P_NEST_BAD" 34816 claude; nest_outer "$P_NEST_BAD" 1000
+P_BADUID="$T/proc-baduid"; mk_proc "$P_BADUID" 34816 claude; printf 'Name:\tclaude\nUid:\tx\ty\n' >"$P_BADUID/20/status"
 P_NPM="$T/proc-npm";      mk_proc "$P_NPM" 34816 node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js; printf '20 (node) S 10 20 20 34816 -1 0\n' >"$P_NPM/20/stat"
 # In Claude Code's shell: no TTY (the real is_tty never passes here), CLAUDECODE=1, the interactive CLI.
 CL="ATTENDED=claude; SELF_PID=40; is_tty() { return 1; }; owner_home() { echo $T/home-claude; }; export CLAUDECODE=1 CLAUDE_CODE_ENTRYPOINT=cli FAKE_UID=1000 HOME=$T/home-claude"
@@ -220,6 +238,17 @@ expect "--claude refused: auto mode" 3 "permission-mode=auto" "$R1" "$CL; PROC_R
 expect "--claude refused: no process table" 3 "not started from a Claude Code session" "$R1" "$CL; PROC_ROOT=$T/nonexistent; check_person"
 # As root (after sudo, env_reset: no CLAUDECODE): the process table still decides.
 expect "--claude as root: attended chain: fine" 0 "^fine$" "$R1" "$CL; unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; export FAKE_UID=0; PROC_ROOT=$P_OK; check_person; echo fine"
+# Rule 6: the person authenticates root. A Claude Code that already is root gets it with no password: refused (negative cases).
+expect "--claude refused: Claude Code runs as root (before sudo)" 3 "Claude Code \(pid 20\) runs as root.*you authenticate root" "$R1" "$CL; PROC_ROOT=$P_ROOTCL; check_person"
+expect "--claude refused: root login (ssh root@vps) then claude" 3 "Claude Code \(pid 20\) runs as root" "$R1" "$CL; unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; export FAKE_UID=0 HOME=/root; PROC_ROOT=$P_ROOTCL; check_person"
+expect "--claude refused: Claude Code with effective uid 0" 3 "runs as root" "$R1" "$CL; PROC_ROOT=$P_EUID0; check_person"
+expect "--claude refused: Claude Code with real uid 0" 3 "runs as root" "$R1" "$CL; PROC_ROOT=$P_REAL0; check_person"
+expect "--claude refused: uid written as 00 is root (numeric compare)" 3 "runs as root" "$R1" "$CL; PROC_ROOT=$P_ZERO2; check_person"
+expect "--claude refused: trailing junk after the uid is malformed" 3 "can't tell which user Claude Code" "$R1" "$CL; PROC_ROOT=$P_JUNK; check_person"
+expect "--claude: a normal Claude Code inside a root one: the nearest decides, fine" 0 "^fine$" "$R1" "$CL; PROC_ROOT=$P_NEST_OK; check_person; echo fine"
+expect "--claude refused: a root Claude Code inside a normal one" 3 "Claude Code \(pid 20\) runs as root" "$R1" "$CL; PROC_ROOT=$P_NEST_BAD; check_person"
+expect "--claude refused: Claude Code's uid unreadable" 3 "can't tell which user Claude Code \(pid 20\) runs as" "$R1" "$CL; PROC_ROOT=$P_NOUID; check_person"
+expect "--claude refused: Claude Code's uid malformed" 3 "can't tell which user Claude Code" "$R1" "$CL; PROC_ROOT=$P_BADUID; check_person"
 expect "--claude as root: no Claude Code above: refused" 3 "not started from a Claude Code session" "$R1" "$CL; unset CLAUDECODE; export FAKE_UID=0; PROC_ROOT=$P_NONE; check_person"
 # Without --claude, Claude Code's shell is refused by the TTY rule, and told about --claude.
 expect "Claude Code's shell without --claude: refused, hint" 3 "not running in a terminal.*--claude" "$R1" "export CLAUDECODE=1; is_tty() { return 1; }; PROC_ROOT=$P_OK; SELF_PID=40; check_person"

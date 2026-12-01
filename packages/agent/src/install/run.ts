@@ -9,6 +9,7 @@ import { groupEntry, passwdEntry } from "../account.ts";
 import { at, fsx, type InstallCtx } from "./ctx.ts";
 import { StepFailed, loadManifest, newManifest, saveManifest, type Manifest, type ManifestEntry, type UndoAction } from "./manifest.ts";
 import type { InstallInput, Step } from "./steps.ts";
+import { removeOurPolicyRc } from "./service-hold.ts";
 
 /**
  * Run `steps` in order. A step already in the manifest is skipped (re-running
@@ -125,6 +126,10 @@ export const isRulesStep = (step: string) => step === "nft" || step === "nft:par
  * (fail closed: e.g. the isolation rules stay while a job may still run).
  */
 export async function removeAll(ctx: InstallCtx, manifestPath: string, guard?: UndoGuard): Promise<{ undone: number; errors: string[]; stoppedAt: string | null }> {
+  // A hard-killed enroll records nothing for the hook it was holding service
+  // starts with (service-hold.ts), so remove looks for it by its exact text,
+  // manifest or not. An owner's own policy-rc.d is never touched.
+  if (removeOurPolicyRc(ctx)) ctx.log("- removed the service-start hook a stopped enroll left (/usr/sbin/policy-rc.d)");
   const m = loadManifest(at(ctx, manifestPath));
   if (!m) return { undone: 0, errors: [], stoppedAt: null };
   const errors: string[] = [];
