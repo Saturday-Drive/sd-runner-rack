@@ -82,6 +82,30 @@ The agent adds labels for the hardware facts it measured, so workflows can ask f
 - `x64-v2` / `x64-v3`: the x86-64 feature level. Some prebuilt tools need AVX/AVX2 (`v3`), which most CPUs from before ~2013 lack.
 - `ssd`: present only when the work disk is solid-state.
 
+## VPS hosts (designed, not built)
+
+Cheap rented cloud servers (a VPS) may join the rack next to old local machines (Nico, 2026-12-01). **This is a design: none of it is built or tested.** ⚠️ **Until the code lands, a rack admin doesn't approve a VPS.** The v1 code would treat one like a local machine and give it `sd-rack`, so it would take any rack job.
+
+| Topic | Decision |
+|-------|----------|
+| **Which providers** | Any provider (Nico, 2026-12-01). The provider runs the hypervisor, so it can read what the host runs: the code of the rack repos, each job's `GITHUB_TOKEN`, the machine key. That is an accepted risk ([THREAT-MODEL](THREAT-MODEL.md#remaining-risks-we-accept-for-v1)), the same kind of trust GitHub-hosted runners put in their cloud. The admin sees the provider at approval and decides there. |
+| **Opt-in only** (Nico, 2026-12-01) | A VPS carries **`sd-rack-vps`** (or **`sd-rack-vps-small`** in the [low-memory tier](#low-memory-machines)) **instead of** `sd-rack`. A job that asks for `sd-rack` never lands on a VPS; a workflow opts in by asking for `sd-rack-vps`. |
+| **Host kind from evidence, fail closed** | Enrollment reports `systemd-detect-virt` and the DMI vendor and product name. The broker proposes the kind: any virtualization, or an unreadable answer, means **vps**. The admin confirms the kind at approval, and it's recorded in the audit log. Marking a virtualized host as local (a VM on a teammate's own hardware) takes an explicit choice. So does marking a rented bare-metal server as a VPS: it shows no virtualization, and the DMI vendor gives it away. As with RAM, the agent refuses runners when the live detection no longer matches what was enrolled. |
+| **Runtime** | gVisor. Most VPS plans have no nested virtualization (`/dev/kvm`), so a micro-VM can't run there. Open decision 2 ([ROADMAP](ROADMAP.md#open-decisions)) must keep gVisor supported, or VPS hosts are out. |
+| **Network** | `lan-deny` unchanged. It already blocks link-local addresses (the usual cloud metadata address `169.254.169.254`), RFC 1918 and CGNAT, where provider private networks live. The input chain drops all job traffic to the host, so the host's public IP can't be reached from a job. No rack service publishes a port (the checker refuses `-p`, and the rack engine runs with `iptables: false`), so nothing of the rack listens on the internet. 🔶 For each provider, check its metadata address, private network ranges and resolvers against the blocked list before the first approval. |
+| **Setup (rule 6)** | The person's own SSH session counts as the machine's terminal: `./setup.sh` there, or `claude` there as a **normal user** and `/join-rack`. A Claude Code session running as root will be refused ([THREAT-MODEL rule 6](THREAT-MODEL.md#rule-6-setup-from-an-attended-claude-code-session); the refusal is in PR #57, not merged yet). The default user on cloud images has passwordless sudo, so `--claude` stops before root (exit 5), and the person runs that step in their own session. Setup is never run from another computer. |
+| **Host hardening** | 🔶 Planned `doctor` checks, VPS hosts only: refuse SSH password login and root password login (`sshd -T`), and warn about any other port listening on a public address. Inbound, only SSH. |
+| **Provider backups and snapshots: off** | A snapshot would keep job scratch the agent deleted. `doctor` can't see the setting, so it's on the admin's approval checklist. |
+| **Size** | RAM class 4 GB or more (from 3.0 GiB up to that class it joins as `sd-rack-vps-small`, the same thresholds as the [low-memory tier](#low-memory-machines)), 80 GB disk or more (60 GB free is a hard requirement). Prefer dedicated vCPUs: on shared ones, other tenants' load (steal time) slows jobs. Virtual disks often report as rotational, so many VPS hosts get no `ssd` label. |
+| **Cost** | A monthly fee per server. Open decision 5 ([ROADMAP](ROADMAP.md#open-decisions)): compare it with GitHub-hosted minutes before renting. |
+
+**What the build needs:**
+- `HardwareFacts` gains the virtualization and DMI facts, and the machines table gets `host_kind` in a new D1 migration (never an edit to an applied one). Approval takes the kind.
+- `rackLabelFor` takes the kind (today it takes only RAM), so `deriveLabels`, `/jit` and `/capacity` follow. `pick-runner` accepts the two VPS labels (today it requires exactly one of `sd-rack`, `sd-rack-small`), and its refusal of `img-wp-e2e` with `sd-rack-small` covers `sd-rack-vps-small` too.
+- The agent compares the live detection with the enrolled kind.
+- `doctor` gets the hardening checks.
+- Docs: USING-THE-RACK labels, ADMIN-SETUP approval, and a MANUAL-CHECKLIST step on a real VPS.
+
 ## Out of scope for v1
 
 - Phones and tablets: Android and iOS.
