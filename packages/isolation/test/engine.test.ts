@@ -32,6 +32,37 @@ test("daemon.json: separate instance, no iptables, no TCP, root-only socket grou
   assert.match(JSON.stringify(kata["runtimes"]), /configuration-clh\.toml/);
 });
 
+/**
+ * The option pairs dockerd refuses at startup (verifyDaemonSettings in moby
+ * daemon/daemon_unix.go, read at docker-v29.1.0 and v25.0.0): a daemon.json
+ * that hits one never starts, as on s5 on 2026-12-01 with Docker 29.10.1
+ * ("You specified --iptables=false with --icc=false").
+ */
+function dockerdRefusals(cfg: Record<string, unknown>): string[] {
+  const p: string[] = [];
+  const on = (k: string) => cfg[k] !== false; // dockerd's defaults: icc, iptables, ip6tables on
+  if (!on("icc") && !on("iptables")) p.push("--iptables=false with --icc=false");
+  if (!on("icc") && cfg["ipv6"] === true && !on("ip6tables")) p.push("--ip6tables=false with --icc=false");
+  if ("bridge" in cfg && "bip" in cfg) p.push("-b with --bip");
+  if (cfg["containerd-namespace"] !== undefined && cfg["containerd-namespace"] === cfg["containerd-plugins-namespace"]) p.push("same containerd namespaces");
+  return p;
+}
+
+test("daemon.json: dockerd would start with what enroll writes (no option pair it refuses), for every runtime", () => {
+  for (const runtime of ["gvisor", "kata-qemu", "kata-clh"] as const) {
+    for (const usernsRemap of [false, true]) {
+      const cfg = rackDaemonConfig({ runtime, paths: PATHS, usernsRemap });
+      assert.deepEqual(dockerdRefusals(cfg), [], `${runtime} userns=${usernsRemap}`);
+      assert.equal(cfg["iptables"], false, "the rack engine never touches iptables");
+      assert.ok(!("icc" in cfg), "no daemon-wide icc: dockerd refuses icc:false without iptables");
+    }
+  }
+  // The pair that stopped the engine on s5 is what the mirror of dockerd's check catches.
+  assert.deepEqual(dockerdRefusals({ ...rackDaemonConfig({ runtime: "gvisor", paths: PATHS }), icc: false }), ["--iptables=false with --icc=false"]);
+  // ICC stays off where it applies: on both rack bridges.
+  for (const n of rackNetworks("10.213.0.0/24", "10.213.1.0/24")) assert.equal(n.icc, false, n.name);
+});
+
 test("daemon.json: refuses runc, a missing runtime binary, and every unsafe edit (negative cases)", () => {
   assert.throws(() => rackDaemonConfig({ runtime: "runc" as never, paths: PATHS }), RuntimeRefused);
   assert.throws(() => rackDaemonConfig({ runtime: "kata-qemu", paths: { runsc: PATHS.runsc } }), /binaries aren't installed/);
@@ -42,7 +73,8 @@ test("daemon.json: refuses runc, a missing runtime binary, and every unsafe edit
     [{ group: "docker" }, /group must be "root"/],
     [{ "default-runtime": "runc" }, /default-runtime/],
     [{ runtimes: { runc: { path: "runc" } } }, /must not register runc/],
-    [{ icc: true }, /icc/],
+    [{ icc: true }, /icc must not be set/],
+    [{ icc: false }, /icc must not be set/],
     [{ ipv6: true }, /ipv6/],
     [{ "insecure-registries": ["x:5000"] }, /insecure-registries must not be set/],
     [{ "data-root": "/var/lib/docker" }, /data-root/],
@@ -134,6 +166,9 @@ test("systemd unit: own config file, root-only run dir, no socket activation", (
   assert.match(u, /ExecStart=\/usr\/bin\/dockerd --config-file=\/etc\/sd-runner-rack\/docker\/daemon\.json/);
   assert.match(u, /install -d -m 0700 -o root -g root \/run\/sdrr/);
   assert.doesNotMatch(u, /docker\.socket|-H fd:\/\//);
+  // containerd.io is installed with service starts held, so the unit itself starts the system containerd.
+  assert.match(u, /^Wants=network-online\.target containerd\.service$/m);
+  assert.match(u, /^After=network-online\.target containerd\.service$/m);
 });
 
 test("networks: bridge names fixed, ICC off, no Docker masquerade; inspect problems are named", () => {
