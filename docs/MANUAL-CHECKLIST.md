@@ -71,7 +71,7 @@ Org **Settings → Developer settings → GitHub Apps → New GitHub App**:
 
 **Who:** org owner (or a team maintainer). **Where:** browser, then WSL to check.
 
-- [ ] Create the team `runner-rack-admins` and add the people who approve machines.
+- [x] Create the team `runner-rack-admins` and add the people who approve machines. (2026-12-01, by an org owner: members can't create teams in Saturday-Drive. First created as "Self-Hosted Runners", slug `self-hosted-runners`, which the broker's exact-slug check (`ADMIN_TEAM`) doesn't match; renamed. The check below then gave `runner-rack-admins`, privacy `closed` (Visible), no repos, members `New0` and `stuart-sequeira`.)
   ```bash
   gh api /orgs/Saturday-Drive/teams/runner-rack-admins --jq '{slug, privacy}'
   gh api /orgs/Saturday-Drive/teams/runner-rack-admins/members --jq '.[].login'
@@ -333,8 +333,8 @@ git add config/rack.json && git commit -m "config: publish rack.json (version 1)
 
 **Expect:** `Wrote …/config/rack.json: rack_config_version 1.` and `rack config hash <64 hex>`, "the agent's loader and the broker's reader both accept it and agree on this hash". It refuses (exit 1, nothing written) for an `http` URL, an IP address, `localhost`, `.local`/`.internal`/`.lan`/`.test` and other reserved names, `workers.dev`, a port or path, a `REPLACE_WITH`/`<…>` placeholder, wildcard-IP and tailnet names (`nip.io`, `sslip.io`, `ts.net`, …), while `broker/wrangler.toml` still has placeholders, and when the draft disagrees with `images/flavors.json` or the mirror catalog. If `group_id` is still null it says the rack stays paused until that PR is deployed too.
 
-- [ ] Open the PR, get it reviewed, merge. The URL check reads only the text: the reviewer confirms the URL is the broker's own route from step 4.1. CI runs the same checks on the committed file (`config/rack.test.ts`), and from now on requires `config/rack.json` to equal the draft except `$comment`, `rack_config_version` and `broker_url`: never edit `rack.json` by hand.
-- [ ] Deploy the broker from `main` (4.4): it bundles the new file. Until then `/jit` answers `rack_paused` "isn't published yet".
+- [x] (PR #56, merged 2026-11-30, `8f09e40`.) Open the PR, get it reviewed, merge. The URL check reads only the text: the reviewer confirms the URL is the broker's own route from step 4.1. CI runs the same checks on the committed file (`config/rack.test.ts`), and from now on requires `config/rack.json` to equal the draft except `$comment`, `rack_config_version` and `broker_url`: never edit `rack.json` by hand.
+- [x] Deploy the broker from `main` (4.4): it bundles the new file. Until then `/jit` answers `rack_paused` "isn't published yet". (2026-12-01 15:56:58 UTC, version `8701ac6d-2c46-493e-a787-539afde22ddf`, wrangler 4.169.1, from `main` at `8f09e40`; `/health`: watchdog ok, minting allowed, 0 alert failures, 0 pending machines.)
 - [ ] Later changes: edit the draft, re-run the command (it bumps the version), same PR flow, deploy, then `./setup.sh update` on every machine.
 
 ## Step 7: Prepare s5
