@@ -33,7 +33,7 @@ How M2 decides: the full discovery self-test and the pilot repos' test suites mu
 - Daemon settings:
   - default runtime = the M2 choice;
   - `userns-remap`, where compatible with the runtime 🔶;
-  - `icc: false` (set, but not what isolates jobs: the engine runs with `iptables: false`, so the `bridge sdrr` and `inet sdrr` tables are the barrier; see [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md#layer-1-the-rack-network-rules-linux-the-same-on-every-host-));
+  - **no daemon-wide `icc`**: dockerd refuses to start with `icc: false` and `iptables: false` ("ICC=false uses iptables to function"), which stopped the first enroll on s5 (2026-12-01). The two rack bridges are created with `enable_icc=false` instead. Neither is what isolates jobs: the engine runs with `iptables: false`, so the `bridge sdrr` and `inet sdrr` tables are the barrier; see [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md#layer-1-the-rack-network-rules-linux-the-same-on-every-host-);
   - `iptables: false`, `ip-masq: false`, `bridge: none`: the rack's own nftables tables do all filtering and NAT;
   - `no-new-privileges`;
   - two bridges: `sdrr0` (jobs) and `sdrr-svc` (cache mirrors, see [CACHING.md](CACHING.md));

@@ -18,14 +18,15 @@ import { dirname, join, relative } from "node:path";
 import { PROBE_DIR, rackDaemonConfig } from "@sdrr/isolation";
 import { ChecksumMismatch, type InstallCtx } from "../src/install/ctx.ts";
 import { enrollTurnedOnForwarding, loadManifest } from "../src/install/manifest.ts";
-import { PINS, type Pins } from "../src/install/pins.ts";
+import { HOST_PACKAGES, PINS, type Pins } from "../src/install/pins.ts";
+import { isOurPolicyRc, policyRcText } from "../src/install/service-hold.ts";
 import { applyPlan, removeAll } from "../src/install/run.ts";
 import { removeMachine, rulesRemovalProblems } from "../src/ops.ts";
-import { INSTALL_STEPS, SNAPSHOT_MARK, agentCodeDirProblems, agentCodeStep, agentStep, checkoutCommit, cloneSourceRefusal, engineConfigProblems, hiddenFromStatus, installedAgentDir, nodeBinProblems, readRegularNoFollow, type InstallInput, type NodeBinFs } from "../src/install/steps.ts";
+import { INSTALL_STEPS, packagesStep, SNAPSHOT_MARK, agentCodeDirProblems, agentCodeStep, agentStep, checkoutCommit, cloneSourceRefusal, engineConfigProblems, hiddenFromStatus, installedAgentDir, nodeBinProblems, readRegularNoFollow, type InstallInput, type NodeBinFs } from "../src/install/steps.ts";
 import { StepFailed } from "../src/install/manifest.ts";
 import { realExec } from "../src/sys.ts";
 import { spawnSync } from "node:child_process";
-import { symlinkSync } from "node:fs";
+import { readlinkSync, symlinkSync } from "node:fs";
 
 /** This checkout: the agent's source for the install tests. */
 const REPO = join(import.meta.dirname, "..", "..", "..");
@@ -69,6 +70,17 @@ interface SysState {
   gitLsFiles?: string;
   /** chown calls ("owner path"), recorded by the fake. */
   chowns?: string[];
+  /**
+   * Like real docker-ce on Ubuntu: installing it starts the system
+   * docker.service from its postinst, unless /usr/sbin/policy-rc.d exits 101.
+   * That dockerd turns ip_forward on and sets iptables' FORWARD policy to drop
+   * (s5, 2026-12-01).
+   */
+  aptStartsDocker?: boolean;
+  /** Set by the fake when docker.service was started by the install. */
+  systemDockerStarted?: boolean;
+  /** /usr/sbin/policy-rc.d as apt-get saw it while installing (null = absent). */
+  policyRcDuringInstall?: string | null;
 }
 
 /** A fake Ubuntu host. Files live under `root`; commands mutate `s`. */
@@ -83,6 +95,17 @@ function fakeUbuntu(root: string, s: SysState) {
       case "dpkg-query": return { stdout: s.installed.has(a[2]!) ? "install ok installed" : "unknown ok not-installed" };
       case "dpkg": return { stdout: "amd64\n" };
       case "apt-get":
+        if (a[0] === "install") {
+          const policy = r("/usr/sbin/policy-rc.d");
+          s.policyRcDuringInstall = existsSync(policy) ? readFileSync(policy, "utf8") : null;
+          // Like invoke-rc.d / deb-systemd-invoke: run the hook, 101 = start forbidden.
+          const denied = s.policyRcDuringInstall !== null && spawnSync("sh", [policy]).status === 101;
+          if (s.aptStartsDocker && a.includes("docker-ce") && !denied) {
+            s.systemDockerStarted = true;
+            s.forward = "1";
+            s.chains = nftChains([DOCKER_FORWARD_DROP]);
+          }
+        }
         if (a[0] === "install") for (const p of a.slice(3)) s.installed.add(p);
         if (a[0] === "purge") for (const p of a.slice(2)) s.installed.delete(p);
         return {};
@@ -420,6 +443,142 @@ test("a re-run of enroll keeps the first run's ip_forward record (it never re-re
   assert.ok(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FWD_DROP));
   await removeAll(ctx, MANIFEST);
   assert.equal(s.forward, "0");
+}));
+
+test("s5 2026-12-01: installing docker-ce never starts the system Docker, so ip_forward 0 is recorded as 0 and the rules get the foreign-forward drop", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state({ forward: "0", aptStartsDocker: true });
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.equal(s.policyRcDuringInstall, policyRcText(process.pid), "apt ran with service starts denied");
+  assert.equal(s.systemDockerStarted, undefined, "the system docker.service never started");
+  assert.ok(!existsSync(join(root, "usr/sbin/policy-rc.d")), "the policy hook is gone right after the install");
+  const m = loadManifest(join(root, MANIFEST))!;
+  assert.deepEqual(m.entries.find((e) => e.step === "sysctl")!.undo.find((a) => a.op === "sysctl"), { op: "sysctl", key: "net.ipv4.ip_forward", value: "0" });
+  assert.equal(enrollTurnedOnForwarding(m), true);
+  assert.ok(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FWD_DROP));
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.equal(s.forward, "0", "remove puts back the owner's 0");
+  assert.deepEqual(snapshotTree(root), before);
+}));
+
+test("an owner's own policy-rc.d is never touched; if a package install still changes ip_forward, enroll puts it back and stops (fail closed), and remove purges the packages", () => withTmp(async (root) => {
+  const OWNERS = "#!/bin/sh\n# the owner's: allow everything\nexit 0\n";
+  seedHost(root, (r) => writeFileSync(join(r, "usr/sbin/policy-rc.d"), OWNERS, { mode: 0o755 }));
+  const s = state({ forward: "0", aptStartsDocker: true });
+  const ctx = ctxFor(root, s);
+  await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /installing .*docker-ce.* changed net\.ipv4\.ip_forward from 0 to 1 .*put it back to 0 and stopped\. Reboot this machine/);
+  assert.equal(s.policyRcDuringInstall, OWNERS, "apt saw the owner's file, not ours");
+  assert.equal(readFileSync(join(root, "usr/sbin/policy-rc.d"), "utf8"), OWNERS, "the owner's file is unchanged");
+  assert.equal(statSync(join(root, "usr/sbin/policy-rc.d")).mode & 0o777, 0o755);
+  assert.equal(s.forward, "0", "forwarding is back to the owner's value");
+  const m = loadManifest(join(root, MANIFEST))!;
+  assert.equal(m.entries.find((e) => e.step === "sysctl"), undefined, "no ip_forward record was made from the changed value");
+  assert.ok(m.entries.find((e) => e.step === "packages:partial")!.undo.some((a) => a.op === "apt-purge"), "the packages are recorded, so remove purges them");
+  // After the reboot the message asks for (Docker's iptables state gone), a re-run resumes and records the owner's 0.
+  s.chains = undefined;
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  const m2 = loadManifest(join(root, MANIFEST))!;
+  assert.deepEqual(m2.entries.find((e) => e.step === "sysctl")!.undo.find((a) => a.op === "sysctl"), { op: "sysctl", key: "net.ipv4.ip_forward", value: "0" });
+  assert.ok(readFileSync(join(root, "etc/sd-runner-rack/sdrr.nft"), "utf8").includes(FWD_DROP));
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.ok(!s.installed.has("docker-ce"));
+  assert.equal(s.forward, "0");
+}));
+
+test("the policy hook is removed even when apt-get install fails", () => withTmp(async (root) => {
+  seedHost(root);
+  let duringInstall: string | null = null;
+  const s = state({
+    failOn: (c) => {
+      if (!(c.cmd === "apt-get" && c.args[0] === "install")) return false;
+      duringInstall = readFileSync(join(root, "usr/sbin/policy-rc.d"), "utf8");
+      return true;
+    },
+  });
+  await assert.rejects(applyPlan(ctxFor(root, s), INSTALL_STEPS, INPUT(), MANIFEST), /apt-get install/);
+  assert.equal(duringInstall, policyRcText(process.pid), "the hook was there while apt ran");
+  assert.ok(!existsSync(join(root, "usr/sbin/policy-rc.d")), "and is gone after the failure");
+}));
+
+/** A pid with no running process (for a hook left by a killed enroll). */
+function deadPid(): number {
+  for (let p = 4_194_000; p > 4_000_000; p--) if (!existsSync(`/proc/${p}`)) return p;
+  throw new Error("no free pid found");
+}
+
+test("the hook denies starts only while its enroll process lives; a leftover allows everything (it never blocks security-update restarts)", () => withTmp(async (root) => {
+  const hook = join(root, "policy-rc.d");
+  writeFileSync(hook, policyRcText(process.pid), { mode: 0o755 });
+  assert.equal(spawnSync("sh", [hook, "docker.service", "start"]).status, 101, "enroll alive: forbidden");
+  writeFileSync(hook, policyRcText(deadPid()), { mode: 0o755 });
+  assert.equal(spawnSync("sh", [hook, "ssh.service", "restart"]).status, 0, "enroll gone: allowed");
+  // Recognised only byte for byte, same pid in both places.
+  assert.equal(isOurPolicyRc(policyRcText(1234)), true);
+  assert.equal(isOurPolicyRc(policyRcText(1234).replace("/proc/1234", "/proc/1235")), false);
+  assert.equal(isOurPolicyRc(policyRcText(1234) + "\n"), false);
+  assert.equal(isOurPolicyRc("#!/bin/sh\nexit 101\n"), false);
+  assert.equal(isOurPolicyRc(null), false);
+  assert.throws(() => policyRcText(1), /not a process id/);
+}));
+
+test("a killed enroll's hook is removed by sdrr remove (no re-run), and by a re-run with nothing left to install; an owner's hook never is", () => withTmp(async (root) => {
+  // Killed mid-install: the hook is on disk and the manifest has no packages entry.
+  seedHost(root);
+  const s = state();
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS.slice(0, 3), INPUT(), MANIFEST); // user, dirs, docker repo: then the kill
+  writeFileSync(join(root, "usr/sbin/policy-rc.d"), policyRcText(deadPid()), { mode: 0o755 });
+  assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+  assert.ok(!existsSync(join(root, "usr/sbin/policy-rc.d")), "remove deleted the leftover");
+  // Even with no manifest at all (killed before the first save).
+  writeFileSync(join(root, "usr/sbin/policy-rc.d"), policyRcText(deadPid()), { mode: 0o755 });
+  await removeAll(ctx, MANIFEST);
+  assert.ok(!existsSync(join(root, "usr/sbin/policy-rc.d")));
+  // A re-run with every package already there returns early, after tidying up.
+  writeFileSync(join(root, "usr/sbin/policy-rc.d"), policyRcText(deadPid()), { mode: 0o755 });
+  for (const p of [...TEST_PINS.docker.packages, ...HOST_PACKAGES]) s.installed.add(p);
+  await applyPlan(ctx, [packagesStep], INPUT(), MANIFEST);
+  assert.ok(!existsSync(join(root, "usr/sbin/policy-rc.d")), "the re-run deleted the leftover");
+  // One byte different = the owner's: neither remove nor a re-run touches it.
+  const owners = policyRcText(deadPid()).replace("exit 0", "exit 0 ");
+  writeFileSync(join(root, "usr/sbin/policy-rc.d"), owners, { mode: 0o755 });
+  rmSync(join(root, MANIFEST), { force: true });
+  await applyPlan(ctx, [packagesStep], INPUT(), MANIFEST);
+  await removeAll(ctx, MANIFEST);
+  assert.equal(readFileSync(join(root, "usr/sbin/policy-rc.d"), "utf8"), owners);
+}));
+
+test("an owner's dangling policy-rc.d symlink is never written through or removed", () => withTmp(async (root) => {
+  seedHost(root, (r) => symlinkSync("/nonexistent/owner-hook", join(r, "usr/sbin/policy-rc.d")));
+  const s = state();
+  await applyPlan(ctxFor(root, s), INSTALL_STEPS, INPUT(), MANIFEST);
+  assert.equal(readlinkSync(join(root, "usr/sbin/policy-rc.d")), "/nonexistent/owner-hook");
+  assert.ok(!existsSync(join(root, "nonexistent")), "nothing written at the symlink's target");
+  assert.equal(s.policyRcDuringInstall, null, "apt ran without our hook (the owner's link is what's there)");
+  assert.deepEqual((await removeAll(ctxFor(root, s), MANIFEST)).errors, []);
+  assert.equal(readlinkSync(join(root, "usr/sbin/policy-rc.d")), "/nonexistent/owner-hook");
+}));
+
+test("a failure after the install (the forwarding restore, the docker.service disable) still records the packages, so remove purges them", () => withTmp(async (root) => {
+  for (const failOn of [
+    (c: Call) => c.cmd === "sysctl" && c.args.join(" ") === "-w net.ipv4.ip_forward=0",
+    (c: Call) => c.cmd === "systemctl" && c.args.join(" ") === "disable --now docker.service docker.socket",
+  ]) {
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root);
+    seedHost(root, (r) => writeFileSync(join(r, "usr/sbin/policy-rc.d"), "#!/bin/sh\nexit 0\n", { mode: 0o755 }));
+    const s = state({ forward: "0", aptStartsDocker: true, failOn });
+    const ctx = ctxFor(root, s);
+    await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST), /injected failure/);
+    const m = loadManifest(join(root, MANIFEST))!;
+    assert.ok(m.entries.find((e) => e.step === "packages:partial")?.undo.some((a) => a.op === "apt-purge"), String(failOn));
+    assert.equal(m.entries.find((e) => e.step === "sysctl"), undefined, "no ip_forward record");
+    s.failOn = undefined;
+    assert.deepEqual((await removeAll(ctx, MANIFEST)).errors, []);
+    assert.ok(!s.installed.has("docker-ce"));
+  }
 }));
 
 test("enrollTurnedOnForwarding: only a recorded '1' leaves the drop out; anything unknown keeps it (fail closed)", () => {
