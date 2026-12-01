@@ -124,6 +124,13 @@ export async function removeMachine(ctx: InstallCtx, manifestPath: string, broke
   const stopError: string[] = [];
   for (const unit of [NET_UNIT, AGENT_UNIT]) {
     const stop = await ctx.exec.run("systemctl", ["stop", unit], { timeoutMs: 120_000 });
+    if (stop.code !== 0) {
+      // A unit enroll never installed (it stopped before the agent step: "Unit ... not loaded.", exit 5)
+      // or one already stopped has nothing to stop. Only systemctl's own answer counts: still running
+      // (or no answer) stays an error.
+      const st = await ctx.exec.run("systemctl", ["is-active", unit], { timeoutMs: 30_000 });
+      if (STOPPED_STATES.has(st.stdout.trim())) continue;
+    }
     // Reported, not fatal here: the guard below re-checks before the rules go (and userdel refuses while sdrr-agent runs).
     if (stop.code !== 0) stopError.push(`systemctl stop ${unit} failed (exit ${stop.code}): ${printable((stop.stderr || stop.stdout).trim().split("\n")[0] ?? "", 200)}`);
   }
