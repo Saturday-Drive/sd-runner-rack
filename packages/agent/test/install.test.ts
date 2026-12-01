@@ -131,6 +131,8 @@ function fakeUbuntu(root: string, s: SysState) {
         if (a[0] === "unmask") s.masked.delete(a[1]!);
         if (a[0] === "enable") for (const u of a.slice(2)) s.enabled.add(u);
         if (a[0] === "disable") for (const u of a.slice(2)) s.enabled.delete(u);
+        // Like systemd: stopping a unit with no unit file fails with exit 5.
+        if (a[0] === "stop" && !existsSync(r(`/etc/systemd/system/${a[1]}`))) return { code: 5, stderr: `Failed to stop ${a[1]}: Unit ${a[1]} not loaded.\n` };
         if (a[0] === "stop") s.enabled.delete(a[1]!);
         // Enabled with --now = running, in this fake.
         if (a[0] === "is-active") return s.enabled.has(a[1]!) ? { stdout: "active\n" } : { code: 3, stdout: "inactive\n" };
@@ -871,6 +873,36 @@ test("remove: the agent and engine stopped, no container left -> the rules go la
   const iNft = seq.indexOf("systemctl disable --now sdrr-nft.service");
   assert.ok(iActive >= 0 && iCtr > iActive && iNft > iCtr, seq.join("\n"));
   assert.ok(seq.indexOf("systemctl disable --now sdrr-docker.service") < iActive, "the engine is stopped first");
+}));
+
+test("s5 2026-12-01: remove after an enroll that stopped before the agent step (units never installed, systemctl stop exit 5) undoes everything without errors", () => withTmp(async (root) => {
+  seedHost(root);
+  const before = snapshotTree(root);
+  const s = state({ failOn: (c) => c.cmd === "systemctl" && c.args.join(" ") === "enable --now sdrr-docker.service" });
+  const ctx = ctxFor(root, s);
+  await assert.rejects(applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST));
+  assert.ok(!existsSync(join(root, "etc/systemd/system/sdrr-agent.service")), "the agent step never ran");
+  s.failOn = undefined;
+  const calls = (ctx.exec as ReturnType<typeof fakeExec>).calls;
+  const start = calls.length;
+  const r = await removeMachine(ctx, MANIFEST, null);
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.rulesKept, null);
+  assert.equal(loadManifest(join(root, MANIFEST)), null, "the manifest is gone");
+  assert.deepEqual(snapshotTree(root), before);
+  // The stops really failed with "not loaded": remove asked systemctl, not assumed.
+  const seq = calls.slice(start).map((c) => `${c.cmd} ${c.args.join(" ")}`);
+  for (const u of ["sdrr-agent-net.service", "sdrr-agent.service"]) assert.ok(seq.includes(`systemctl stop ${u}`) && seq.includes(`systemctl is-active ${u}`), seq.join("\n"));
+}));
+
+test("remove: a unit whose stop fails and which is still running stays an error (negative case)", () => withTmp(async (root) => {
+  seedHost(root);
+  const s = state();
+  const ctx = ctxFor(root, s);
+  await applyPlan(ctx, INSTALL_STEPS, INPUT(), MANIFEST);
+  s.failOn = (c) => c.cmd === "systemctl" && c.args.join(" ") === "stop sdrr-agent-net.service";
+  const r = await removeMachine(ctx, MANIFEST, null);
+  assert.ok(r.errors.some((e) => /^systemctl stop sdrr-agent-net\.service failed \(exit 1\)/.test(e)), JSON.stringify(r.errors));
 }));
 
 test("remove: keeps the rules (and everything older) while the agent, the engine or a container may still run; exit path says why (negative cases)", () => withTmp(async (root) => {
