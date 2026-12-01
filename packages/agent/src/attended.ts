@@ -14,6 +14,13 @@
  *     @anthropic-ai/claude-code's cli.js);
  *   - that Claude Code process has a controlling terminal (an interactive
  *     session runs in one; CI and most headless runs don't);
+ *   - that Claude Code process does NOT run as root (real or effective uid
+ *     0, from /proc/<pid>/status). A root session (`ssh root@vps` then
+ *     `claude`, `sudo claude`, `sudo -i` then `claude`) gets root for
+ *     every step without the person typing a password, which is the same
+ *     hole as NOPASSWD sudo (refused in setup.sh) and breaks "the person
+ *     authenticates root". Common on cloud servers, where root logins are
+ *     the default. An unreadable uid is refused too (fail closed);
  *   - its command line has none of the headless or no-prompt flags
  *     (-p/--print, --dangerously-skip-permissions, a --permission-mode
  *     that skips or auto-answers prompts, the SDK stream formats, an
@@ -34,7 +41,11 @@
 import { readFileSync } from "node:fs";
 
 /** One process on the way up from this one: what the decision needs. */
-export interface ProcInfo { pid: number; comm: string; ttyNr: number; argv: string[] }
+export interface ProcInfo {
+  pid: number; comm: string; ttyNr: number; argv: string[];
+  /** Real and effective uid from /proc/<pid>/status; null = unreadable (treated as root: fail closed). */
+  uids: { real: number; effective: number } | null;
+}
 
 /**
  * Claude Code command-line flags that mean "nobody is asked" (headless, or
@@ -75,6 +86,18 @@ export function parseProcStat(text: string): { comm: string; ppid: number; ttyNr
 }
 
 /**
+ * The real and effective uid from /proc/<pid>/status ("Uid:\treal\teffective\tsaved\tfs").
+ * null when the line is missing or malformed.
+ */
+export function parseProcStatusUids(text: string): { real: number; effective: number } | null {
+  // The FIRST Uid: line only, each field all digits up to a tab, space or the
+  // end: the same input setup.sh's proc_uids accepts (grep -m1, ^[0-9]+$).
+  const line = text.split("\n").find((l) => l.startsWith("Uid:"));
+  const m = line === undefined ? null : /^Uid:[ \t]+(\d+)[ \t]+(\d+)(?:[ \t]|$)/.exec(line);
+  return m ? { real: Number(m[1]), effective: Number(m[2]) } : null;
+}
+
+/**
  * The ancestors of `start` (its parent first), read from `procRoot`. Stops at
  * pid 1, at an unreadable entry, or after MAX_DEPTH. Never throws: an
  * unreadable table is just a short (or empty) chain, which the decision
@@ -91,7 +114,9 @@ export function readAncestors(procRoot = "/proc", start: number = process.pid,
     if (pid !== start) {
       let argv: string[] = [];
       try { argv = read(`${procRoot}/${pid}/cmdline`).split("\0").filter((a) => a !== ""); } catch { /* empty argv */ }
-      out.push({ pid, comm: stat.comm, ttyNr: stat.ttyNr, argv });
+      let uids: ProcInfo["uids"] = null;
+      try { uids = parseProcStatusUids(read(`${procRoot}/${pid}/status`)); } catch { /* unknown: refused if this is Claude Code */ }
+      out.push({ pid, comm: stat.comm, ttyNr: stat.ttyNr, argv, uids });
     }
     if (stat.ppid <= 1 || stat.ppid === pid) break;
     pid = stat.ppid;
@@ -136,6 +161,13 @@ export function attendedClaudeProblems(chain: readonly ProcInfo[]): string[] {
   const claude = chain.find(isClaudeProcess);
   if (!claude) return ["not started from a Claude Code session (no `claude` process above this one): --claude is only for an attended Claude Code session on this machine"];
   const problems: string[] = [];
+  // The person authenticates root (rule 6): a Claude Code that is already
+  // root would get it for every step with no password typed.
+  if (claude.uids === null) {
+    problems.push(`can't tell which user Claude Code (pid ${claude.pid}) runs as (/proc/${claude.pid}/status unreadable): refused, since a root session would skip your password`);
+  } else if (claude.uids.real === 0 || claude.uids.effective === 0) {
+    problems.push(`Claude Code (pid ${claude.pid}) runs as root: every step would get root without you typing a password (THREAT-MODEL rule 6: you authenticate root). Log in as your normal user (one with sudo rights), start claude there and try again, or run ./setup.sh yourself in your terminal`);
+  }
   if (claude.ttyNr === 0) problems.push(`Claude Code (pid ${claude.pid}) has no terminal: a headless or background session can't set up a machine`);
   const flags = refusedClaudeFlags(claude.argv);
   if (flags.length) {
