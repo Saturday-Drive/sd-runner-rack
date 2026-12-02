@@ -230,8 +230,18 @@ ENV PATH=/opt/node24/bin:$PATH \
 
 # Last step of every flavor: strip setuid/setgid bits anything may have added.
 RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
+# Every flavor is built FROM base, so these two reach all of them: the notice
+# (images/NOTICE: Saturday Drive's own files are all rights reserved, the
+# third-party software keeps its licenses) and the matching OCI labels, which
+# also replace the runner base image's own. Checked by image-notice.test.ts.
+# The directory first: a COPY --chmod would give a directory it creates the
+# file's 0644 too (no x bit: nobody but root could read the notice).
+RUN install -d -m 0755 -o 0 -g 0 /usr/share/doc/sdrr
+COPY --chown=0:0 --chmod=0644 NOTICE /usr/share/doc/sdrr/NOTICE
 LABEL org.saturdaydrive.sdrr.flavor="base" \
-      org.saturdaydrive.sdrr.label=""
+      org.saturdaydrive.sdrr.label="" \
+      org.opencontainers.image.vendor="Saturday Drive" \
+      org.opencontainers.image.licenses="LicenseRef-SaturdayDrive-SeeNotice"
 USER 61000:61000
 WORKDIR /home/runner
 

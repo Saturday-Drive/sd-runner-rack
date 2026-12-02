@@ -4,7 +4,7 @@
 # (configs.ts unboundConfig) and mounted read-only at run time; this image only
 # carries the software, the DNSSEC root trust anchor (dns-root-data) and the
 # CA bundle for DNS-over-TLS to the upstreams.
-# Build: docker build -f images/mirrors/unbound.Dockerfile -t sdrr-unbound images/mirrors
+# Build (context images/, for the NOTICE): docker build -f images/mirrors/unbound.Dockerfile -t sdrr-unbound images
 ARG BASE_IMAGE=ubuntu:noble-20261110@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
 FROM ${BASE_IMAGE}
 RUN set -eux; \
@@ -19,6 +19,13 @@ RUN set -eux; \
     useradd -u 61020 -g 61020 -M -d /var/lib/unbound -s /usr/sbin/nologin sdrr-dns; \
     install -d -o 61020 -g 61020 -m 0700 /var/lib/unbound; \
     find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
+# The notice (images/NOTICE) and its labels, as in every rack image (image-notice.test.ts).
+# The directory first: a COPY --chmod would give a directory it creates the
+# file's 0644 too (no x bit: nobody but root could read the notice).
+RUN install -d -m 0755 -o 0 -g 0 /usr/share/doc/sdrr
+COPY --chown=0:0 --chmod=0644 NOTICE /usr/share/doc/sdrr/NOTICE
+LABEL org.opencontainers.image.vendor="Saturday Drive" \
+      org.opencontainers.image.licenses="LicenseRef-SaturdayDrive-SeeNotice"
 USER 61020:61020
 EXPOSE 53/udp 53/tcp
 ENTRYPOINT []

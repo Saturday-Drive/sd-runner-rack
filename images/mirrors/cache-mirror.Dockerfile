@@ -58,6 +58,13 @@ RUN set -eux; \
     install -d -o 61023 -g 61023 -m 0700 /data; \
     find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +; \
     node --version
+# The notice (images/NOTICE) and its labels, as in every rack image (image-notice.test.ts).
+# The directory first: a COPY --chmod would give a directory it creates the
+# file's 0644 too (no x bit: nobody but root could read the notice).
+RUN install -d -m 0755 -o 0 -g 0 /usr/share/doc/sdrr
+COPY --chown=0:0 --chmod=0644 images/NOTICE /usr/share/doc/sdrr/NOTICE
+LABEL org.opencontainers.image.vendor="Saturday Drive" \
+      org.opencontainers.image.licenses="LicenseRef-SaturdayDrive-SeeNotice"
 USER 61023:61023
 EXPOSE 8088/tcp
 ENTRYPOINT []

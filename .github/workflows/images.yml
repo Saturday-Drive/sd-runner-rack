@@ -97,9 +97,9 @@ jobs:
 
       - name: Build our mirror images, pull the pinned third-party ones by digest
         run: |
-          docker build -f images/mirrors/unbound.Dockerfile -t sdrr-unbound:dev images/mirrors
-          docker build -f images/mirrors/apt-cacher-ng.Dockerfile -t sdrr-apt-cacher-ng:dev images/mirrors
-          docker build -f images/mirrors/verdaccio.Dockerfile -t sdrr-verdaccio:dev images/mirrors
+          docker build -f images/mirrors/unbound.Dockerfile -t sdrr-unbound:dev images
+          docker build -f images/mirrors/apt-cacher-ng.Dockerfile -t sdrr-apt-cacher-ng:dev images
+          docker build -f images/mirrors/verdaccio.Dockerfile -t sdrr-verdaccio:dev images
           # The GitHub cache mirror builds from the repo root (it ships packages/mirrors/src code);
           # images/mirrors/cache-mirror.Dockerfile.dockerignore keeps the context to the files it copies.
           docker build -f images/mirrors/cache-mirror.Dockerfile -t sdrr-cache-mirror:dev .
@@ -240,9 +240,9 @@ jobs:
           - { name: sdrr-wp, key: wp, file: images/flavors.Dockerfile, target: wp, context: images }
           # Published and signed, never pinned by the bot (like wp): its first pin is a person's PR (MANUAL-CHECKLIST 6.3).
           - { name: sdrr-wp-e2e, key: wp_e2e, file: images/flavors.Dockerfile, target: wp-e2e, context: images }
-          - { name: sdrr-unbound, key: unbound, file: images/mirrors/unbound.Dockerfile, target: "", context: images/mirrors }
-          - { name: sdrr-apt-cacher-ng, key: apt_cacher_ng, file: images/mirrors/apt-cacher-ng.Dockerfile, target: "", context: images/mirrors }
-          - { name: sdrr-verdaccio, key: verdaccio, file: images/mirrors/verdaccio.Dockerfile, target: "", context: images/mirrors }
+          - { name: sdrr-unbound, key: unbound, file: images/mirrors/unbound.Dockerfile, target: "", context: images }
+          - { name: sdrr-apt-cacher-ng, key: apt_cacher_ng, file: images/mirrors/apt-cacher-ng.Dockerfile, target: "", context: images }
+          - { name: sdrr-verdaccio, key: verdaccio, file: images/mirrors/verdaccio.Dockerfile, target: "", context: images }
           # Published and signed, never pinned by the bot: its first pin is a person's PR (MANUAL-CHECKLIST 6.3).
           - { name: sdrr-cache-mirror, key: cache_mirror, file: images/mirrors/cache-mirror.Dockerfile, target: "", context: . }
     steps:

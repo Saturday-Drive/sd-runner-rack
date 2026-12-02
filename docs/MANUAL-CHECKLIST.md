@@ -258,7 +258,12 @@ jobs:
 **Who:** org owner or repo admin. **Where:** browser.
 
 - [ ] Actions may write packages for this repo. Workflow permissions can stay "Read": `images.yml` asks for `packages: write` per job.
-- [ ] After the first publish: set each `ghcr.io/saturday-drive/sdrr-*` package to **private**, and give the rack machines' pull path access (the agent pulls with a read-only token, or the packages are made internal).
+- [ ] After the first publish, set the package visibility (Nico, 2026-12-01). Rack machines pull **without a credential**: the agent has no pull-token code, and a GitHub token on every machine would break "machines hold only their broker key" (THREAT-MODEL rule 5). So these eight are **public**: `sdrr-base`, `sdrr-node`, `sdrr-php`, `sdrr-wp`, `sdrr-unbound`, `sdrr-verdaccio`, `sdrr-apt-cacher-ng`, `sdrr-cache-mirror`. **`sdrr-wp-e2e` stays private:** it bakes a snapshot of the private `Saturday-Drive/nf-e2e-testing-toolkit` and the add-on fixtures (`wp/e2e/`), and publishing that is the owners' decision.
+  - **GitHub can't make a public package private again.** UI only: the package → Package settings → Danger Zone → Change visibility; it needs admin on the package, and the org must allow public packages.
+  - What becomes readable: public upstream software (each pinned and verified), about ten of our own files (the `wp-*` scripts, `mariadb.cnf`, the cache-mirror server code), and the pins in the build history. No credentials are baked in: no build takes a secret, and the WP test config is the sample's placeholders on a socket-only database. Readable code doesn't weaken the rack: no rule depends on it being secret, and only a job on the rack's own network can reach a mirror.
+  - Every published image carries `/usr/share/doc/sdrr/NOTICE` (from `images/NOTICE`: Saturday Drive's own files are all rights reserved, third-party software keeps its licences, the generated `wp-tests-config.php` stays GPL) and the labels `org.opencontainers.image.vendor` and `org.opencontainers.image.licenses` (`packages/mirrors/test/image-notice.test.ts`). It deters; it can't stop a copy.
+  - Check from WSL that each pulls anonymously (`200`; a private one answers `401`/`403`): `for p in base node php wp unbound verdaccio apt-cacher-ng cache-mirror; do printf '%s ' $p; curl -s -o /dev/null -w '%{http_code}\n' "https://ghcr.io/token?scope=repository:saturday-drive/sdrr-$p:pull"; done`
+  - Open: a machine in the 8 GB class can't pull `sdrr-wp-e2e` while it's private. 🔶 The agent is expected to treat that flavor as not ready (no `img-wp-e2e` label) and carry on; confirm on s5's next enroll.
 
 ### 6.2 The first publish
 

@@ -1,0 +1,22 @@
+sd-runner-rack container images: notice
+=======================================
+
+Copyright (c) 2026 Saturday Drive. All rights reserved.
+
+Saturday Drive's own files in this image (the files that come from the
+sd-runner-rack repository, such as the scripts in /usr/local/bin that start
+with wp-, the code under /opt/sdrr, and this notice) are proprietary. This
+image is public only so that Saturday Drive's own build machines can pull it
+without a credential. No license is granted to anyone else: you may not copy,
+modify, redistribute or otherwise use those files without Saturday Drive's
+written permission.
+
+Everything else in this image is third-party software under its own license,
+for example the GitHub Actions runner, Node.js, the GitHub CLI, PHP, Composer,
+WP-CLI, WordPress, MariaDB, Unbound, Verdaccio, apt-cacher-ng and the Ubuntu
+or Alpine packages. This notice doesn't change those licenses. See each
+component's own license files (for distribution packages, /usr/share/doc).
+
+The wp-tests-config.php files that the wp flavor generates follow WordPress's
+wp-tests-config-sample.php. Like WordPress, they are licensed under the GNU
+General Public License, version 2 or later.
