@@ -75,21 +75,50 @@ async function enrolledConfig(m: Machine): Promise<LoadedConfig> {
   return await loadAgentConfig({ localFile: path, rackFile: at(m, rack) });
 }
 
-/** One self-test check as the person sees it. */
-export interface CheckLine { check: string; ok: boolean }
+/**
+ * One self-test check as the person sees it. `detail`: only on a failed
+ * check, the probe's recorded reason as one printable line (why it failed:
+ * a tool that couldn't run, what answered, the error), so a FAIL can be
+ * diagnosed without root re-running anything.
+ */
+export interface CheckLine { check: string; ok: boolean; detail?: string }
+
+/** The most of a failed check's detail shown (one line; longer is cut with "..."). */
+export const CHECK_DETAIL_MAX = 400;
+
+/**
+ * A failed check's detail as one line. The probe runs inside the job
+ * container, so its output is untrusted: JSON-encoded (no raw newline),
+ * then stripped of escape sequences and control bytes (printable), and cut
+ * to `max`. Empty when there is nothing to show.
+ */
+export function detailLine(detail: unknown, max = CHECK_DETAIL_MAX): string {
+  if (detail === undefined || detail === null) return "";
+  let s: string;
+  try { s = typeof detail === "string" ? detail : JSON.stringify(detail) ?? ""; } catch { s = "(unreadable detail)"; }
+  const clean = printable(s).replace(/[\t\n]/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}...` : clean;
+}
 
 /** The probe's checks from its output (only well-formed entries; anything else shows up in the problems). */
 export function checkLines(output: unknown): CheckLine[] {
   const checks = (output as { checks?: unknown } | null)?.checks;
   if (!Array.isArray(checks)) return [];
-  return checks.filter((c): c is { check: string; outcome: string } => typeof c?.check === "string" && typeof c?.outcome === "string")
-    .filter((c) => c.outcome !== "info").map((c) => ({ check: printable(c.check, 80), ok: c.outcome === "pass" || c.outcome === "pass-unverified" }));
+  return checks.filter((c): c is { check: string; outcome: string; detail?: unknown } => typeof c?.check === "string" && typeof c?.outcome === "string")
+    .filter((c) => c.outcome !== "info").map((c) => {
+      const ok = c.outcome === "pass" || c.outcome === "pass-unverified";
+      const detail = ok ? "" : detailLine(c.detail);
+      return { check: printable(c.check, 80), ok, ...(detail ? { detail } : {}) };
+    });
 }
 
-/** A PASS/FAIL list: every check, then every problem that isn't already a failed check. */
+/** A PASS/FAIL list: every check (a failed one with its detail below it), then every problem that isn't already a failed check. */
 export function formatSelftest(r: CheckResult & { checks?: CheckLine[] }): string {
   const lines = [`Self-test: ${r.ok ? "PASS" : "FAIL"}`];
-  for (const c of r.checks ?? []) lines.push(`  ${c.ok ? "PASS" : "FAIL"}  ${c.check}`);
+  for (const c of r.checks ?? []) {
+    lines.push(`  ${c.ok ? "PASS" : "FAIL"}  ${c.check}`);
+    if (!c.ok && c.detail) lines.push(`          ${detailLine(c.detail)}`);
+  }
   const failed = new Set((r.checks ?? []).filter((c) => !c.ok).map((c) => `check ${c.check} failed`));
   for (const p of r.problems) if (![...failed].some((f) => p.endsWith(f))) lines.push(`  FAIL  ${printable(p, 300)}`);
   return lines.join("\n");
