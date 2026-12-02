@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
-  FLAVOR_MIN_RAM_CLASS_GB, FLAVOR_PARENT, MIN_RAM_GIB, flavorAncestry, richestFlavor, RACK_LABEL, RACK_LABEL_SMALL, deriveLabels, flavorAllowed, flavorRamProblem, imagesFor, isRackRunnerName,
+  FLAVOR_MIN_RAM_CLASS_GB, FLAVOR_PARENT, MIN_RAM_GIB, flavorAncestry, richestFlavor, RACK_LABEL, RACK_LABEL_SMALL, RACK_LABEL_VPS, RACK_LABEL_VPS_SMALL, RACK_LABELS, deriveLabels, flavorAllowed, flavorRamProblem, imagesFor, isRackRunnerName,
   labelFlavor, labelRamProblems, labelsAllowedFor, memoryTier, parseRunnerName, ramTierGb, runnerName, type HardwareFacts,
 } from "../src/index.ts";
 
@@ -101,6 +101,40 @@ test("standard machines never carry sd-rack-small", () => {
   for (const ram_gib of [3.34, 3.8, 7.1, 31.2]) {
     const l = deriveLabels({ ...s5, ram_gib });
     assert.ok(l.includes(RACK_LABEL) && !l.includes(RACK_LABEL_SMALL), `${ram_gib} GiB: ${l.join(",")}`);
+  }
+});
+
+// ---- VPS hosts (Nico, 2026-12-01; HARDWARE "VPS hosts"): their own labels, instead of sd-rack
+
+test("RACK_LABELS: exactly the four rack labels, all distinct, VPS ones spelled as documented", () => {
+  assert.deepEqual([...RACK_LABELS], ["sd-rack", "sd-rack-small", "sd-rack-vps", "sd-rack-vps-small"]);
+  assert.equal(new Set(RACK_LABELS).size, RACK_LABELS.length, "no duplicate rack label");
+  assert.equal(RACK_LABEL_VPS, "sd-rack-vps");
+  assert.equal(RACK_LABEL_VPS_SMALL, "sd-rack-vps-small");
+  // BASE_LABELS' rack slot is one of them (deriveLabels swaps it per tier).
+  assert.ok(RACK_LABELS.includes(RACK_LABEL));
+});
+
+test("a job asking for sd-rack or sd-rack-small never matches a VPS runner's labels", () => {
+  // GitHub matches labels exactly: a runner must carry every label in runs-on.
+  // A VPS carries its VPS label INSTEAD of sd-rack, so build its set that way.
+  for (const vpsLabel of [RACK_LABEL_VPS, RACK_LABEL_VPS_SMALL]) {
+    const vps = deriveLabels(s5).map((l) => (l === RACK_LABEL ? vpsLabel : l));
+    const matches = (runsOn: string[]) => runsOn.every((l) => vps.includes(l));
+    assert.equal(matches(["self-hosted", RACK_LABEL, "linux"]), false, `${vpsLabel}: a normal rack job must not land here`);
+    assert.equal(matches(["self-hosted", RACK_LABEL_SMALL, "linux"]), false, `${vpsLabel}: a small-tier job must not land here`);
+    assert.equal(matches(["self-hosted", vpsLabel, "linux"]), true, `${vpsLabel}: a job that opts in does`);
+    // Negative: the swap must not leave sd-rack behind as well.
+    assert.equal(vps.filter((l) => (RACK_LABELS as readonly string[]).includes(l)).length, 1);
+  }
+});
+
+test("a home machine carries exactly one rack label and never a VPS one, at every RAM tier", () => {
+  for (const ram_gib of [3.2, 3.34, 7.1, 31.2]) {
+    const l = deriveLabels({ ...s5, ram_gib });
+    const rack = l.filter((x) => (RACK_LABELS as readonly string[]).includes(x));
+    assert.equal(rack.length, 1, `${ram_gib} GiB: ${l.join(",")}`);
+    assert.ok(!l.includes(RACK_LABEL_VPS) && !l.includes(RACK_LABEL_VPS_SMALL), `${ram_gib} GiB: no VPS label`);
   }
 });
 
