@@ -95,6 +95,16 @@ export const FLAVOR_PARENT: ReadonlyMap<string, Flavor | null> = new Map<Flavor,
  */
 export const RACK_LABEL = "sd-rack";
 export const RACK_LABEL_SMALL = "sd-rack-small";
+/**
+ * A rented server (a VPS) carries one of these INSTEAD of sd-rack /
+ * sd-rack-small (Nico, 2026-12-01; HARDWARE "VPS hosts"): the same reason
+ * as the small tier. A job that asks for sd-rack never lands on a VPS; a
+ * workflow opts in by asking for sd-rack-vps.
+ */
+export const RACK_LABEL_VPS = "sd-rack-vps";
+export const RACK_LABEL_VPS_SMALL = "sd-rack-vps-small";
+/** Every rack label. A runner carries exactly one of them. */
+export const RACK_LABELS = [RACK_LABEL, RACK_LABEL_SMALL, RACK_LABEL_VPS, RACK_LABEL_VPS_SMALL] as const;
 export const BASE_LABELS = ["self-hosted", RACK_LABEL, "linux"] as const;
 
 /** Job container identities: never a uid that could be a host account (> Ubuntu UID_MAX 60000). */
