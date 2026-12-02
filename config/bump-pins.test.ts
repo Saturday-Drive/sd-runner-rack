@@ -378,14 +378,18 @@ test("CLI: writes every pin file and the PR body, prints changed; then no change
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("the committed rack.json is published (version 1, the real broker): a pin bump re-publishes it as version 2 with the same broker_url", async () => {
+// The committed rack.json's version moves with every merged pin bump (the
+// digest-pins bot re-publishes it), so the test reads it rather than
+// hard-coding it: a hard-coded 1 failed the bot's own first bump PR (#66, 1 -> 2).
+test("the committed rack.json is published (version >= 1, the real broker): a pin bump re-publishes it as the next version with the same broker_url", async () => {
   const committed = JSON.parse(TEXTS.rack) as { rack_config_version: number; broker_url: string; images: Record<string, string> };
-  assert.equal(committed.rack_config_version, 1);
+  const v = committed.rack_config_version;
+  assert.ok(Number.isInteger(v) && v >= 1, `published, got rack_config_version ${v}`);
   assert.equal(committed.broker_url, "https://runners-broker.ninjaforms.com");
   const r = await planBump(TEXTS, INPUTS, NEW);
   assert.ok(r.ok && r.value.changed, r.ok ? "no change" : r.error);
   if (!r.ok) return;
-  assert.deepEqual(r.value.rack, { from: 1, to: 2 });
+  assert.deepEqual(r.value.rack, { from: v, to: v + 1 });
   const next = JSON.parse(r.value.texts.rack) as typeof committed;
   assert.equal(next.broker_url, committed.broker_url, "a pin bump never moves the broker");
   assert.equal(next.images.base, `ghcr.io/saturday-drive/sdrr-base@${NEW["sdrr-base"]}`);
@@ -394,6 +398,17 @@ test("the committed rack.json is published (version 1, the real broker): a pin b
   const unfilled = INPUTS.wrangler.replace(/^GITHUB_APP_ID = "[^"]*"/m, 'GITHUB_APP_ID = "REPLACE_WITH_APP_ID"');
   const stuck = await planBump(TEXTS, { ...INPUTS, wrangler: unfilled }, NEW);
   assert.ok(!stuck.ok && /placeholders/.test(stuck.error), stuck.ok ? "accepted" : stuck.error);
+});
+
+// Whatever is committed today: a rack already re-published by an earlier bump
+// (version 2, the state #66 leaves) goes to 3 on the next one, never back to 2.
+test("a rack already re-published by an earlier bump (version 2) goes to version 3 on the next bump", async () => {
+  const v2 = `${JSON.stringify({ ...JSON.parse(TEXTS.rack), rack_config_version: 2 }, null, 2)}\n`;
+  const r = await planBump({ ...TEXTS, rack: v2 }, INPUTS, NEW);
+  assert.ok(r.ok && r.value.changed, r.ok ? "no change" : r.error);
+  if (!r.ok) return;
+  assert.deepEqual(r.value.rack, { from: 2, to: 3 });
+  assert.equal((JSON.parse(r.value.texts.rack) as { rack_config_version: number }).rack_config_version, 3);
 });
 
 test("CLI: a refusal writes nothing (exit 1); bad usage is exit 2 (negative cases)", async () => {
