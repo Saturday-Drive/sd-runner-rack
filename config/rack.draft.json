@@ -3,10 +3,10 @@
   "min_agent_version": "0.0.0",
   "runtime": "gvisor",
   "images": {
-    "base": "ghcr.io/saturday-drive/sdrr-base@sha256:6fe1d6886b85ba0982dec85f22d91f5fcd04a351dc6f107e07f38f0a6897a352",
-    "node": "ghcr.io/saturday-drive/sdrr-node@sha256:80d1fef41b9b4eb50602eb8bbbe81118880e576498db4418b255ae073e51cbbe",
-    "php": "ghcr.io/saturday-drive/sdrr-php@sha256:154fa4098db41d01fe48e344b24436a466e1ff44c81db96b744b7cf0e6d44413",
-    "wp": "ghcr.io/saturday-drive/sdrr-wp@sha256:8f7d3f9408d2cd68372fe3c48a81749b38abbf90217f16a92763059a628b9112"
+    "base": "ghcr.io/saturday-drive/sdrr-base@sha256:25ba1bb9f083a8f01d8ab5ed249a1930618a9de711c18d19490efce6f27bde44",
+    "node": "ghcr.io/saturday-drive/sdrr-node@sha256:c401df044b34fb357c5d54feef0f8d68eaedc94b0243561efddf0831c331c23f",
+    "php": "ghcr.io/saturday-drive/sdrr-php@sha256:2acbc340efcb80b6b9de24f0bd9f2c996f318f09f94b89077d72a418df6fc257",
+    "wp": "ghcr.io/saturday-drive/sdrr-wp@sha256:030b03fb764b0e6297e78ac4fc58b6f444a72d50a24c6fd7645adf1b5237a5c9"
   },
   "runner_version": "2.338.2",
   "runner_deadline": null,

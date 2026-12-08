@@ -280,27 +280,27 @@ The pinned digests live in `images/flavors.json` (`digest`), `OUR_IMAGE_DIGESTS`
 
 | Image | Digest |
 |---|---|
-| `sdrr-base` | `sha256:6fe1d6886b85ba0982dec85f22d91f5fcd04a351dc6f107e07f38f0a6897a352` |
-| `sdrr-node` | `sha256:80d1fef41b9b4eb50602eb8bbbe81118880e576498db4418b255ae073e51cbbe` |
-| `sdrr-php` | `sha256:154fa4098db41d01fe48e344b24436a466e1ff44c81db96b744b7cf0e6d44413` |
-| `sdrr-wp` | `sha256:8f7d3f9408d2cd68372fe3c48a81749b38abbf90217f16a92763059a628b9112` |
-| `sdrr-unbound` | `sha256:753cc28ef75d56363a0d5da8ce3f086384e54db4cac40f664ef68a164ae9df92` |
-| `sdrr-verdaccio` | `sha256:0b5cb68ee16a2bfdb652bd01dbfb7325898fbbe8d29fe5ed22cd50327e00aafd` |
-| `sdrr-cache-mirror` | `sha256:d40350a4cc9dc5b6703d6bfef2b3d55230c25454444926bda6379542ea244e29` |
-| `sdrr-apt-cacher-ng` | `sha256:a560ce9216bf7ea589da836045cba5ffb53ff879432a0ddfea12e90cad537ebc` |
+| `sdrr-base` | `sha256:25ba1bb9f083a8f01d8ab5ed249a1930618a9de711c18d19490efce6f27bde44` |
+| `sdrr-node` | `sha256:c401df044b34fb357c5d54feef0f8d68eaedc94b0243561efddf0831c331c23f` |
+| `sdrr-php` | `sha256:2acbc340efcb80b6b9de24f0bd9f2c996f318f09f94b89077d72a418df6fc257` |
+| `sdrr-wp` | `sha256:030b03fb764b0e6297e78ac4fc58b6f444a72d50a24c6fd7645adf1b5237a5c9` |
+| `sdrr-unbound` | `sha256:f3f8b62089319d97e7455f61a8c324e2850d9a0e87bfc7580405507735154568` |
+| `sdrr-verdaccio` | `sha256:473ea4a7b80305c5aa48006945d5f44b064cb9958540d0599c57c599293cf67a` |
+| `sdrr-cache-mirror` | `sha256:71d779be00bba1c0910b3d0560616998c006a2bec25baba79a36e5b8edbd7bff` |
+| `sdrr-apt-cacher-ng` | `sha256:d19b3ec389a6594bb37f2d8e88e3291cf0e1c27aff6359003ef74edff5d375eb` |
 
 ```bash
 # WSL (an admin with read access to the packages; `gh auth refresh -s read:packages` and
 # `gh auth token | docker login ghcr.io -u <login> --password-stdin`), then on s5 before enroll:
 for ref in \
-  sdrr-base@sha256:6fe1d6886b85ba0982dec85f22d91f5fcd04a351dc6f107e07f38f0a6897a352 \
-  sdrr-node@sha256:80d1fef41b9b4eb50602eb8bbbe81118880e576498db4418b255ae073e51cbbe \
-  sdrr-php@sha256:154fa4098db41d01fe48e344b24436a466e1ff44c81db96b744b7cf0e6d44413 \
-  sdrr-wp@sha256:8f7d3f9408d2cd68372fe3c48a81749b38abbf90217f16a92763059a628b9112 \
-  sdrr-unbound@sha256:753cc28ef75d56363a0d5da8ce3f086384e54db4cac40f664ef68a164ae9df92 \
-  sdrr-verdaccio@sha256:0b5cb68ee16a2bfdb652bd01dbfb7325898fbbe8d29fe5ed22cd50327e00aafd \
-  sdrr-cache-mirror@sha256:d40350a4cc9dc5b6703d6bfef2b3d55230c25454444926bda6379542ea244e29 \
-  sdrr-apt-cacher-ng@sha256:a560ce9216bf7ea589da836045cba5ffb53ff879432a0ddfea12e90cad537ebc; do
+  sdrr-base@sha256:25ba1bb9f083a8f01d8ab5ed249a1930618a9de711c18d19490efce6f27bde44 \
+  sdrr-node@sha256:c401df044b34fb357c5d54feef0f8d68eaedc94b0243561efddf0831c331c23f \
+  sdrr-php@sha256:2acbc340efcb80b6b9de24f0bd9f2c996f318f09f94b89077d72a418df6fc257 \
+  sdrr-wp@sha256:030b03fb764b0e6297e78ac4fc58b6f444a72d50a24c6fd7645adf1b5237a5c9 \
+  sdrr-unbound@sha256:f3f8b62089319d97e7455f61a8c324e2850d9a0e87bfc7580405507735154568 \
+  sdrr-verdaccio@sha256:473ea4a7b80305c5aa48006945d5f44b064cb9958540d0599c57c599293cf67a \
+  sdrr-cache-mirror@sha256:71d779be00bba1c0910b3d0560616998c006a2bec25baba79a36e5b8edbd7bff \
+  sdrr-apt-cacher-ng@sha256:d19b3ec389a6594bb37f2d8e88e3291cf0e1c27aff6359003ef74edff5d375eb; do
   cosign verify "ghcr.io/saturday-drive/$ref" \
     --certificate-identity 'https://github.com/Saturday-Drive/sd-runner-rack/.github/workflows/images.yml@refs/heads/main' \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null && echo "OK $ref" || echo "FAILED $ref"
