@@ -123,7 +123,16 @@ else
 	else
 		# Never step back: an older publish (of an older main) finishing late
 		# must not replace pins built from a newer main.
-		base="$(git rev-parse "$remote^")"
+		# The branch's base is the newest commit of main it contains, read
+		# against main as it is NOW (fetched here: the checkout's origin/main
+		# is as old as this run). Not "$remote^": once a person merges main
+		# into the branch, its first parent is the bot's own pin commit,
+		# which a squash merge never puts on main, and every later run would
+		# take itself for a late one and leave the PR stale for good.
+		git -c "http.extraheader=$auth" fetch -q --no-tags origin refs/heads/main
+		main_now="$(git rev-parse FETCH_HEAD)"
+		base="$(git merge-base "$remote" "$main_now" || true)"
+		[ -n "$base" ] || die "$branch shares no history with main: leaving it for a person"
 		if ! git merge-base --is-ancestor "$base" HEAD; then
 			echo "$branch is built on $base, which isn't in this run's history (an older run finishing late): leaving it"
 			exit 0

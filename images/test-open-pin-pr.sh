@@ -123,6 +123,28 @@ git -C "$OLD" checkout -q "$MAIN"
 run "$OLD" "$T/late.patch"; eq "late older run: exit" "$?" 0
 eq "late older run: branch unchanged" "$(branch_sha)" "$B2"
 has "late older run: says why" "an older run finishing late" "$T/out"
+
+# 6b. A person merged main into the branch (to start CI; PR #66, 2026-12): the
+# branch head's first parent is then the bot's own pin commit, which is never
+# on main. A newer run must still rewrite it, not take itself for a late run.
+git -C "$T/seed" pull -q; printf 'third\n' >> "$T/seed/README.md"; git -C "$T/seed" commit -qam third; git -C "$T/seed" push -q origin main
+MAIN3="$(git -C "$T/remote.git" rev-parse main)"
+H="$(clone bot/image-digests)"
+git -C "$H" merge -q --no-edit origin/main && git -C "$H" push -q origin HEAD:refs/heads/bot/image-digests
+MERGED="$(branch_sha)"
+eq "merged main: the branch's first parent is the pin commit" "$(git -C "$T/remote.git" rev-parse "$MERGED^1")" "$B2"
+patch aftermerge "sub '$(d a)' '$(d 5)' images/flavors.json config/rack.draft.json config/rack.json docs/MANUAL-CHECKLIST.md"
+run "$(clone)" "$T/aftermerge.patch"; eq "after a merge of main: exit" "$?" 0
+B3="$(branch_sha)"
+if [ "$B3" != "$MERGED" ]; then ok; else bad "after a merge of main: branch left stale: $(cat "$T/out")"; fi
+hasnt "after a merge of main: not taken for a late run" "an older run finishing late" "$T/out"
+eq "after a merge of main: rebuilt on the newest main" "$(git -C "$T/remote.git" rev-parse "$B3^")" "$MAIN3"
+eq "after a merge of main: one pin commit, no merge left" "$(git -C "$T/remote.git" rev-list --count "$MAIN3..$B3")" 1
+# ...and a late run from before that merge still never steps back.
+run "$(clone "$MAIN")" "$T/late.patch"; eq "late run after a merge: exit" "$?" 0
+eq "late run after a merge: branch unchanged" "$(branch_sha)" "$B3"
+has "late run after a merge: says why" "an older run finishing late" "$T/out"
+B2="$B3"   # later cases check the branch is untouched against this
 rm -f "$T/pr"
 
 # 7. Refusals (negative cases): nothing pushed, no gh call, checkout untouched.
