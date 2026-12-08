@@ -131,7 +131,7 @@ export const OUR_IMAGE_DIGESTS = Object.freeze({
   "sdrr-unbound": "sha256:753cc28ef75d56363a0d5da8ce3f086384e54db4cac40f664ef68a164ae9df92",
   "sdrr-verdaccio": "sha256:0b5cb68ee16a2bfdb652bd01dbfb7325898fbbe8d29fe5ed22cd50327e00aafd",
   "sdrr-apt-cacher-ng": "sha256:a560ce9216bf7ea589da836045cba5ffb53ff879432a0ddfea12e90cad537ebc",
-  "sdrr-cache-mirror": null,
+  "sdrr-cache-mirror": "sha256:d40350a4cc9dc5b6703d6bfef2b3d55230c25454444926bda6379542ea244e29",
 } as const);
 
 export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] {
