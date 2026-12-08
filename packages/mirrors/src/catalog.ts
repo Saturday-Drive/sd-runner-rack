@@ -128,10 +128,10 @@ export const PROXPI_IMAGE = {
  * doesn't start it.
  */
 export const OUR_IMAGE_DIGESTS = Object.freeze({
-  "sdrr-unbound": "sha256:753cc28ef75d56363a0d5da8ce3f086384e54db4cac40f664ef68a164ae9df92",
-  "sdrr-verdaccio": "sha256:0b5cb68ee16a2bfdb652bd01dbfb7325898fbbe8d29fe5ed22cd50327e00aafd",
-  "sdrr-apt-cacher-ng": "sha256:a560ce9216bf7ea589da836045cba5ffb53ff879432a0ddfea12e90cad537ebc",
-  "sdrr-cache-mirror": "sha256:d40350a4cc9dc5b6703d6bfef2b3d55230c25454444926bda6379542ea244e29",
+  "sdrr-unbound": "sha256:f3f8b62089319d97e7455f61a8c324e2850d9a0e87bfc7580405507735154568",
+  "sdrr-verdaccio": "sha256:473ea4a7b80305c5aa48006945d5f44b064cb9958540d0599c57c599293cf67a",
+  "sdrr-apt-cacher-ng": "sha256:d19b3ec389a6594bb37f2d8e88e3291cf0e1c27aff6359003ef74edff5d375eb",
+  "sdrr-cache-mirror": "sha256:71d779be00bba1c0910b3d0560616998c006a2bec25baba79a36e5b8edbd7bff",
 } as const);
 
 export function mirrorCatalog(net: NetworkPlan = DEFAULT_NETWORK): MirrorSpec[] {
