@@ -118,17 +118,21 @@ test("flavorImage: refuses until a digest is pinned, then returns the pinned ref
   assert.equal(flavorImage(pinned, "node"), `ghcr.io/saturday-drive/sdrr-node@sha256:${"f".repeat(64)}`);
 });
 
-test("images/flavors.json: every published flavor is pinned to a well-formed, distinct digest; wp and wp-e2e wait for their first pin (the agent runs base by default)", () => {
+test("images/flavors.json: every pinned flavor has a well-formed, distinct digest; an unpinned one has no image ref (the agent runs base by default)", () => {
   const pinned = contract.flavors.filter((f) => f.digest !== null);
-  assert.deepEqual(pinned.map((f) => f.name), ["base", "node", "php"], "published and pinned");
+  // base, node and php were pinned first; the others get theirs from a
+  // person's first-pin PR (MANUAL-CHECKLIST 6.3), so which are pinned is read.
+  for (const n of ["base", "node", "php"]) assert.ok(pinned.some((f) => f.name === n), `${n} is pinned`);
   for (const f of pinned) {
     assert.match(f.digest ?? "", /^sha256:[0-9a-f]{64}$/, `${f.name} has a published digest`);
     assert.equal(flavorImage(contract, f.name), `ghcr.io/saturday-drive/${f.image}@${f.digest}`);
   }
   // Not runnable while null: no image ref at all (the agent refuses the flavor).
+  for (const f of contract.flavors.filter((x) => x.digest === null)) assert.throws(() => flavorImage(contract, f.name), /no pinned digest/, f.name);
   for (const n of ["wp", "wp-e2e"] as const) {
-    assert.equal(contract.flavors.find((f) => f.name === n)?.digest, null, n);
-    assert.throws(() => flavorImage(contract, n), /no pinned digest/, n);
+    const unpinned = structuredClone(contract);
+    for (const f of unpinned.flavors) if (f.name === n) f.digest = null;
+    assert.throws(() => flavorImage(unpinned, n), /no pinned digest/, `${n} with a null digest`);
   }
   const digests = pinned.map((f) => f.digest);
   assert.equal(new Set(digests).size, digests.length, "no digest pasted twice");

@@ -35,7 +35,50 @@ import { draftProblems, publishRack, publishedProblems } from "./publish-rack.ts
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (p: string) => readFileSync(join(REPO, p), "utf8");
-const TEXTS = Object.fromEntries(Object.entries(PIN_FILES).map(([k, p]) => [k, read(p)])) as PinTexts;
+/** The pin files as committed. */
+const COMMITTED = Object.fromEntries(Object.entries(PIN_FILES).map(([k, p]) => [k, read(p)])) as PinTexts;
+
+/**
+ * The images whose FIRST pin is a person's hand-made PR (MANUAL-CHECKLIST
+ * 6.3), never the bot's. The bot-side tests below prove "an unpinned image
+ * stays unpinned"; they used to read that state straight from the committed
+ * files, so the first hand pin (sdrr-wp and sdrr-cache-mirror, 2026-12-08)
+ * failed 13 tests that were about the bot, not about today's pins.
+ */
+const HAND_FIRST_PIN = ["sdrr-wp", "sdrr-wp-e2e", "sdrr-cache-mirror"] as const;
+
+/**
+ * Undo a person's first pin of each HAND_FIRST_PIN image, exactly as 6.3
+ * describes making it: the digest in flavors.json (or catalog.ts) back to
+ * null, its line out of the draft and rack.json, its row and loop line out
+ * of the 6.3 checklist. The result is the repo as it was before those PRs.
+ */
+function beforeFirstPins(t: PinTexts): PinTexts {
+  const out = { ...t };
+  const flavors = parseFlavorContract(t.flavors);
+  const cat = catalogPins(t.catalog);
+  assert.ok(cat.ok, cat.ok ? "" : cat.error);
+  for (const image of HAND_FIRST_PIN) {
+    const flavor = flavors.flavors.find((f) => f.image === image);
+    const digest = flavor ? flavor.digest : cat.ok ? (cat.value as Record<string, string | null>)[image] ?? null : null;
+    if (digest === null) continue;
+    if (flavor) {
+      const pinned = `"image": "${image}", "label": "${flavor.label}", "digest": "${digest}"`;
+      assert.ok(out.flavors.includes(pinned), `${image}: flavors.json line in an unexpected shape`);
+      out.flavors = out.flavors.replace(pinned, `"image": "${image}", "label": "${flavor.label}", "digest": null`);
+      const line = `,\n    "${flavor.name}": "ghcr.io/saturday-drive/${image}@${digest}"`;
+      out.draft = out.draft.replace(line, "");
+      out.rack = out.rack.replace(line, "");
+    } else {
+      out.catalog = out.catalog.replace(`  "${image}": "${digest}",`, `  "${image}": null,`);
+    }
+    out.checklist = out.checklist.replace(`| \`${image}\` | \`${digest}\` |\n`, "").replace(`  ${image}@${digest} \\\n`, "");
+  }
+  return out;
+}
+
+/** What the bot-side tests run on: the committed files before any hand-made first pin. */
+const TEXTS = beforeFirstPins(COMMITTED);
 const INPUTS = { dockerfile: read(INPUT_FILES.dockerfile), wrangler: read(INPUT_FILES.wrangler) };
 /** config/rack.json as it was before step 6.5 (published 2026-11-30): the unpublished path is tested on this. */
 const UNPUBLISHED_RACK = '{ "rack_config_version": 0 }\n';
@@ -264,15 +307,45 @@ test("prBody: old -> new per image, the run URL, and the cosign step before merg
   assert.match(body, /doesn't start on it by itself/);
 });
 
-/** A temp root with copies of every file the CLI reads or writes. */
+/** A temp root with every file the CLI reads or writes: the pin files as TEXTS (before the first hand pins), the inputs copied. */
 function tempRoot(): string {
   const dir = mkdtempSync(join(tmpdir(), "sdrr-bump-"));
-  for (const p of [...Object.values(PIN_FILES), ...Object.values(INPUT_FILES)]) {
+  for (const p of Object.values(INPUT_FILES)) {
     mkdirSync(dirname(join(dir, p)), { recursive: true });
     cpSync(join(REPO, p), join(dir, p));
   }
+  for (const [k, p] of Object.entries(PIN_FILES) as Array<[keyof PinTexts, string]>) {
+    mkdirSync(dirname(join(dir, p)), { recursive: true });
+    writeFileSync(join(dir, p), TEXTS[k]);
+  }
   return dir;
 }
+
+test("beforeFirstPins: takes every hand-made first pin back out, and the result passes CI's own checks", () => {
+  const pins = currentPins(TEXTS);
+  for (const i of HAND_FIRST_PIN) assert.equal(pins[i], null, `${i} still pinned in the fixture`);
+  const flavors = parseFlavorContract(TEXTS.flavors);
+  assert.deepEqual(draftProblems(JSON.parse(TEXTS.draft), { flavors, dockerfile: INPUTS.dockerfile }), [], "the fixture's draft agrees with its flavors.json");
+  assert.deepEqual(publishedProblems(JSON.parse(TEXTS.rack), JSON.parse(TEXTS.draft)), [], "the fixture's rack.json equals its draft");
+  assert.deepEqual(checklistPins(TEXTS.checklist), PINNED.map((i) => `${i}@${pins[i]}`).sort(), "the fixture's 6.3 loop names exactly its pins");
+  // Every other pin is the committed one.
+  const committed = currentPins(COMMITTED);
+  for (const i of PINNED) assert.equal(pins[i], committed[i], i);
+});
+
+test("the committed hand-made first pins: the bot then moves them like any other, and lists only the still-unpinned ones", async () => {
+  const committed = currentPins(COMMITTED);
+  const pinnedNow = PUBLISHED_IMAGES.filter((i) => committed[i] !== null);
+  const r = await planBump(COMMITTED, INPUTS, NEW);
+  assert.ok(r.ok && r.value.changed, r.ok ? "no change" : r.error);
+  if (!r.ok) return;
+  assert.deepEqual(r.value.rows.map((x) => x.image), pinnedNow, "every pinned image moves, hand-pinned ones included");
+  assert.deepEqual(r.value.unpinned.map((u) => u.image), PUBLISHED_IMAGES.filter((i) => committed[i] === null));
+  assert.deepEqual(currentPins(r.value.texts), Object.fromEntries(PUBLISHED_IMAGES.map((i) => [i, committed[i] === null ? null : NEW[i]])));
+  const flavors = parseFlavorContract(r.value.texts.flavors);
+  assert.deepEqual(draftProblems(JSON.parse(r.value.texts.draft), { flavors, dockerfile: INPUTS.dockerfile }), []);
+  assert.deepEqual(checklistPins(r.value.texts.checklist), pinnedNow.map((i) => `${i}@${NEW[i]}`).sort());
+});
 
 test("planBump: a new flavor stays unpinned until a person pins it; base never may be unpinned (negative cases)", async () => {
   // Only the unpinned wp and wp-e2e have "new" digests: nothing to move, no PR.
